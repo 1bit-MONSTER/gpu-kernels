@@ -14,8 +14,9 @@
 // limitations under the License.
 
 // hip.zaya_attn: one-token FLASH_ATTN_EXT over a short f16 KV cache view (<= 1024 cells, head
-// dim 128, <= 4 KV heads, no ALiBi / softcap / sinks) on kernels/zaya_attn_decode.hip, one workgroup per
-// query head. Longer caches stay on the Loom decode-split kernel.
+// dim 128, <= 4 KV heads, <= 4 query heads per KV head, no ALiBi / softcap / sinks) on
+// kernels/zaya_attn_decode.hip, one workgroup per query head. Longer caches stay on the Loom
+// decode-split kernel.
 // GGML_HRX_DISABLE_DISPATCH=hip.zaya_attn turns it off.
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
@@ -40,6 +41,11 @@ constexpr int64_t      kMaxKeys    = 1024;
 // Measured faster only on ZAYA1's shapes (8 query / 2 KV heads); with 8 KV heads (Qwen3-4B) it
 // was 0.4 % slower than the Loom kernel, so other layouts keep the Loom path.
 constexpr int64_t      kMaxKvHeads = 4;
+// A workgroup per query head reads its KV head again for every query head of the group. With 8 query
+// heads per KV head (Qwen3-Coder-30B-A3B, 32 / 4) the model was slower with this kernel than with the
+// Loom decode path (llama-bench, performance mode, medians of 3: tg128 88.42 vs 90.46 tok/s, tg64 at
+// depth 768 79.14 vs 86.43), so it takes groups of at most 4 (ZAYA1: 8 / 2).
+constexpr int64_t      kMaxGroup   = 4;
 
 bool launch_attn(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
     const auto heads = parameters.find("n_head");
@@ -84,7 +90,7 @@ bool match_attn(const DispatchMatchContext & context, DispatchMatch & match) {
     const int64_t n_head = q->ne[2], cells = k->ne[1], n_kv = k->ne[2];
     if (q->ne[0] != kHead || q->ne[1] != 1 || q->ne[3] != 1 || q->nb[0] != 4 || q->nb[2] != kHead * 4 ||
         q->storage_offset % 16 != 0 || cells < 1 || cells > kMaxKeys || n_kv < 1 || n_kv > kMaxKvHeads ||
-        n_head % n_kv != 0 || n_head > 256) {
+        n_head % n_kv != 0 || n_head / n_kv > kMaxGroup || n_head > 256) {
         return false;
     }
     int64_t k_row = 0, k_head = 0, v_row = 0, v_head = 0;
