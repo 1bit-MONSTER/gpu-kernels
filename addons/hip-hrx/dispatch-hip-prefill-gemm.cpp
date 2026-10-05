@@ -1,0 +1,478 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Matchers for the prompt-batch GEMMs in kernels/hrx_prefill_gemm.hip:
+//
+//   hip.mul_mat_id_prefill          MUL_MAT_ID, Q4_K / Q6_K / MXFP4 / Q8_0 experts, >= 32 tokens
+//   hip.mul_mat_id_swiglu_prefill   MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU swiglu, Q4_K, >= 32 tokens
+//   hip.mul_mat_batched_q8_0        MUL_MAT with 3-D Q8_0 weights (MLA k_b / v_b), strided f32 input
+//   hip.mul_mat_q8_0_prefill        MUL_MAT with 2-D Q8_0 weights, >= 32 tokens, plus up to two following ADDs
+//                                   (a [N] bias and / or a residual shaped like the output)
+//
+// The MUL_MAT_ID kernels read the expert table of the HRX MoE router bundle (counts[E], then
+// assignments[E][token_count]); they do not use the partition table.
+
+#include "hip-hrx-addon.h"
+#include "hip/hip-kernel-registry.h"
+
+#include "dispatch_registration/common/dispatch-mul-mat-id-common.h"
+#include "ggml.h"
+#include "graph/op-params.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ggml::hrx {
+namespace {
+
+constexpr const char * kCodeObject = "hrx_prefill_gemm";
+
+// Smallest prompt batch the MUL_MAT_ID matchers take; smaller batches stay on the decode paths.
+constexpr int64_t kMinPrefillTokens = 32;
+
+const std::vector<const char *> & launch_parameter_names() {
+    static const std::vector<const char *> names = { "K",        "N",        "T",        "R",        "in_route_count",
+                                                     "E",        "in_nb_g",  "in_nb_r",  "in_nb_t",  "out_nb_g",
+                                                     "out_nb_r", "out_nb_t", "w_nb_g",   "w_nb_n" };
+    return names;
+}
+
+int64_t param(const std::map<std::string, int64_t> & p, const char * name) {
+    const auto it = p.find(name);
+    return it == p.end() ? -1 : it->second;
+}
+
+// grid x = output column tiles, y = groups (experts / heads), z = row tiles of ROW_TILE rows (bmm only)
+template <int COLUMNS, int ROW_TILE, uint32_t THREADS> bool launch_prefill(const std::map<std::string, int64_t> & p,
+                                                           HipLaunchGeometry &                   geometry) {
+    const int64_t n = param(p, "N"), e = param(p, "E"), t = param(p, "T");
+    if (n <= 0 || e <= 0 || t <= 0) {
+        return false;
+    }
+    geometry.workgroup_count = { static_cast<uint32_t>((n + COLUMNS - 1) / COLUMNS), static_cast<uint32_t>(e),
+                                 ROW_TILE > 0 ? static_cast<uint32_t>((t + ROW_TILE - 1) / ROW_TILE) : 1u };
+    geometry.workgroup_size  = { THREADS, 1, 1 };
+    return true;
+}
+
+struct PrefillKernel {
+    const char *      symbol;
+    HipLaunchFunction launch;
+    bool              swiglu;
+    bool              mmid;
+};
+
+// <fmt>_m<rows>_w<waves>; columns per workgroup: 32 * waves, 16 * waves for swiglu and the m128 tiles
+const PrefillKernel kMmidQ4K    = { "hrx_prefill_mmid_q4_k_m64_w4", launch_prefill<128, 0, 128>, false, true };
+const PrefillKernel kMmidQ6K    = { "hrx_prefill_mmid_q6_k_m64_w4", launch_prefill<128, 0, 128>, false, true };
+const PrefillKernel kMmidMxfp4  = { "hrx_prefill_mmid_mxfp4_m128_w8", launch_prefill<128, 0, 256>, false, true };
+const PrefillKernel kMmidQ8_0   = { "hrx_prefill_mmid_q8_0_m64_w4", launch_prefill<128, 0, 128>, false, true };
+const PrefillKernel kSwigluQ4K  = { "hrx_prefill_mmid_swiglu_q4_k_m64_w4", launch_prefill<64, 0, 128>, true, true };
+const PrefillKernel kBmmQ8_0    = { "hrx_prefill_bmm_q8_0_m64_w4", launch_prefill<128, 64, 128>, false, false };
+const char * const  kMmQ8_0     = "hrx_prefill_mm_q8_0_m64_w4";
+
+void register_prefill_kernel(const PrefillKernel & k) {
+    std::vector<KernelBindingDefinition> bindings;
+    bindings.push_back({ "input", ResourceAccess::Read });
+    if (k.mmid) {
+        bindings.push_back({ "expert_table", ResourceAccess::Read });
+    }
+    bindings.push_back({ k.swiglu ? "gate_weight" : "weight", ResourceAccess::Read });
+    if (k.swiglu) {
+        bindings.push_back({ "up_weight", ResourceAccess::Read });
+    }
+    bindings.push_back({ "output", ResourceAccess::Write });
+    register_hip_kernel({ k.symbol, kCodeObject, bindings, launch_parameter_names(), { "N", "E", "T" }, k.launch });
+}
+
+const PrefillKernel * mmid_kernel_for(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_K: return &kMmidQ4K;
+        case GGML_TYPE_Q6_K: return &kMmidQ6K;
+        case GGML_TYPE_MXFP4: return &kMmidMxfp4;
+        case GGML_TYPE_Q8_0: return &kMmidQ8_0;
+        default: return nullptr;
+    }
+}
+
+bool k_supported(ggml_type type, int64_t k) {
+    if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
+        return k % 256 == 0;
+    }
+    return k % 32 == 0;
+}
+
+bool fits_u32(int64_t v) {
+    return v >= 0 && v <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+}
+
+// The kernels read f32 rows as float4 and Q4_K blocks as 16-byte vectors.
+bool aligned16(const Value & v) {
+    return v.storage_offset % 16 == 0;
+}
+
+struct GemmShape {
+    int64_t K = 0, N = 0, T = 0, R = 1, in_route_count = 1, E = 0;
+    int64_t in_nb_g = 0, in_nb_r = 0, in_nb_t = 0, out_nb_g = 0, out_nb_r = 0, out_nb_t = 0, w_nb_g = 0, w_nb_n = 0;
+};
+
+bool put_shape(Dispatch & dispatch, const GemmShape & s) {
+    const int64_t values[] = { s.K,       s.N,        s.T,        s.R,        s.in_route_count, s.E,      s.in_nb_g,
+                               s.in_nb_r, s.in_nb_t,  s.out_nb_g, s.out_nb_r, s.out_nb_t,       s.w_nb_g, s.w_nb_n };
+    const auto & names = launch_parameter_names();
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (!fits_u32(values[i])) {
+            return false;
+        }
+        dispatch.kernel.integer_parameters.emplace(names[i], values[i]);
+    }
+    return true;
+}
+
+bool mmid_shape(const CommonMulMatIdMatch & m, GemmShape & s) {
+    const Value & w = *m.weight;
+    if (!k_supported(w.type, m.input_size) || m.token_count < kMinPrefillTokens || !aligned16(*m.input) ||
+        !aligned16(w) || w.nb[0] != ggml_type_size(w.type) || w.nb[1] != ggml_row_size(w.type, m.input_size)) {
+        return false;
+    }
+    s.K              = m.input_size;
+    s.N              = m.output_size;
+    s.T              = m.token_count;
+    s.R              = m.route_count;
+    s.in_route_count = m.input_route_count;
+    s.E              = m.expert_count;
+    s.in_nb_r        = m.input_size;
+    s.in_nb_t        = m.input_size * m.input_route_count;
+    s.out_nb_r       = m.output_size;
+    s.out_nb_t       = m.output_size * m.route_count;
+    s.w_nb_n         = static_cast<int64_t>(w.nb[1]);
+    s.w_nb_g         = static_cast<int64_t>(w.nb[2]);
+    return true;
+}
+
+bool match_mmid_prefill(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const CommonMulMatIdMatch match = common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan);
+    if (!match.matched()) {
+        return false;
+    }
+    const PrefillKernel * kernel = mmid_kernel_for(match.weight->type);
+    GemmShape             shape;
+    if (kernel == nullptr || !mmid_shape(match, shape)) {
+        return false;
+    }
+    CommandPlanMoeRoutingBundle routing;
+    if (!common_mul_mat_id_ensure_moe_routing_bundle(context, match, dispatch_match, routing)) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kernel->symbol));
+    if (!put_shape(dispatch, shape)) {
+        return false;
+    }
+    dispatch.bindings.push_back({ match.input->id, 0, match.input->byte_count });
+    dispatch.bindings.push_back({ routing.expert_table, 0, routing.expert_table_byte_count });
+    dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count });
+    dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+bool node_uncovered(const DispatchMatchContext & context, const GraphNode * node) {
+    size_t index = 0;
+    return context.graph.index().node_index(node, index) && index < context.covered_nodes.size() &&
+           !context.covered_nodes[index];
+}
+
+// gate = MUL_MAT_ID(gate_exps, x), up = MUL_MAT_ID(up_exps, x), out = GLU swiglu(gate, up); the root is
+// either projection.
+bool match_mmid_swiglu_prefill(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    if (!context.graph.has_index()) {
+        return false;
+    }
+    const CommonMulMatIdMatch root = common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan);
+    if (!root.matched() || root.weight->type != GGML_TYPE_Q4_K) {
+        return false;
+    }
+    const auto & consumers = context.graph.index().consumers(context.root_node->output);
+    if (consumers.size() != 1 || consumers.front() == nullptr || consumers.front()->op != GGML_OP_GLU) {
+        return false;
+    }
+    const GraphNode * glu    = consumers.front();
+    const GluParams * glu_params = op_params_as<GluParams>(glu->params);
+    if (glu->inputs.size() != 2 || !common_mul_mat_id_is_swiglu_params(glu->params) ||
+        (glu_params != nullptr && glu_params->swapped) || !node_uncovered(context, glu)) {
+        return false;
+    }
+    const bool root_is_gate = glu->inputs[0] == context.root_node->output;
+    if (!root_is_gate && glu->inputs[1] != context.root_node->output) {
+        return false;
+    }
+    const ValueId     peer_id   = root_is_gate ? glu->inputs[1] : glu->inputs[0];
+    const GraphNode * peer_node = context.graph.index().producer(peer_id);
+    if (peer_node == nullptr || peer_node == context.root_node || peer_node->op != GGML_OP_MUL_MAT_ID ||
+        !node_uncovered(context, peer_node)) {
+        return false;
+    }
+    const auto & peer_consumers = context.graph.index().consumers(peer_id);
+    if (peer_consumers.size() != 1 || peer_consumers.front() != glu) {
+        return false;
+    }
+    const CommonMulMatIdMatch peer = common_match_mul_mat_id_any_format(context.graph, peer_node, context.plan);
+    if (!peer.matched() || peer.weight->type != root.weight->type || peer.input->id != root.input->id ||
+        peer.route_ids->id != root.route_ids->id || peer.input_size != root.input_size ||
+        peer.output_size != root.output_size || peer.token_count != root.token_count ||
+        peer.route_count != root.route_count || peer.input_route_count != root.input_route_count ||
+        peer.expert_count != root.expert_count || peer.weight->nb[1] != root.weight->nb[1] ||
+        peer.weight->nb[2] != root.weight->nb[2] || !aligned16(*peer.weight)) {
+        return false;
+    }
+    const Value * output = context.graph.values().find(glu->output);
+    if (output == nullptr || output->type != GGML_TYPE_F32 || !output->contiguous ||
+        !common_mul_mat_id_same_shape(*output, *root.output)) {
+        return false;
+    }
+    const CommonMulMatIdMatch & gate = root_is_gate ? root : peer;
+    const CommonMulMatIdMatch & up   = root_is_gate ? peer : root;
+    GemmShape                   shape;
+    if (!mmid_shape(gate, shape)) {
+        return false;
+    }
+    CommandPlanMoeRoutingBundle routing;
+    if (!common_mul_mat_id_ensure_moe_routing_bundle(context, gate, dispatch_match, routing)) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kSwigluQ4K.symbol));
+    if (!put_shape(dispatch, shape)) {
+        return false;
+    }
+    dispatch.bindings.push_back({ gate.input->id, 0, gate.input->byte_count });
+    dispatch.bindings.push_back({ routing.expert_table, 0, routing.expert_table_byte_count });
+    dispatch.bindings.push_back({ gate.weight->id, 0, gate.weight->byte_count });
+    dispatch.bindings.push_back({ up.weight->id, 0, up.weight->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    const GraphNode * gate_node = root_is_gate ? context.root_node : peer_node;
+    const GraphNode * up_node   = root_is_gate ? peer_node : context.root_node;
+    if (!append_covered_node_index_once(context.graph, context.covered_nodes, gate_node, dispatch_match.covered_nodes) ||
+        !append_covered_node_index_once(context.graph, context.covered_nodes, up_node, dispatch_match.covered_nodes) ||
+        !append_covered_node_index_once(context.graph, context.covered_nodes, glu, dispatch_match.covered_nodes)) {
+        return false;
+    }
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+// out[g][t][n] = sum_k W[g][n][k] * x[g][t][k]: weight [K, N, G] Q8_0 packed, input [K, T, G] f32 with
+// unit element stride and any 16-byte multiple row/group strides, output [N, T, G] f32 packed.
+bool match_batched_q8_0(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2) {
+        return false;
+    }
+    const Value * w   = context.graph.values().find(node->inputs[0]);
+    const Value * x   = context.graph.values().find(node->inputs[1]);
+    const Value * out = context.graph.values().find(node->output);
+    if (w == nullptr || x == nullptr || out == nullptr || w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 ||
+        out->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t K = w->ne[0], N = w->ne[1], G = w->ne[2], T = x->ne[1];
+    if (G < 2 || K % 32 != 0 || w->ne[3] != 1 || x->ne[0] != K || x->ne[2] != G || x->ne[3] != 1 ||
+        out->ne[0] != N || out->ne[1] != T || out->ne[2] != G || out->ne[3] != 1 || T < 1) {
+        return false;
+    }
+    if (w->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K) || w->nb[2] != w->nb[1] * static_cast<size_t>(N) ||
+        x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 || x->nb[2] % 16 != 0 || !aligned16(*x) ||
+        out->nb[0] != sizeof(float) || out->nb[1] != sizeof(float) * static_cast<size_t>(N) ||
+        out->nb[2] != out->nb[1] * static_cast<size_t>(T) || out->alias_source.value >= 0 ||
+        x->storage == out->storage || w->storage == out->storage) {
+        return false;
+    }
+    GemmShape s;
+    s.K        = K;
+    s.N        = N;
+    s.T        = T;
+    s.E        = G;
+    s.in_nb_g  = static_cast<int64_t>(x->nb[2] / sizeof(float));
+    s.in_nb_t  = static_cast<int64_t>(x->nb[1] / sizeof(float));
+    s.out_nb_g = N * T;
+    s.out_nb_t = N;
+    s.w_nb_g   = static_cast<int64_t>(w->nb[2]);
+    s.w_nb_n   = static_cast<int64_t>(w->nb[1]);
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kBmmQ8_0.symbol));
+    if (!put_shape(dispatch, s)) {
+        return false;
+    }
+    dispatch.bindings.push_back({ x->id, 0, x->byte_count });
+    dispatch.bindings.push_back({ w->id, 0, w->byte_count });
+    dispatch.bindings.push_back({ out->id, 0, out->byte_count });
+    match.covered_nodes.push_back(context.root_index);
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+
+bool is_bias_of(const Value & v, int64_t n) {
+    if (v.type != GGML_TYPE_F32 || !v.contiguous || v.ne[0] != n || v.storage_offset % 4 != 0) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (v.ne[i] != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// out = W x (+ bias) (+ residual): weight [K, N] Q8_0 packed, input [K, T] f32 packed, T >= 32.
+bool match_dense_q8_0(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2 || !context.graph.has_index()) {
+        return false;
+    }
+    const Value * w   = context.graph.values().find(node->inputs[0]);
+    const Value * x   = context.graph.values().find(node->inputs[1]);
+    const Value * out = context.graph.values().find(node->output);
+    if (w == nullptr || x == nullptr || out == nullptr || w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 ||
+        out->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t K = w->ne[0], N = w->ne[1], T = x->ne[1];
+    if (K % 32 != 0 || w->ne[2] != 1 || w->ne[3] != 1 || x->ne[0] != K || x->ne[2] != 1 || x->ne[3] != 1 ||
+        out->ne[0] != N || out->ne[1] != T || out->ne[2] != 1 || out->ne[3] != 1 || T < kMinPrefillTokens) {
+        return false;
+    }
+    if (w->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K) || !x->contiguous || !out->contiguous || !aligned16(*x) ||
+        x->storage == out->storage) {
+        return false;
+    }
+    // up to two single-consumer ADDs: a bias row and / or a residual of the output's shape
+    const Value *                  current  = out;
+    const Value *                  bias     = nullptr;
+    const Value *                  residual = nullptr;
+    std::vector<const GraphNode *> adds;
+    for (int i = 0; i < 2; ++i) {
+        const GraphNode * add = common_mul_mat_id_find_only_consumer_with_op(context.graph, current->id, GGML_OP_ADD);
+        if (add == nullptr || !common_mul_mat_id_binary_node_is_add(*add) || add->inputs.size() != 2) {
+            break;
+        }
+        const bool    lhs   = add->inputs[0] == current->id;
+        const Value * other = context.graph.values().find(lhs ? add->inputs[1] : add->inputs[0]);
+        const Value * sum   = context.graph.values().find(add->output);
+        if (other == nullptr || sum == nullptr || sum->type != GGML_TYPE_F32 || !sum->contiguous ||
+            !common_mul_mat_id_same_shape(*sum, *out) || (!lhs && add->inputs[1] != current->id)) {
+            break;
+        }
+        // the fused dispatch runs at the MUL_MAT's place, so the addend must be ready by then
+        if (const GraphNode * producer = context.graph.index().producer(other->id)) {
+            size_t producer_index = 0;
+            if (!context.graph.index().node_index(producer, producer_index) ||
+                producer_index >= context.root_index) {
+                break;
+            }
+        }
+        if (bias == nullptr && is_bias_of(*other, N)) {
+            bias = other;
+        } else if (residual == nullptr && other->type == GGML_TYPE_F32 && other->contiguous &&
+                   common_mul_mat_id_same_shape(*other, *out) && other->storage_offset % 4 == 0) {
+            residual = other;
+        } else {
+            break;
+        }
+        adds.push_back(add);
+        current = sum;
+    }
+    if (current->storage == x->storage || (bias != nullptr && current->storage == bias->storage)) {
+        return false;
+    }
+    GemmShape s;
+    s.K       = K;
+    s.N       = N;
+    s.T       = T;
+    s.E       = 1;
+    s.in_nb_t = K;
+    s.out_nb_t = N;
+    s.w_nb_g  = static_cast<int64_t>(w->nb[1]) * N;
+    s.w_nb_n  = static_cast<int64_t>(w->nb[1]);
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kMmQ8_0));
+    if (!put_shape(dispatch, s)) {
+        return false;
+    }
+    dispatch.kernel.integer_parameters.emplace("has_bias", bias != nullptr ? 1 : 0);
+    dispatch.kernel.integer_parameters.emplace("has_residual", residual != nullptr ? 1 : 0);
+    dispatch.bindings.push_back({ x->id, 0, x->byte_count });
+    dispatch.bindings.push_back({ w->id, 0, w->byte_count });
+    // an unused bias / residual slot binds the input (already written; the kernel does not read it)
+    const Value * b = bias != nullptr ? bias : x;
+    const Value * r = residual != nullptr ? residual : x;
+    dispatch.bindings.push_back({ b->id, 0, b->byte_count });
+    dispatch.bindings.push_back({ r->id, 0, r->byte_count });
+    dispatch.bindings.push_back({ current->id, 0, current->byte_count });
+    if (!append_covered_node_index_once(context.graph, context.covered_nodes, node, match.covered_nodes)) {
+        return false;
+    }
+    for (const GraphNode * add : adds) {
+        if (!append_covered_node_index_once(context.graph, context.covered_nodes, add, match.covered_nodes)) {
+            return false;
+        }
+    }
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+}  // namespace
+
+void register_hip_prefill_gemm_dispatch(DispatchRegistryBuilder & registry) {
+    if (!hip_code_object_embedded(kCodeObject)) {
+        return;
+    }
+    for (const PrefillKernel * k : { &kMmidQ4K, &kMmidQ6K, &kMmidMxfp4, &kMmidQ8_0, &kSwigluQ4K, &kBmmQ8_0 }) {
+        register_prefill_kernel(*k);
+    }
+    std::vector<const char *> mm_parameters = launch_parameter_names();
+    mm_parameters.push_back("has_bias");
+    mm_parameters.push_back("has_residual");
+    register_hip_kernel({ kMmQ8_0,
+                          kCodeObject,
+                          { { "input", ResourceAccess::Read },
+                            { "weight", ResourceAccess::Read },
+                            { "bias", ResourceAccess::Read },
+                            { "residual", ResourceAccess::Read },
+                            { "output", ResourceAccess::ReadWrite } },
+                          mm_parameters,
+                          { "N", "E", "T" },
+                          launch_prefill<128, 64, 128> });
+    // above common.mul_mat_id_swiglu.f32_f32_wmma (200) and common.mul_mat_id.f32_f32_wmma (100); the
+    // post-op (180) and decode (150, <= 4 tokens) matchers keep their batches
+    registry.add({ "hip.mul_mat_id_swiglu_prefill", GGML_OP_MUL_MAT_ID, DispatchMatchKind::Fused, 210,
+                   DispatchSource::Common, match_mmid_swiglu_prefill });
+    registry.add({ "hip.mul_mat_id_prefill", GGML_OP_MUL_MAT_ID, DispatchMatchKind::SingleOp, 120,
+                   DispatchSource::Common, match_mmid_prefill });
+    registry.add({ "hip.mul_mat_batched_q8_0", GGML_OP_MUL_MAT, DispatchMatchKind::SingleOp, 50, DispatchSource::Common,
+                   match_batched_q8_0 });
+    // above common.mul_mat_postops.f32_f32_wmma (180) and common.mul_mat.f32_f32_wmma (80)
+    registry.add({ "hip.mul_mat_q8_0_prefill", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 185, DispatchSource::Common,
+                   match_dense_q8_0 });
+}
+
+}  // namespace ggml::hrx

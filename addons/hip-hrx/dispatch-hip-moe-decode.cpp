@@ -1,0 +1,245 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Decode MUL_MAT_ID (1..4 tokens) on HIP kernels (kernels/moe_decode_mmid.hip), native GGUF
+// Q4_K / Q6_K / Q8_0 / MXFP4 expert weights:
+//   hip.moe_decode.swiglu  gate MUL_MAT_ID + up MUL_MAT_ID + GLU(swiglu) -> one dispatch
+//   hip.moe_decode.mmid    a single MUL_MAT_ID
+// Both read the route ids directly (no routing tables). Priorities sit above the Loom decode /
+// WMMA MUL_MAT_ID matchers (150 / 200) and below the model-specific qwen3_moe routed-FFN
+// kernels (900+), which already run at about the same speed on their shapes.
+// GGML_HRX_DISABLE_DISPATCH=hip.moe_decode turns both off.
+
+#include "dispatch_registration/common/dispatch-mul-mat-id-common.h"
+#include "hip-hrx-addon.h"
+#include "hip/hip-kernel-registry.h"
+
+#include "ggml.h"
+
+#include <cstdint>
+#include <utility>
+
+namespace ggml::hrx {
+namespace {
+
+constexpr int64_t kMaxTokens        = 4;
+constexpr int64_t kMaxInputSize     = 8192;  // kMaxK of the kernel's LDS staging
+constexpr int64_t kLanesPerRowLog2  = 4;     // 16 lanes per row
+constexpr int64_t kThreadsPerGroup  = 128;
+
+struct FormatKernels {
+    CommonMulMatWeightFormat format;
+    const char *             mmid;
+    const char *             swiglu;
+    int64_t                  rows_per_lane_group;  // R in the kernel
+    int64_t                  block_elems;
+};
+
+constexpr FormatKernels kFormats[] = {
+    { CommonMulMatWeightFormat::Q4K, "moe_decode_mmid_q4_k", "moe_decode_swiglu_q4_k", 2, 256 },
+    { CommonMulMatWeightFormat::Q6K, "moe_decode_mmid_q6_k", "moe_decode_swiglu_q6_k", 4, 256 },
+    { CommonMulMatWeightFormat::Q8_0, "moe_decode_mmid_q8_0", "moe_decode_swiglu_q8_0", 4, 32 },
+    { CommonMulMatWeightFormat::MXFP4, "moe_decode_mmid_mxfp4", "moe_decode_swiglu_mxfp4", 4, 32 },
+};
+
+const FormatKernels * find_format(CommonMulMatWeightFormat format) {
+    for (const FormatKernels & f : kFormats) {
+        if (f.format == format) {
+            return &f;
+        }
+    }
+    return nullptr;
+}
+
+int64_t rows_per_workgroup(const FormatKernels & f) {
+    return (kThreadsPerGroup / 32) * (32 >> kLanesPerRowLog2) * f.rows_per_lane_group;
+}
+
+bool launch_moe_decode(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    const auto n      = parameters.find("output_size");
+    const auto routes = parameters.find("route_count");
+    const auto tokens = parameters.find("token_count");
+    const auto rows   = parameters.find("rows_per_workgroup");
+    if (n == parameters.end() || routes == parameters.end() || tokens == parameters.end() ||
+        rows == parameters.end() || n->second <= 0 || routes->second <= 0 || tokens->second <= 0 ||
+        rows->second <= 0) {
+        return false;
+    }
+    geometry.workgroup_count = { static_cast<uint32_t>((n->second + rows->second - 1) / rows->second),
+                                 static_cast<uint32_t>(routes->second), static_cast<uint32_t>(tokens->second) };
+    geometry.workgroup_size  = { static_cast<uint32_t>(kThreadsPerGroup), 1, 1 };
+    return true;
+}
+
+// Shapes the kernel handles: the routed ids are read at route_stride; the input row is shared
+// (input_rows 1) or per route. One expert per token (ZAYA1-8B) stays on the Loom decode GEMV: it
+// already streams at ~186 GB/s there, and this kernel measured 28.3 vs 25.3 us per gate_up
+// dispatch (ZAYA tg128 93.0 -> 91.5 tok/s) from its per-workgroup activation staging.
+const FormatKernels * admit(const CommonMulMatIdMatch & m) {
+    if (!m.matched() || m.token_count < 1 || m.token_count > kMaxTokens || m.route_count < 2 || m.input_size > kMaxInputSize ||
+        m.input_size % 32 != 0 || m.output_size < 1 || m.route_stride < m.route_count ||
+        (m.input_route_count != 1 && m.input_route_count != m.route_count) ||
+        m.route_ids->nb[0] != sizeof(int32_t)) {
+        return nullptr;
+    }
+    const FormatKernels * f = find_format(m.weight_format);
+    if (f == nullptr || m.input_size % f->block_elems != 0) {
+        return nullptr;
+    }
+    return f;
+}
+
+void add_parameters(Dispatch & dispatch, const CommonMulMatIdMatch & m, const FormatKernels & f) {
+    auto & p = dispatch.kernel.integer_parameters;
+    p.emplace("input_size", m.input_size);
+    p.emplace("output_size", m.output_size);
+    p.emplace("expert_count", m.expert_count);
+    p.emplace("route_count", m.route_count);
+    p.emplace("route_stride", m.route_stride);
+    p.emplace("input_rows", m.input_route_count);
+    p.emplace("lanes_per_row_log2", kLanesPerRowLog2);
+    p.emplace("token_count", m.token_count);
+    p.emplace("rows_per_workgroup", rows_per_workgroup(f));
+}
+
+size_t route_ids_bytes(const CommonMulMatIdMatch & m) {
+    return static_cast<size_t>((m.token_count - 1) * m.route_stride + m.route_count) * sizeof(int32_t);
+}
+
+bool match_moe_decode_mmid(const DispatchMatchContext & context, DispatchMatch & match) {
+    const CommonMulMatIdMatch m = common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan);
+    const FormatKernels *     f = admit(m);
+    if (f == nullptr) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(f->mmid));
+    add_parameters(dispatch, m, *f);
+    dispatch.bindings.push_back({ m.weight->id, 0, m.weight->byte_count });
+    dispatch.bindings.push_back({ m.input->id, 0, m.input->byte_count });
+    dispatch.bindings.push_back({ m.route_ids->id, 0, route_ids_bytes(m) });
+    dispatch.bindings.push_back({ m.output->id, 0, m.output->byte_count });
+    match.covered_nodes.push_back(context.root_index);
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+bool glu_is_plain_swiglu(const GraphNode & glu) {
+    if (glu.op != GGML_OP_GLU || glu.inputs.size() != 2 || !common_mul_mat_id_is_swiglu_params(glu.params)) {
+        return false;
+    }
+    const GluParams * params = op_params_as<GluParams>(glu.params);
+    return params == nullptr || !params->swapped;
+}
+
+bool match_moe_decode_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
+    const Graph &             graph = context.graph;
+    const CommonMulMatIdMatch root  = common_match_mul_mat_id_any_format(graph, context.root_node, context.plan);
+    const FormatKernels *     f     = admit(root);
+    if (f == nullptr) {
+        return false;
+    }
+    const std::vector<const GraphNode *> & consumers = graph.index().consumers(context.root_node->output);
+    if (consumers.size() != 1 || consumers.front() == nullptr || !glu_is_plain_swiglu(*consumers.front())) {
+        return false;
+    }
+    const GraphNode * glu          = consumers.front();
+    const bool        root_is_gate = glu->inputs[0] == context.root_node->output;
+    if (!root_is_gate && glu->inputs[1] != context.root_node->output) {
+        return false;
+    }
+    const ValueId     peer_value = root_is_gate ? glu->inputs[1] : glu->inputs[0];
+    const GraphNode * peer_node  = graph.index().producer(peer_value);
+    if (peer_node == nullptr || peer_node == context.root_node || peer_node->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const std::vector<const GraphNode *> & peer_consumers = graph.index().consumers(peer_value);
+    if (peer_consumers.size() != 1 || peer_consumers.front() != glu) {
+        return false;
+    }
+    const CommonMulMatIdMatch peer = common_match_mul_mat_id_any_format(graph, peer_node, context.plan);
+    if (!peer.matched() || peer.weight_format != root.weight_format || peer.input->id != root.input->id ||
+        peer.route_ids->id != root.route_ids->id || peer.input_size != root.input_size ||
+        peer.output_size != root.output_size || peer.token_count != root.token_count ||
+        peer.route_count != root.route_count || peer.route_stride != root.route_stride ||
+        peer.input_route_count != root.input_route_count || peer.expert_count != root.expert_count ||
+        peer.weight->byte_count != root.weight->byte_count) {
+        return false;
+    }
+    const Value * output = graph.values().find(glu->output);
+    if (output == nullptr || output->type != GGML_TYPE_F32 || !output->contiguous ||
+        !common_mul_mat_id_same_shape(*output, *root.output)) {
+        return false;
+    }
+    const CommonMulMatIdMatch & gate = root_is_gate ? root : peer;
+    const CommonMulMatIdMatch & up   = root_is_gate ? peer : root;
+
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(f->swiglu));
+    add_parameters(dispatch, root, *f);
+    dispatch.bindings.push_back({ gate.weight->id, 0, gate.weight->byte_count });
+    dispatch.bindings.push_back({ up.weight->id, 0, up.weight->byte_count });
+    dispatch.bindings.push_back({ root.input->id, 0, root.input->byte_count });
+    dispatch.bindings.push_back({ root.route_ids->id, 0, route_ids_bytes(root) });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+
+    if (!append_covered_node_index_once(graph, context.covered_nodes, context.root_node, match.covered_nodes) ||
+        !append_covered_node_index_once(graph, context.covered_nodes, peer_node, match.covered_nodes) ||
+        !append_covered_node_index_once(graph, context.covered_nodes, glu, match.covered_nodes)) {
+        return false;
+    }
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+}  // namespace
+
+void register_hip_moe_decode_dispatch(DispatchRegistryBuilder & registry) {
+    if (!hip_code_object_embedded("moe_decode_mmid")) {
+        return;
+    }
+    static const std::vector<const char *> kLaunch = { "input_size",   "output_size", "expert_count",
+                                                       "route_count",  "route_stride", "input_rows",
+                                                       "lanes_per_row_log2" };
+    static const std::vector<const char *> kWorkload = { "output_size", "route_count", "token_count",
+                                                         "rows_per_workgroup" };
+    for (const FormatKernels & f : kFormats) {
+        register_hip_kernel({ f.mmid,
+                              "moe_decode_mmid",
+                              { { "weight", ResourceAccess::Read },
+                                { "input", ResourceAccess::Read },
+                                { "route_ids", ResourceAccess::Read },
+                                { "output", ResourceAccess::Write } },
+                              kLaunch,
+                              kWorkload,
+                              launch_moe_decode });
+        register_hip_kernel({ f.swiglu,
+                              "moe_decode_mmid",
+                              { { "gate_weight", ResourceAccess::Read },
+                                { "up_weight", ResourceAccess::Read },
+                                { "input", ResourceAccess::Read },
+                                { "route_ids", ResourceAccess::Read },
+                                { "output", ResourceAccess::Write } },
+                              kLaunch,
+                              kWorkload,
+                              launch_moe_decode });
+    }
+    registry.add({ "hip.moe_decode.swiglu", GGML_OP_MUL_MAT_ID, DispatchMatchKind::Fused, 220,
+                   DispatchSource::Common, match_moe_decode_swiglu });
+    registry.add({ "hip.moe_decode.mmid", GGML_OP_MUL_MAT_ID, DispatchMatchKind::SingleOp, 160,
+                   DispatchSource::Common, match_moe_decode_mmid });
+}
+
+}  // namespace ggml::hrx

@@ -1,0 +1,14 @@
+addons/hip-hrx
+Copyright 2026 bong-water-water-bong
+
+Licensed under the Apache License, Version 2.0 (see the header of each file). Private
+distribution only; this does not change the copyright or license of the files.
+
+Third-party-derived code in this directory
+------------------------------------------
+
+None yet. Every kernel, matcher and tool here is our own work.
+
+When code derived from a third-party project is added (for example MIT-licensed GSQHalo
+kernels), list it here: the file(s), the upstream project and commit, the license, and the
+upstream copyright line, and keep the upstream license header in the derived file.
