@@ -16,8 +16,10 @@
 // Standalone check + timing of gptoss_attn_sink_decode.hip (gpt-oss-20b shapes: 64 heads, 8 kv heads,
 // head size 64, llama KV-cache layout), random data, CPU reference in double.
 // usage: gptoss-fa-harness <hsaco> <key_count> <splits> [iters] [shift]
-// shift > 0: also run with the same keys placed shift cells later (masked before) and report
-// whether the output is bitwise identical (KV-cell placement independence).
+// shift > 0: also run with the same keys placed shift cells later, with shift masked cells of random
+// (stale) K/V before them and shift % 37 more after them, and with random K/V written into the masked
+// hole; report whether each output is bitwise identical to the first (independent of KV-cell
+// placement and of what masked cells hold).
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -26,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 #define CHECK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_)); exit(1); } } while (0)
@@ -66,16 +69,32 @@ int main(int argc, char ** argv) {
     CHECK(hipEventRecord(t0)); for (int i = 0; i < iters; ++i) launch(); CHECK(hipEventRecord(t1)); CHECK(hipEventSynchronize(t1));
     float ms; CHECK(hipEventElapsedTime(&ms, t0, t1));
     if (argc > 5 && atoi(argv[5]) > 0) {
-        const uint32_t sh = atoi(argv[5]), n2 = n + sh;
+        const uint32_t sh = atoi(argv[5]), tail = sh % 37, n2 = sh + n + tail;
+        std::mt19937 rs(sh); std::normal_distribution<float> ns(0, 4);
+        auto run2 = [&](const std::vector<_Float16> & k2, const std::vector<_Float16> & v2, const std::vector<_Float16> & m2, uint32_t kc2, int64_t anc2) {
+            _Float16 *dk2, *dv2, *dm2; int64_t * danc2;
+            CHECK(hipMalloc(&dk2, k2.size() * 2)); CHECK(hipMalloc(&dv2, v2.size() * 2)); CHECK(hipMalloc(&dm2, m2.size() * 2)); CHECK(hipMalloc(&danc2, 8));
+            CHECK(hipMemcpy(dk2, k2.data(), k2.size() * 2, hipMemcpyHostToDevice)); CHECK(hipMemcpy(dv2, v2.data(), v2.size() * 2, hipMemcpyHostToDevice));
+            CHECK(hipMemcpy(dm2, m2.data(), m2.size() * 2, hipMemcpyHostToDevice)); CHECK(hipMemcpy(danc2, &anc2, 8, hipMemcpyHostToDevice));
+            uint32_t sp2 = std::min(32u, std::max(splits, (kc2 + spn - 1) / spn));  // the matcher's split count for kc2 keys
+            void * a2[] = { &dq, &dk2, &dv2, &dm2, &ds, &dout, &dpart, &dc, &danc2, &kc2, &heads, &kvh, &sp2, &spn, &qs, &kps, &khs, &vps, &vhs, &sb };
+            CHECK(hipModuleLaunchKernel(f, KV, sp2, 1, 256, 1, 1, 0, nullptr, a2, nullptr)); CHECK(hipDeviceSynchronize());
+            std::vector<float> o2(H * D); CHECK(hipMemcpy(o2.data(), dout, o2.size() * 4, hipMemcpyDeviceToHost));
+            CHECK(hipFree(dk2)); CHECK(hipFree(dv2)); CHECK(hipFree(dm2)); CHECK(hipFree(danc2));
+            double md = 0; for (size_t i = 0; i < o2.size(); ++i) md = std::max(md, (double) std::fabs(o2[i] - o0[i]));
+            return std::make_pair((int) !memcmp(o2.data(), o0.data(), o2.size() * 4), md);
+        };
+        // placed at cells [sh, sh + n), stale masked cells before and after
         std::vector<_Float16> k2((size_t) n2 * KV * D), v2((size_t) n2 * KV * D), m2(n2);
-        for (uint32_t t = 0; t < n2; ++t) { m2[t] = t < sh ? (_Float16) -INFINITY : mask[t - sh]; for (uint32_t i = 0; i < KV * D; ++i) { k2[(size_t) t * KV * D + i] = t < sh ? (_Float16) 7.0f : k[(size_t) (t - sh) * KV * D + i]; v2[(size_t) t * KV * D + i] = t < sh ? (_Float16) 3.0f : v[(size_t) (t - sh) * KV * D + i]; } }
-        _Float16 *dk2, *dv2, *dm2; CHECK(hipMalloc(&dk2, k2.size() * 2)); CHECK(hipMalloc(&dv2, v2.size() * 2)); CHECK(hipMalloc(&dm2, n2 * 2));
-        CHECK(hipMemcpy(dk2, k2.data(), k2.size() * 2, hipMemcpyHostToDevice)); CHECK(hipMemcpy(dv2, v2.data(), v2.size() * 2, hipMemcpyHostToDevice)); CHECK(hipMemcpy(dm2, m2.data(), n2 * 2, hipMemcpyHostToDevice));
-        uint32_t kc2 = n2; int64_t anc2 = n2 - 1; int64_t * danc2; CHECK(hipMalloc(&danc2, 8)); CHECK(hipMemcpy(danc2, &anc2, 8, hipMemcpyHostToDevice)); void * a2[] = { &dq, &dk2, &dv2, &dm2, &ds, &dout, &dpart, &dc, &danc2, &kc2, &heads, &kvh, &sp, &spn, &qs, &kps, &khs, &vps, &vhs, &sb };
-        CHECK(hipModuleLaunchKernel(f, KV, splits, 1, 256, 1, 1, 0, nullptr, a2, nullptr)); CHECK(hipDeviceSynchronize());
-        std::vector<float> o2(H * D); CHECK(hipMemcpy(o2.data(), dout, o2.size() * 4, hipMemcpyDeviceToHost));
-        double md = 0; for (size_t i = 0; i < o2.size(); ++i) md = std::max(md, (double) std::fabs(o2[i] - o0[i]));
-        printf("shift %u: bitwise identical %d, max diff %.3e\n", sh, (int) !memcmp(o2.data(), o0.data(), o2.size() * 4), md);
+        for (auto & x : k2) x = (_Float16) ns(rs); for (auto & x : v2) x = (_Float16) ns(rs);
+        for (uint32_t t = 0; t < n2; ++t) m2[t] = (_Float16) -INFINITY;
+        memcpy(&k2[(size_t) sh * KV * D], k.data(), (size_t) n * KV * D * 2); memcpy(&v2[(size_t) sh * KV * D], v.data(), (size_t) n * KV * D * 2); memcpy(&m2[sh], mask.data(), n * 2);
+        const auto r1 = run2(k2, v2, m2, n2, sh + n - 1);
+        // original placement, random K/V in the masked hole
+        std::vector<_Float16> k3(k.begin(), k.begin() + (size_t) n * KV * D), v3(v.begin(), v.begin() + (size_t) n * KV * D), m3(mask.begin(), mask.begin() + n);
+        for (uint32_t t = 0; t < n; ++t) if (std::isinf((float) mask[t])) for (uint32_t i = 0; i < KV * D; ++i) { k3[(size_t) t * KV * D + i] = (_Float16) ns(rs); v3[(size_t) t * KV * D + i] = (_Float16) ns(rs); }
+        const auto r2 = run2(k3, v3, m3, n, n - 1);
+        printf("shift %u (+%u after): bitwise identical %d, max diff %.3e | stale masked hole: bitwise identical %d, max diff %.3e\n", sh, tail, r1.first, r1.second, r2.first, r2.second);
     }
     printf("n=%u splits=%u: max err %.2e (max|ref| %.3g) repeat_identical %d | %.2f us\n", n, splits, err, mref, (int) rep, ms * 1e3 / iters);
 }

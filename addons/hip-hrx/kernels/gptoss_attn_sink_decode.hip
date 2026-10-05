@@ -154,12 +154,16 @@ gptoss_attn_sink_decode_d64(const float * __restrict__ q, const _Float16 * __res
         fetch(t0, kb, vb, mv_next);
     }
     for (; t0 < end; t0 += kWaves * kTile) {
-        // this tile's V row into LDS (lanes 0..15 dims 0..31, lanes 16..31 dims 32..63)
+        // this tile's V row into LDS (lanes 0..15 dims 0..31, lanes 16..31 dims 32..63). A masked or
+        // out-of-range key's row goes in as zeros: its P is 0, but the gfx11 f16 WMMA result still
+        // depends on the B values that a zero A weight multiplies (measured on gfx1151), so stale V in
+        // masked KV cells changed the rounding from request to request.
         {
-            uint4 * vd = reinterpret_cast<uint4 *>(&s_vt[wave][col][32 * hi]);
+            const bool live = mv_next != -INFINITY;
+            uint4 *    vd   = reinterpret_cast<uint4 *>(&s_vt[wave][col][32 * hi]);
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                vd[c] = vb[c];
+                vd[c] = live ? vb[c] : uint4{ 0u, 0u, 0u, 0u };
             }
         }
         float8 sc = (float8) 0.0f;
