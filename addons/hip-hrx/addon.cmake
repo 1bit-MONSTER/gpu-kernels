@@ -92,7 +92,10 @@ if(hip_FOUND)
             set_source_files_properties("${_glm_source}" PROPERTIES LANGUAGE CXX)
             add_executable(ggml-hrx-${_glm_tool} "${_glm_source}")
             target_link_libraries(ggml-hrx-${_glm_tool} PRIVATE hip::device)
-            target_compile_features(ggml-hrx-${_glm_tool} PRIVATE cxx_std_17)
+            # C++23, not the fork default (26): libstdc++ 16 makes placement new/delete constexpr in
+            # C++26 and clang 23 (TheRock) rejects its cuda_wrappers/new ("__device__ operator delete
+            # cannot overload __host__ __device__") in HIP translation units.
+            set_target_properties(ggml-hrx-${_glm_tool} PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
             target_compile_options(ggml-hrx-${_glm_tool} PRIVATE -Wno-missing-prototypes)  # kernels' __global__ functions
         endforeach()
     endif()
