@@ -22,7 +22,9 @@
 // block_q8_1_x4 copy of n, published as n's Q8_1 alternate so the next projections (the HIP QKV
 // and gate/up kernels, the Loom q8 matmuls) read it without their own quantize. On Qwen3 this
 // takes the attention output projection with ffn_norm, and the ffn down projection with the next
-// layer's attn_norm: two dispatches fewer per layer.
+// layer's attn_norm: two dispatches fewer per layer. Not in absorbed-MLA layers (deepseek2 / GLM-4.7-Flash:
+// from_mla_v_b, after_mla_attention): there the Loom projections, hip.glm_moe.norm and the GLM MLA input
+// matcher keep those norms, as the GLM decode path was measured.
 //
 // Priority 255 (Fused, MUL_MAT root): above the Loom projection + ADD matchers
 // (kquant.mul_mat_add.decode_f32 185, common.mul_mat_postops 180). GGML_HRX_DISABLE_DISPATCH=hip.gemv_add_norm
@@ -117,6 +119,44 @@ bool ready(const DispatchMatchContext & context, ValueId id) {
     return false;
 }
 
+// True when |id| is the absorbed-MLA attention output (deepseek2, GLM-4.7-Flash): through layout aliases and
+// CONT back to a MUL_MAT with a per-head (3D) weight, attn_v_b. That output projection and the ffn norm after
+// it stay with the Loom projection and hip.glm_moe.norm, as the GLM decode path was measured (tg128 66.0 vs
+// 65.2 tok/s with this matcher taking them).
+bool from_mla_v_b(const Graph & graph, ValueId id) {
+    for (int depth = 0; depth < 8; ++depth) {
+        const GraphNode * producer = graph.index().producer(id);
+        if (producer == nullptr || producer->inputs.empty()) {
+            return false;
+        }
+        if (producer->op == GGML_OP_MUL_MAT) {
+            const Value * w = value_of(graph, producer->inputs[0]);
+            return w != nullptr && w->ne[2] > 1;
+        }
+        if (producer->op != GGML_OP_CONT && !is_layout_alias_node(graph, *producer)) {
+            return false;
+        }
+        id = producer->inputs[0];
+    }
+    return false;
+}
+
+// True when |res_id| is the residual after an absorbed-MLA attention block, ADD(MUL_MAT(wo, MLA output), inpL):
+// the ffn down projection of a dense deepseek2 layer, whose next-layer attn_norm the GLM path also keeps on Loom.
+bool after_mla_attention(const Graph & graph, ValueId res_id) {
+    const GraphNode * add = graph.index().producer(res_id);
+    if (add == nullptr || !common_binary_node_is_add(*add)) {
+        return false;
+    }
+    for (ValueId in : add->inputs) {
+        const GraphNode * mm = graph.index().producer(in);
+        if (mm != nullptr && mm->op == GGML_OP_MUL_MAT && mm->inputs.size() == 2 && from_mla_v_b(graph, mm->inputs[1])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool overlaps(const Value & a, const Value & b) {
     if (a.byte_count == 0 || b.byte_count == 0 || a.storage != b.storage) {
         return false;
@@ -154,7 +194,7 @@ bool match_gemv_add_norm(const DispatchMatchContext & context, DispatchMatch & m
     // N <= 4096: the shapes measured faster (Qwen3 0.6B/4B/8B, hidden 1024/2560/4096). On Qwen3.8-27B
     // (hidden 5120) it was slower than the Loom projection + norm it replaced (tg64 12.38 -> 12.22).
     if (K < 256 || K % 256 != 0 || K > 65536 || N < 128 || N % 128 != 0 || N > 4096 || !f32_vector(x, K) ||
-        !f32_vector(mo, N)) {
+        !f32_vector(mo, N) || from_mla_v_b(graph, root->inputs[1])) {
         return false;
     }
     // ADD(mm, residual)
@@ -167,7 +207,7 @@ bool match_gemv_add_norm(const DispatchMatchContext & context, DispatchMatch & m
     const Value * res    = value_of(graph, res_id);
     const Value * y      = value_of(graph, add->output);
     if (!f32_vector(res, N) || !f32_vector(y, N) || y->alias_source.value >= 0 || !ready(context, res_id) ||
-        graph.index().producer(res_id) == nullptr) {
+        graph.index().producer(res_id) == nullptr || after_mla_attention(graph, res_id)) {
         return false;
     }
     // y may be the residual buffer itself (same element per thread), not a shifted overlap

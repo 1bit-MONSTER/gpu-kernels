@@ -62,7 +62,7 @@ example.
 | dispatch-hip-generic.cpp | `hip.concat_f32`, `hip.ssm_conv_f32` fallbacks below Loom | hip_concat_f32.hip, hip_ssm_conv_f32.hip |
 | dispatch-hip-zaya-cca-prefill.cpp | ZAYA CCA prompt q/k path as one dispatch | zaya_cca_prefill_qk_f32.hip |
 | dispatch-hip-qkv-rope.cpp | `hip.qkv_rope` (Fused MUL_MAT, 250): one-token Qwen3 attention input block (Q/K/V Q4_K/Q6_K projections, q/k RMS norm, NEOX rope, K/V f16 cache writes) as one dispatch | qkv_rope_decode.hip |
-| dispatch-hip-gemv-add-norm.cpp | `hip.gemv_add_norm` (Fused MUL_MAT, 255): one-token Q4_K/Q6_K projection + residual ADD + the following RMS_NORM x weight + q8_1_x4 quantize | gemv_add_norm_decode.hip |
+| dispatch-hip-gemv-add-norm.cpp | `hip.gemv_add_norm` (Fused MUL_MAT, 255): one-token Q4_K/Q6_K projection + residual ADD + the following RMS_NORM x weight + q8_1_x4 quantize; not in absorbed-MLA (deepseek2) layers, whose norms the GLM matchers below and Loom keep | gemv_add_norm_decode.hip |
 | dispatch-hip-fa-decode.cpp | `hip.fa_decode` (Fused FLASH_ATTN_EXT, 90): one-token attention, head 128, f16 KV, n_kv >= 1024, more than 4 KV heads (Loom decode split below 1024 cells and for <= 4 KV heads, e.g. ZAYA1, where it measured faster) | fa_decode.hip |
 | zaya-decode-dispatches.cpp | `register_hip_zaya_decode_dispatches` (one call from hip-hrx-addon.cpp, right after the CCA prefill matcher) registers the six ZAYA1 one-token matchers below; shared helpers `zaya_value_ready`, `zaya_router_parts` (zaya-decode-dispatches.h) | |
 | dispatch-hip-moe-top1.cpp | `hip.moe_top1.swiglu` (Fused MUL_MAT_ID, 700), `hip.moe_top1.down` (690): one-token top-1 MoE expert GEMVs, q8_1_x4 activations, Q4_K/Q6_K, with ZAYA's residual epilogue | moe_top1_q8.hip |
@@ -74,6 +74,9 @@ example.
 | dispatch-hip-gptoss-moe.cpp | `hip.gptoss_moe.gate_up` (Fused MUL_MAT_ID, 240): one-token MXFP4 gate+up expert GEMVs + both ADD_ID biases + SWIGLU_OAI; `hip.gptoss_moe.down_sum` (239): MXFP4 down GEMV + ADD_ID bias + route weights + route sum (+ residual ADD) | gptoss_moe_decode.hip |
 | dispatch-hip-gptoss-attn.cpp | `hip.gptoss.qkv` (Fused RMS_NORM, 260): norm x weight + Q/K/V Q8_0 GEMVs + biases; `hip.gptoss.router.add` (Fused ADD, 260) / `hip.gptoss.router.norm` (Fused RMS_NORM, 259): [residual ADD] + norm + f32 router + bias + top-k ARGSORT/GET_ROWS + SOFT_MAX; `hip.gptoss.attn_sink` (Fused FLASH_ATTN_EXT, 260): one-token attention with sinks, head 64, f16 K/V, split-K (prompts keep the attention-sink hook above) | gptoss_qkv_decode.hip, gptoss_router_decode.hip, gptoss_attn_sink_decode.hip |
 | dispatch-hip-gptoss-rope.cpp | `hip.gptoss.rope_kv` (Fused ROPE, 260): one-token NEOX ROPE(Q), ROPE(K), K and V f16 cache SET_ROWS as one dispatch | gptoss_rope_kv_decode.hip |
+| glm-decode-dispatches.cpp | `register_hip_glm_decode_dispatches` (one call from hip-hrx-addon.cpp, right after the gpt-oss matchers; MLA then MoE, as in the source build) registers the two GLM-4.7-Flash one-token matcher files below | |
+| dispatch-hip-glm-mla.cpp | `hip.glm_mla.qkv_a` (Fused MUL_MAT, 690): q_a (Q4_K) + kv_a (Q8_0) of the same normed input in one dispatch; `hip.glm_mla.prep` (Fused MUL_MAT, 700): k_b, q_pe/k_pe rope, kv_cmpr norm, Qcur/Kcur concat, K cache SET_ROWS (8 -> 1); `hip.glm_mla.attn` (Fused FLASH_ATTN_EXT, 700): one-token absorbed-MLA attention (576-wide f16 K, V = first 512 columns), split-K + merge with attn_v_b and the CONT after it | glm_mla_decode.hip |
+| dispatch-hip-glm-moe.cpp | `hip.glm_moe.router` (Fused MUL_MAT, 650): f32 router + sigmoid + bias + top-k + weight norm/scale (9 -> 1); `hip.glm_moe.norm` (Fused RMS_NORM, 360): ffn norm x weight with its q8_1_x4 copy; `hip.glm_moe.tail_split` (Fused MUL, 651) / `hip.glm_moe.tail` (650): weighted expert sum + shared-expert down (Q6_K) + shared and residual ADDs. `GGML_HRX_DISABLE_DISPATCH=hip.glm_` turns all GLM matchers off | glm_moe_decode.hip, glm_norm_q8.hip |
 
 Each matcher file's header comment has the pattern, priorities and switches. `GGML_HRX_DISABLE_DISPATCH=hip.`
 turns every HIP matcher off; `GGML_HRX_LOG_DISPATCH=1` prints what matched.
@@ -84,12 +87,15 @@ their headers), `tools/moe-decode-harness.cpp` + `tools/moe_decode_dump.py`, `ha
 + `harness/zaya_cca_ref.py`, `tools/gptoss-moe-harness.cpp` + `tools/gptoss_moe_dump.py`,
 `tools/gptoss-attn-harness.cpp` (router + QKV), `tools/gptoss-fa-harness.cpp` (attention sinks; HIP module API on
 the raw code objects, built by addon.cmake when the HIP CMake package is found, e.g.
-`-Dhip_DIR=$(rocm-sdk path --cmake)/hip`).
+`-Dhip_DIR=$(rocm-sdk path --cmake)/hip`), `harness/glm-mla-decode-harness.hip` and
+`harness/glm-moe-decode-harness.hip` (GLM-4.7-Flash decode kernels against a CPU reference on random inputs; built
+by addon.cmake as `ggml-hrx-glm-{mla,moe}-decode-harness` under the same condition, with a clang C++ compiler).
 
 Source history: the hip-all integration branch on strixhalo (`~/wt/hip-all`, 1bit/hip-all 3a4fe8b;
 commits 8fc4895..3a4fe8b on top of the plumbing commit d567c41), never pushed anywhere public. The ZAYA1
 decode kernels: strixhalo `~/wt/loom-zaya-decode`, 1bit/zaya-decode-hip bd9ea7c..143ff56 on hip-all 3a4fe8b. The gpt-oss
-decode kernels: strixhalo `~/wt/loom-gptoss-decode`, 1bit/gptoss-decode-hip 41cb30e..3b099a1 on hip-all 3a4fe8b.
+decode kernels: strixhalo `~/wt/loom-gptoss-decode`, 1bit/gptoss-decode-hip 41cb30e..3b099a1 on hip-all 3a4fe8b. The GLM-4.7-Flash
+decode kernels: strixhalo `~/wt/loom-glm-decode`, 1bit/glm-decode-hip e23bdcf..b4ebcbf on hip-all 3a4fe8b.
 The MXFP4/Q6_K prompt-GEMM changes in `kernels/hrx_prefill_gemm.hip` (MXFP4 e8m0 scale folded into the f16
 code LUT with an exact fallback for out-of-range scales, permute-LUT decode, unaligned 128-bit Q6_K/MXFP4 loads,
 Q6_K prefetch) came from a GEAK run (AMD-AGI/GEAK v4.1.0 + our gfx1151 backport, Apache-2.0) supervised by us

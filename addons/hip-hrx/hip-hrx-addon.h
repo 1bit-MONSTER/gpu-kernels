@@ -41,5 +41,8 @@ void register_hip_zaya_decode_dispatches(DispatchRegistryBuilder & registry);  /
 void register_hip_gptoss_moe_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_gptoss_attn_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_gptoss_rope_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_glm_mla_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_glm_moe_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_glm_decode_dispatches(DispatchRegistryBuilder & registry);  // glm-decode-dispatches.cpp
 
 }  // namespace ggml::hrx

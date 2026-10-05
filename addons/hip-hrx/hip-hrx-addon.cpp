@@ -36,6 +36,7 @@ void ggml_hrx_hip_addon_register(DispatchRegistryBuilder & registry) {
     register_hip_gptoss_moe_dispatch(registry);
     register_hip_gptoss_attn_dispatch(registry);
     register_hip_gptoss_rope_dispatch(registry);
+    register_hip_glm_decode_dispatches(registry);
     register_hip_qkv_rope_dispatch(registry);
     register_hip_gemv_add_norm_dispatch(registry);
     register_hip_fa_decode_dispatch(registry);

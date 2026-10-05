@@ -67,6 +67,10 @@ add_dependencies(ggml-hrx-zaya-dense-bench ggml-hrx-hip-code-objects)
 
 # gpt-oss decode harnesses (HIP module API on the raw code objects; test tools only). Built when the
 # HIP CMake package is found, e.g. -Dhip_DIR=$(rocm-sdk path --cmake)/hip; skipped otherwise.
+# GPU_TARGETS (hip::device's --offload-arch list) follows GGML_HRX_HIP_TARGETS unless set by the caller.
+if(NOT DEFINED GPU_TARGETS)
+    set(GPU_TARGETS ${GGML_HRX_HIP_TARGETS})
+endif()
 find_package(hip CONFIG QUIET)
 if(hip_FOUND)
     foreach(_gptoss_tool gptoss-moe-harness gptoss-attn-harness gptoss-fa-harness)
@@ -74,4 +78,16 @@ if(hip_FOUND)
         target_link_libraries(ggml-hrx-${_gptoss_tool} PRIVATE hip::host)
         target_compile_features(ggml-hrx-${_gptoss_tool} PRIVATE cxx_std_17)
     endforeach()
+    # GLM-4.7-Flash decode harnesses: the kernel sources compiled as HIP next to a CPU reference, on random
+    # inputs (test tools only). Need a clang C++ compiler that takes -x hip (amdclang++, as GGML_HRX builds use).
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        foreach(_glm_tool glm-mla-decode-harness glm-moe-decode-harness)
+            set(_glm_source "${CMAKE_CURRENT_LIST_DIR}/harness/${_glm_tool}.hip")
+            set_source_files_properties("${_glm_source}" PROPERTIES LANGUAGE CXX)
+            add_executable(ggml-hrx-${_glm_tool} "${_glm_source}")
+            target_link_libraries(ggml-hrx-${_glm_tool} PRIVATE hip::device)
+            target_compile_features(ggml-hrx-${_glm_tool} PRIVATE cxx_std_17)
+            target_compile_options(ggml-hrx-${_glm_tool} PRIVATE -Wno-missing-prototypes)  # kernels' __global__ functions
+        endforeach()
+    endif()
 endif()
