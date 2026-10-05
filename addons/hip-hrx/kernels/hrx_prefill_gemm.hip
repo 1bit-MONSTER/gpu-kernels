@@ -78,7 +78,7 @@ static __device__ __forceinline__ uint32_t ld_u16(const uint8_t * p) { return *(
 template <int ND>
 static __device__ __forceinline__ uint32_t ld_dwords(const uint8_t * p, uint32_t (&d)[ND]) {
     const uintptr_t  addr = reinterpret_cast<uintptr_t>(p);
-    const uint32_t * base = reinterpret_cast<const uint32_t *>(addr & ~uintptr_t(3));
+    const uint32_t * base = reinterpret_cast<const uint32_t *>(p - (addr & 3));
     #pragma unroll
     for (int i = 0; i < ND; ++i) {
         d[i] = base[i];
@@ -113,10 +113,36 @@ static __device__ __forceinline__ half16 codes_to_half16(const uint32_t (&c)[4],
 
 // One 32-wide K block of one weight row: two 16-element f16 fragments of exact integer codes,
 // their scales (s0 for elements 0..15, s1 for 16..31) and the Q4_K min term.
+// MXFP4: the scale is folded into b0/b1 (exact) and the WMMAs accumulate straight into the f32
+// result; lanes whose scale cannot be folded get zero codes there and are flagged in unfolded
+// (wave-uniform: any lane), then handled by a separate scaled pass from q / s0 (rare).
 struct WeightBlock {
     half16 b0, b1;
     float  s0, s1, mn;
+    bool   unfolded;
+    uint4  q;
+    bool   ok;
 };
+
+// MXFP4 e2m1 codes x2 -> f16 halves: byte LUT of the f16 high bytes (0 1 2 3 | 4 6 8 12 at lut_lo |
+// lut_hi), sign ORed into bit 7 under sgn_mask. Low nibbles -> h0 (elements 0..15), high -> h1.
+static __device__ __forceinline__ void mxfp4_codes(const uint4 & qv, uint32_t lut_lo, uint32_t lut_hi,
+                                                   uint32_t sgn_mask, half16 & o0, half16 & o1) {
+    const uint32_t q[4] = { qv.x, qv.y, qv.z, qv.w };
+    u32x8 h0, h1;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t w  = q[i];
+        const uint32_t b0 = __builtin_amdgcn_perm(lut_hi, lut_lo, w & 0x07070707u) | ((w << 4) & sgn_mask);
+        const uint32_t b1 = __builtin_amdgcn_perm(lut_hi, lut_lo, (w >> 4) & 0x07070707u) | (w & sgn_mask);
+        h0[2 * i]     = __builtin_amdgcn_perm(0u, b0, 0x010C000Cu);
+        h0[2 * i + 1] = __builtin_amdgcn_perm(0u, b0, 0x030C020Cu);
+        h1[2 * i]     = __builtin_amdgcn_perm(0u, b1, 0x010C000Cu);
+        h1[2 * i + 1] = __builtin_amdgcn_perm(0u, b1, 0x030C020Cu);
+    }
+    o0 = __builtin_bit_cast(half16, h0);
+    o1 = __builtin_bit_cast(half16, h1);
+}
 
 static __device__ __forceinline__ float f16_lo(uint32_t bits) {
     return (float) __builtin_bit_cast(half2v, bits)[0];
@@ -124,11 +150,18 @@ static __device__ __forceinline__ float f16_lo(uint32_t bits) {
 
 // Raw bytes of one 32-wide K block of one weight row, fetched ahead of use (fetch_weight_block)
 // and turned into WMMA operands later (decode_weight_block).
+// Q6_K / MXFP4 blocks are only 2- / 1-byte aligned: they are fetched with unaligned dword loads
+// (gfx11 HSA runs in unaligned access mode; the compiler emits global_load_b128 at byte offsets),
+// which saves the extra dword per run and the alignbyte shuffles.
+typedef uint4    uint4_u __attribute__((aligned(1)));
+typedef uint32_t u32_u   __attribute__((aligned(1)));
+typedef uint16_t u16_u   __attribute__((aligned(1)));
+
 template <int FMT> struct WeightRaw;
 template <> struct WeightRaw<HRX_FMT_Q8_0>  { uint32_t d[9]; uint32_t o; };
 template <> struct WeightRaw<HRX_FMT_Q4_K>  { uint4 hd, lo, hi; };
-template <> struct WeightRaw<HRX_FMT_Q6_K>  { uint32_t l[9], h[9]; uint32_t ol, oh, sc, dbits; };
-template <> struct WeightRaw<HRX_FMT_MXFP4> { uint32_t d[5]; uint32_t o; };
+template <> struct WeightRaw<HRX_FMT_Q6_K>  { uint4 l0, l1, h0, h1; uint32_t sc, dbits; };
+template <> struct WeightRaw<HRX_FMT_MXFP4> { uint4 q; uint32_t e; };
 
 template <int FMT>
 static __device__ __forceinline__ WeightRaw<FMT> fetch_weight_block(const uint8_t * row, uint32_t kb) {
@@ -146,12 +179,18 @@ static __device__ __forceinline__ WeightRaw<FMT> fetch_weight_block(const uint8_
         const uint8_t * sb  = row + (size_t) (kb >> 3) * 210;
         const uint32_t  idx = kb & 7;
         const uint32_t  H = idx >> 2, Q = idx & 3;
-        r.ol    = ld_dwords(sb + 64 * H + 32 * (Q & 1), r.l);
-        r.oh    = ld_dwords(sb + 128 + 32 * H, r.h);
-        r.sc    = ld_u16(sb + 192 + 8 * H + 2 * Q);
-        r.dbits = ld_u16(sb + 208);
+        const uint4_u * l = (const uint4_u *) (sb + 64 * H + 32 * (Q & 1));
+        const uint4_u * h = (const uint4_u *) (sb + 128 + 32 * H);
+        r.l0    = l[0];
+        r.l1    = l[1];
+        r.h0    = h[0];
+        r.h1    = h[1];
+        r.sc    = *(const u16_u *) (sb + 192 + 8 * H + 2 * Q);
+        r.dbits = *(const u16_u *) (sb + 208);
     } else {
-        r.o = ld_dwords(row + (size_t) kb * 17, r.d);
+        const uint8_t * b = row + (size_t) kb * 17;
+        r.e = *(const u32_u *) b;  // scale byte in bits 0..7 (a full dword: no 16-bit register halves)
+        r.q = *(const uint4_u *) (b + 1);
     }
     return r;
 }
@@ -159,7 +198,8 @@ static __device__ __forceinline__ WeightRaw<FMT> fetch_weight_block(const uint8_
 template <int FMT>
 static __device__ __forceinline__ WeightBlock decode_weight_block(const WeightRaw<FMT> & r, uint32_t kb) {
     WeightBlock wb;
-    wb.mn = 0.0f;
+    wb.mn       = 0.0f;
+    wb.unfolded = false;
     if constexpr (FMT == HRX_FMT_Q8_0) {
         const float sd = f16_lo(r.o ? r.d[0] >> 16 : r.d[0]);
         uint32_t    c0[4], c1[4];
@@ -199,14 +239,14 @@ static __device__ __forceinline__ WeightBlock decode_weight_block(const WeightRa
     } else if constexpr (FMT == HRX_FMT_Q6_K) {
         const uint32_t Q   = kb & 3;
         const uint32_t lsh = (Q >> 1) * 4;
-        const uint32_t hsh = 2 * Q;
+        const uint32_t hrot = (2 * Q - 4) & 31;  // rotate the 2 high bits of each byte to bits 4..5
         const float    d   = f16_lo(r.dbits);
+        const uint32_t l[8] = { r.l0.x, r.l0.y, r.l0.z, r.l0.w, r.l1.x, r.l1.y, r.l1.z, r.l1.w };
+        const uint32_t h[8] = { r.h0.x, r.h0.y, r.h0.z, r.h0.w, r.h1.x, r.h1.y, r.h1.z, r.h1.w };
         uint32_t       c0[4], c1[4];
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const uint32_t l4 = take32(r.l[i], r.l[i + 1], r.ol);
-            const uint32_t h4 = take32(r.h[i], r.h[i + 1], r.oh);
-            const uint32_t v  = ((l4 >> lsh) & 0x0F0F0F0Fu) | (((h4 >> hsh) & 0x03030303u) << 4);
+            const uint32_t v = ((l[i] >> lsh) & 0x0F0F0F0Fu) | (__builtin_amdgcn_alignbit(h[i], h[i], hrot) & 0x30303030u);
             if (i < 4) {
                 c0[i] = v;
             } else {
@@ -218,31 +258,21 @@ static __device__ __forceinline__ WeightBlock decode_weight_block(const WeightRa
         wb.s0 = d * (float) (int8_t) (r.sc & 0xFF);
         wb.s1 = d * (float) (int8_t) (r.sc >> 8);
     } else {  // MXFP4: e8m0 scale byte + 16 bytes of e2m1 code pairs
-        const uint32_t e    = __builtin_amdgcn_alignbyte(r.d[1], r.d[0], r.o) & 0xFF;
+        // value = (e2m1 x2) * 2^(e - 128). e2m1 x2 (0 1 2 3 4 6 8 12) are f16 with a zero low byte; for
+        // e in [114, 140] the power of two is added to the exponents of the nonzero LUT entries (they
+        // stay normal f16), so the codes go into the WMMA already scaled, exactly.
+        const uint32_t e    = r.e & 0xFFu;
+        const bool     ok   = e - 114u <= 26u;
+        const uint32_t adj  = (e - 128u) << 2;  // exponent step per LUT byte (mod 2^32)
+        const uint32_t lo   = ok ? 0x42403C00u + adj * 0x01010100u : 0u;
+        const uint32_t hi   = ok ? 0x4A484644u + adj * 0x01010101u : 0u;
+        mxfp4_codes(r.q, lo, hi, ok ? 0x80808080u : 0u, wb.b0, wb.b1);
         const uint32_t bits = e < 2 ? (0x00200000u << e) : ((e - 1) << 23);
-        const float    sd   = __builtin_bit_cast(float, bits);
-        uint32_t       c0[4], c1[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t w = take32(r.d[i], r.d[i + 1], r.o + 1);
-            #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const uint32_t c   = (w >> (4 * half)) & 0x0F0F0F0Fu;
-                // magnitude x2 of e2m1: 0 1 2 3 4 6 8 12; stored as 12 +/- magnitude
-                const uint32_t mag = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, c & 0x07070707u);
-                const uint32_t neg = ((c >> 3) & 0x01010101u) * 0xFFu;
-                const uint32_t v   = (neg & (0x0C0C0C0Cu - mag)) | (~neg & (0x0C0C0C0Cu + mag));
-                if (half == 0) {
-                    c0[i] = v;
-                } else {
-                    c1[i] = v;
-                }
-            }
-        }
-        wb.b0 = codes_to_half16(c0, (_Float16) 12.0f);
-        wb.b1 = codes_to_half16(c1, (_Float16) 12.0f);
-        wb.s0 = sd;
-        wb.s1 = sd;
+        wb.s0       = __builtin_bit_cast(float, bits);
+        wb.s1       = wb.s0;
+        wb.unfolded = __builtin_amdgcn_ballot_w32(!ok) != 0;
+        wb.q        = r.q;
+        wb.ok       = ok;
     }
     return wb;
 }
@@ -367,6 +397,76 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
 
             for (uint32_t b = 0; b < blocks; ++b) {
                 const uint32_t kb = (k0 >> 5) + b;
+                if constexpr (PF && FMT == HRX_FMT_MXFP4 && NF == 1) {
+                    // the whole chunk at once (b == 0 here): every remaining weight block of the chunk is
+                    // fetched up front so their loads are in flight together, then consumed in order
+                    constexpr int NB = KCT / 32;
+                    WeightRaw<FMT> rq[NB];
+                    rq[0] = raw[0];
+                    #pragma unroll
+                    for (int bb = 1; bb < NB; ++bb) {
+                        // unconditional (clamped to the chunk's last block) so the loads are counted exactly
+                        rq[bb] = fetch_weight_block<FMT>(wrow[0], kb + (bb < (int) blocks ? bb : blocks - 1));
+                    }
+                    #pragma unroll
+                    for (int bb = 0; bb < NB; ++bb) {
+                        if (bb >= (int) blocks) {
+                            break;
+                        }
+                        const WeightBlock wb = decode_weight_block<FMT>(rq[bb], kb + bb);
+                        #pragma unroll
+                        for (int i = 0; i < MF; ++i) {
+                            if (m0 + i * 16 >= row_count) {
+                                break;  // wave-uniform: the rest of the tile has no rows
+                            }
+                            const _Float16 * src = &a_lds[i * 16 + (lane & 15)][32 * bb];
+                            acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*(const half16 *) src, wb.b0, acc[i][0]);
+                            acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*(const half16 *) (src + 16), wb.b1, acc[i][0]);
+                        }
+                        if (__builtin_expect(wb.unfolded, 0)) {
+                            // lanes whose scale is outside the foldable range: unscaled codes, f32 scale
+                            half16 c0, c1;
+                            mxfp4_codes(wb.q, wb.ok ? 0u : 0x42403C00u, wb.ok ? 0u : 0x4A484644u,
+                                        wb.ok ? 0u : 0x80808080u, c0, c1);
+                            #pragma unroll
+                            for (int i = 0; i < MF; ++i) {
+                                if (m0 + i * 16 >= row_count) {
+                                    break;
+                                }
+                                const _Float16 * src = &a_lds[i * 16 + (lane & 15)][32 * bb];
+                                float8 t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*(const half16 *) src, c0, (float8) 0.0f);
+                                t        = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*(const half16 *) (src + 16), c1, t);
+                                acc[i][0] += wb.s0 * t;
+                            }
+                        }
+                    }
+                    break;
+                }
+                if constexpr (PF && FMT == HRX_FMT_Q6_K) {
+                    // one weight fragment at a time: only the prefetched raw bytes of both fragments
+                    // and one decoded fragment are live (fits the VGPR budget without spilling)
+                    #pragma unroll
+                    for (int j = 0; j < NF; ++j) {
+                        const WeightBlock wb = decode_weight_block<FMT>(raw[j], kb);
+                        if (b + 1 < blocks) {
+                            raw[j] = fetch_weight_block<FMT>(wrow[j], kb + 1);
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < MF; ++i) {
+                            if (m0 + i * 16 >= row_count) {
+                                break;  // wave-uniform: the rest of the tile has no rows
+                            }
+                            const _Float16 * src = &a_lds[i * 16 + (lane & 15)][32 * b];
+                            const half16     a0  = *(const half16 *) src;
+                            const half16     a1  = *(const half16 *) (src + 16);
+                            const float8 t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, wb.b0, (float8) 0.0f);
+                            acc[i][j] += wb.s0 * t0;
+                            const float8 t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, wb.b1, (float8) 0.0f);
+                            acc[i][j] += wb.s1 * t1;
+                        }
+                    }
+                    continue;
+                }
                 WeightBlock wbs[2];
                 #pragma unroll
                 for (int j = 0; j < NF; ++j) {
@@ -399,14 +499,39 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
                         const WeightBlock & wb = wbs[j];
                         if constexpr (FMT == HRX_FMT_Q6_K) {
                             const float8 t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, wb.b0, (float8) 0.0f);
+                            acc[i][j] += wb.s0 * t0;
                             const float8 t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, wb.b1, (float8) 0.0f);
-                            acc[i][j] += wb.s0 * t0 + wb.s1 * t1;
+                            acc[i][j] += wb.s1 * t1;
+                        } else if constexpr (FMT == HRX_FMT_MXFP4) {
+                            acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, wb.b0, acc[i][j]);
+                            acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, wb.b1, acc[i][j]);
                         } else {
                             float8 t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, wb.b0, (float8) 0.0f);
                             t        = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, wb.b1, t);
                             acc[i][j] += wb.s0 * t;
                             if constexpr (FMT == HRX_FMT_Q4_K) {
                                 acc[i][j] -= wb.mn * xs;
+                            }
+                        }
+                    }
+                }
+                if constexpr (FMT == HRX_FMT_MXFP4) {
+                    #pragma unroll
+                    for (int j = 0; j < NF; ++j) {
+                        if (__builtin_expect(wbs[j].unfolded, 0)) {
+                            // lanes whose scale is outside the foldable range: unscaled codes, f32 scale
+                            half16 c0, c1;
+                            mxfp4_codes(wbs[j].q, wbs[j].ok ? 0u : 0x42403C00u, wbs[j].ok ? 0u : 0x4A484644u,
+                                        wbs[j].ok ? 0u : 0x80808080u, c0, c1);
+                            #pragma unroll
+                            for (int i = 0; i < MF; ++i) {
+                                if (m0 + i * 16 >= row_count) {
+                                    break;
+                                }
+                                const _Float16 * src = &a_lds[i * 16 + (lane & 15)][32 * b];
+                                float8 t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*(const half16 *) src, c0, (float8) 0.0f);
+                                t        = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*(const half16 *) (src + 16), c1, t);
+                                acc[i][j] += wbs[j].s0 * t;
                             }
                         }
                     }
@@ -489,7 +614,7 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
 
 // <fmt>_m<rows per tile>_w<waves>: a workgroup covers 32 * waves weight rows (16 * waves outputs for swiglu)
 HRX_PREFILL_MMID(hrx_prefill_mmid_q4_k_m64_w4, HRX_FMT_Q4_K, 64, 4, true)
-HRX_PREFILL_MMID(hrx_prefill_mmid_q6_k_m64_w4, HRX_FMT_Q6_K, 64, 4, false)
+HRX_PREFILL_MMID(hrx_prefill_mmid_q6_k_m64_w4, HRX_FMT_Q6_K, 64, 4, true)
 HRX_PREFILL_MMID(hrx_prefill_mmid_q8_0_m64_w4, HRX_FMT_Q8_0, 64, 4, true)
 HRX_PREFILL_MMID_SWIGLU(hrx_prefill_mmid_swiglu_q4_k_m64_w4, HRX_FMT_Q4_K, 64, 4, true)
 // 128-row tiles: one 16-row weight fragment per wave (16 * waves weight rows), K chunks of 128

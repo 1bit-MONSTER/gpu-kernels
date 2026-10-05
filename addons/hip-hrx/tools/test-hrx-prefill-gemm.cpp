@@ -26,6 +26,10 @@
 // Exit 0 when the result matches the reference with f16-rounded activations to 2e-3 of the row scale.
 // Environment: KERNEL (export name; default hrx_prefill_<mode>_<fmt>_m<m_tile>_w<NW>), NW (waves, default 4),
 // COLS (output columns per workgroup), SKEW (routing popularity 1 / (1 + rank / SKEW), 0 = uniform), SEED.
+// REF_CACHE=<dir>: keep the CPU reference in <dir> (keyed by file, tensor, mode, shape, seed, skew) and
+// reuse it. GPU_LOCK=<file>: flock it after the CPU reference and hold it for every GPU step (shared box).
+// TCTL_MAX=<C>: refuse the GPU part (exit 4) when k10temp Tctl is at or above it. REF_ONLY=1: stop after the
+// (cached) reference, before touching the GPU.
 //
 // Not part of the CMake build. Build from the source tree root:
 //   amdclang++ -O2 -std=c++17 <gpu-kernels>/addons/hip-hrx/tools/test-hrx-prefill-gemm.cpp -I ggml/include -I <hrx-system>/libhrx/include
@@ -48,6 +52,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define CHECK(expr)                                                                 \
     do {                                                                            \
@@ -82,6 +92,31 @@ template <typename F> static void parallel_for(size_t n, F f) {
         });
     }
     for (auto & t : th) t.join();
+}
+
+// k10temp Tctl in C, or -1 when not found
+static int read_tctl() {
+    DIR * d = opendir("/sys/class/hwmon");
+    if (!d) return -1;
+    int t = -1;
+    while (dirent * e = readdir(d)) {
+        const std::string base = std::string("/sys/class/hwmon/") + e->d_name;
+        FILE * f = fopen((base + "/name").c_str(), "r");
+        if (!f) continue;
+        char name[64] = {};
+        const bool ok = fgets(name, sizeof(name), f) != nullptr;
+        fclose(f);
+        if (!ok || strncmp(name, "k10temp", 7) != 0) continue;
+        FILE * tf = fopen((base + "/temp1_input").c_str(), "r");
+        if (tf) {
+            long v = 0;
+            if (fscanf(tf, "%ld", &v) == 1) t = (int) (v / 1000);
+            fclose(tf);
+        }
+        break;
+    }
+    closedir(d);
+    return t;
 }
 
 int main(int argc, char ** argv) {
@@ -186,8 +221,24 @@ int main(int argc, char ** argv) {
 
     // reference (f32 activations and f16-rounded activations)
     std::vector<float> ref(out_elems, 0.0f), ref16(out_elems, 0.0f);
+    std::string cache_path;
+    if (const char * rc = getenv("REF_CACHE")) {
+        struct stat sb = {};
+        stat(argv[2], &sb);
+        std::string key = std::string(argv[2]) + "|" + argv[3] + "|" + mode + "|" + std::to_string(T) + "|" + std::to_string(A6) +
+                          "|" + std::to_string(A7) + "|" + std::to_string(seed) + "|" + (getenv("SKEW") ? getenv("SKEW") : "4") +
+                          "|" + std::to_string((long long) sb.st_size) + "|" + std::to_string((long long) sb.st_mtime);
+        cache_path = std::string(rc) + "/ref-" + std::to_string(std::hash<std::string>{}(key)) + ".bin";
+    }
+    bool have_ref = false;
+    if (!cache_path.empty()) {
+        if (FILE * f = fopen(cache_path.c_str(), "rb")) {
+            have_ref = fread(ref.data(), 4, out_elems, f) == out_elems && fread(ref16.data(), 4, out_elems, f) == out_elems;
+            fclose(f);
+        }
+    }
     const auto * tr = ggml_get_type_traits(wt->type);
-    parallel_for(G, [&](size_t g) {
+    if (!have_ref) parallel_for(G, [&](size_t g) {
         std::vector<float> wf((size_t) N * K), wu(swiglu ? (size_t) N * K : 0);
         for (uint32_t n = 0; n < N; ++n) tr->to_float(wdata.data() + g * w_nb_g + (size_t) n * w_nb_n, wf.data() + (size_t) n * K, K);
         if (swiglu) for (uint32_t n = 0; n < N; ++n) tr->to_float(wup.data() + g * w_nb_g + (size_t) n * w_nb_n, wu.data() + (size_t) n * K, K);
@@ -217,6 +268,34 @@ int main(int argc, char ** argv) {
             }
         }
     });
+    if (!have_ref && !cache_path.empty()) {
+        const std::string tmp = cache_path + "." + std::to_string(getpid());
+        if (FILE * f = fopen(tmp.c_str(), "wb")) {
+            const bool ok = fwrite(ref.data(), 4, out_elems, f) == out_elems && fwrite(ref16.data(), 4, out_elems, f) == out_elems;
+            fclose(f);
+            if (ok) rename(tmp.c_str(), cache_path.c_str()); else unlink(tmp.c_str());
+        }
+    }
+
+    if (getenv("REF_ONLY")) {
+        return 0;
+    }
+
+    // GPU part: optional box lock (held until exit) and thermal refusal
+    if (const char * lp = getenv("GPU_LOCK")) {
+        const int fd = open(lp, O_RDWR | O_CREAT, 0644);
+        if (fd < 0 || flock(fd, LOCK_EX) != 0) {
+            std::fprintf(stderr, "FAIL: cannot lock %s\n", lp);
+            return 1;
+        }
+    }
+    if (const char * tm = getenv("TCTL_MAX")) {
+        const int t = read_tctl();
+        if (t >= atoi(tm)) {
+            std::fprintf(stderr, "FAIL: Tctl %d C >= %s C, GPU part refused\n", t, tm);
+            return 4;
+        }
+    }
 
     // device
     CHECK(hrx_gpu_initialize(0));

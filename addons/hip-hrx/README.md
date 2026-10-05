@@ -90,6 +90,13 @@ Source history: the hip-all integration branch on strixhalo (`~/wt/hip-all`, 1bi
 commits 8fc4895..3a4fe8b on top of the plumbing commit d567c41), never pushed anywhere public. The ZAYA1
 decode kernels: strixhalo `~/wt/loom-zaya-decode`, 1bit/zaya-decode-hip bd9ea7c..143ff56 on hip-all 3a4fe8b. The gpt-oss
 decode kernels: strixhalo `~/wt/loom-gptoss-decode`, 1bit/gptoss-decode-hip 41cb30e..3b099a1 on hip-all 3a4fe8b.
+The MXFP4/Q6_K prompt-GEMM changes in `kernels/hrx_prefill_gemm.hip` (MXFP4 e8m0 scale folded into the f16
+code LUT with an exact fallback for out-of-range scales, permute-LUT decode, unaligned 128-bit Q6_K/MXFP4 loads,
+Q6_K prefetch) came from a GEAK run (AMD-AGI/GEAK v4.1.0 + our gfx1151 backport, Apache-2.0) supervised by us
+(strixhalo `~/wt/gpu-kernels-geak`, branch geak-pilot f248d92). Measured on gfx1151: gpt-oss-20b pp512 2407 ->
+2725 tok/s (+13.2%), GLM-4.7-Flash / Qwen3.6-35B-A3B Q8_0 / Qwen3-Coder-30B-A3B / ZAYA1-8B pp512 +0.6..+1.1%,
+decode unchanged; gpt-oss MXFP4 expert GEMM 1.89 -> 1.51 ms, GLM Q6_K down 1.50 -> 1.42 ms; gpt-oss KLD vs CPU
+0.0266 -> 0.0260.
 
 ## Adding a kernel
 
