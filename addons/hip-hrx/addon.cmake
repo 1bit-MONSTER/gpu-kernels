@@ -64,3 +64,14 @@ target_link_libraries(ggml-hrx-zaya-dense-bench PRIVATE hrx::hrx ggml-base)
 target_include_directories(ggml-hrx-zaya-dense-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(ggml-hrx-zaya-dense-bench PRIVATE cxx_std_17)
 add_dependencies(ggml-hrx-zaya-dense-bench ggml-hrx-hip-code-objects)
+
+# gpt-oss decode harnesses (HIP module API on the raw code objects; test tools only). Built when the
+# HIP CMake package is found, e.g. -Dhip_DIR=$(rocm-sdk path --cmake)/hip; skipped otherwise.
+find_package(hip CONFIG QUIET)
+if(hip_FOUND)
+    foreach(_gptoss_tool gptoss-moe-harness gptoss-attn-harness gptoss-fa-harness)
+        add_executable(ggml-hrx-${_gptoss_tool} "${CMAKE_CURRENT_LIST_DIR}/tools/${_gptoss_tool}.cpp")
+        target_link_libraries(ggml-hrx-${_gptoss_tool} PRIVATE hip::host)
+        target_compile_features(ggml-hrx-${_gptoss_tool} PRIVATE cxx_std_17)
+    endforeach()
+endif()

@@ -38,5 +38,8 @@ void register_hip_qkv_rope_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_gemv_add_norm_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_zaya_decode_dispatches(DispatchRegistryBuilder & registry);  // zaya-decode-dispatches.cpp
+void register_hip_gptoss_moe_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_gptoss_attn_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_gptoss_rope_dispatch(DispatchRegistryBuilder & registry);
 
 }  // namespace ggml::hrx

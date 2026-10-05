@@ -71,6 +71,9 @@ example.
 | dispatch-hip-zaya-qkv.cpp | `hip.zaya_qkv` (Fused RMS_NORM, 780): ZAYA1 CCA input projections + V cache row | zaya_qkv_decode.hip |
 | dispatch-hip-zaya-cca.cpp | `hip.zaya_cca` (Fused CONCAT, 600): CCA conv + state, Q/K mixing, norms, RoPE, K cache row | zaya_cca_decode.hip |
 | dispatch-hip-zaya-attn.cpp | `hip.zaya_attn` (Fused FLASH_ATTN_EXT, 600): one-token attention, head 128, <= 4 KV heads, n_kv <= 1024 (longer: Loom decode split) | zaya_attn_decode.hip |
+| dispatch-hip-gptoss-moe.cpp | `hip.gptoss_moe.gate_up` (Fused MUL_MAT_ID, 240): one-token MXFP4 gate+up expert GEMVs + both ADD_ID biases + SWIGLU_OAI; `hip.gptoss_moe.down_sum` (239): MXFP4 down GEMV + ADD_ID bias + route weights + route sum (+ residual ADD) | gptoss_moe_decode.hip |
+| dispatch-hip-gptoss-attn.cpp | `hip.gptoss.qkv` (Fused RMS_NORM, 260): norm x weight + Q/K/V Q8_0 GEMVs + biases; `hip.gptoss.router.add` (Fused ADD, 260) / `hip.gptoss.router.norm` (Fused RMS_NORM, 259): [residual ADD] + norm + f32 router + bias + top-k ARGSORT/GET_ROWS + SOFT_MAX; `hip.gptoss.attn_sink` (Fused FLASH_ATTN_EXT, 260): one-token attention with sinks, head 64, f16 K/V, split-K (prompts keep the attention-sink hook above) | gptoss_qkv_decode.hip, gptoss_router_decode.hip, gptoss_attn_sink_decode.hip |
+| dispatch-hip-gptoss-rope.cpp | `hip.gptoss.rope_kv` (Fused ROPE, 260): one-token NEOX ROPE(Q), ROPE(K), K and V f16 cache SET_ROWS as one dispatch | gptoss_rope_kv_decode.hip |
 
 Each matcher file's header comment has the pattern, priorities and switches. `GGML_HRX_DISABLE_DISPATCH=hip.`
 turns every HIP matcher off; `GGML_HRX_LOG_DISPATCH=1` prints what matched.
@@ -78,11 +81,15 @@ turns every HIP matcher off; `GGML_HRX_LOG_DISPATCH=1` prints what matched.
 Tools: `tools/dense-decode-bench.cpp`, `tools/q36-bench.cpp`, `tools/qkv-rope-bench.cpp`, `tools/gemv-add-norm-bench.cpp` and
 `tools/fa-decode-bench.cpp`, `tools/moe-top1-bench.cpp`, `tools/zaya-dense-bench.cpp` (built by addon.cmake; real GGUF tensors or random inputs, CPU reference, through libhrx), `tools/test-hrx-attention-sink.cpp` and `tools/test-hrx-prefill-gemm.cpp` (build line in
 their headers), `tools/moe-decode-harness.cpp` + `tools/moe_decode_dump.py`, `harness/zaya-cca-prefill-harness.hip`
-+ `harness/zaya_cca_ref.py`.
++ `harness/zaya_cca_ref.py`, `tools/gptoss-moe-harness.cpp` + `tools/gptoss_moe_dump.py`,
+`tools/gptoss-attn-harness.cpp` (router + QKV), `tools/gptoss-fa-harness.cpp` (attention sinks; HIP module API on
+the raw code objects, built by addon.cmake when the HIP CMake package is found, e.g.
+`-Dhip_DIR=$(rocm-sdk path --cmake)/hip`).
 
 Source history: the hip-all integration branch on strixhalo (`~/wt/hip-all`, 1bit/hip-all 3a4fe8b;
 commits 8fc4895..3a4fe8b on top of the plumbing commit d567c41), never pushed anywhere public. The ZAYA1
-decode kernels: strixhalo `~/wt/loom-zaya-decode`, 1bit/zaya-decode-hip bd9ea7c..143ff56 on hip-all 3a4fe8b.
+decode kernels: strixhalo `~/wt/loom-zaya-decode`, 1bit/zaya-decode-hip bd9ea7c..143ff56 on hip-all 3a4fe8b. The gpt-oss
+decode kernels: strixhalo `~/wt/loom-gptoss-decode`, 1bit/gptoss-decode-hip 41cb30e..3b099a1 on hip-all 3a4fe8b.
 
 ## Adding a kernel
 
