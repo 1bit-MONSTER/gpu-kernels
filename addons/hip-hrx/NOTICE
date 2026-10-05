@@ -12,3 +12,11 @@ None yet. Every kernel, matcher and tool here is our own work.
 When code derived from a third-party project is added (for example MIT-licensed GSQHalo
 kernels), list it here: the file(s), the upstream project and commit, the license, and the
 upstream copyright line, and keep the upstream license header in the derived file.
+
+Design informed by (information only, no code)
+----------------------------------------------
+
+- Aristo94/GSQHalo.cpp (MIT, https://github.com/Aristo94/GSQHalo.cpp): its README and docs
+  (which Qwen3.8-Flash-Next ops matter on gfx1151, hyper-connection fusions, measured numbers)
+  informed the Flash-Next kernels hrx_gemv_small.hip, hrx_hyperconn.hip, hrx_moe_combine.hip and
+  hrx_conv_window.hip. No GSQHalo code was copied or ported; the kernels are our own.

@@ -14,7 +14,7 @@
 // limitations under the License.
 
 // Routed-expert matrix-vector product (GGML_OP_MUL_MAT_ID) for decode: a few tokens, each routed to
-// route_count experts, native GGUF expert weights (Q4_K, Q6_K, Q8_0, MXFP4), f32 activations and
+// route_count experts, native GGUF expert weights (Q4_K, Q5_K, Q5_1, Q6_K, Q8_0, MXFP4), f32 activations and
 // output. Also a fused gate/up + SwiGLU variant: out = silu(gate . x) * (up . x).
 //
 // Layouts (ggml):
@@ -250,6 +250,86 @@ struct Q6_K {
 
 // ---- activation staging -----------------------------------------------------------------
 
+// Q5_1 (Flash-Next routed ffn_down): value = d * q + m, q = 4 low bits | 1 high bit from qh
+struct Q5_1 {
+    static constexpr uint32_t kBlockElems = 32;
+    static constexpr uint32_t kBlockBytes = 24;  // f16 d, f16 m, u32 qh, qs[16]
+
+    // bits i..i+3 of qh -> bit 4 of four bytes
+    __device__ __forceinline__ static uint32_t high4(uint32_t qh, uint32_t i) {
+        const uint32_t b = (qh >> i) & 0xFu;
+        return ((b & 1u) | ((b & 2u) << 7) | ((b & 4u) << 14) | ((b & 8u) << 21)) << 4;
+    }
+
+    __device__ __forceinline__ static float unit(const uint8_t * row, uint32_t u, const uint32_t * s_q,
+                                                 const float * s_d) {
+        const uint8_t *  blk = row + u * kBlockBytes;
+        const uint32_t   dm  = ld32(blk);
+        const uint32_t   qh  = ld32(blk + 4);
+        const u32x4      q   = ld128(blk + 8);
+        const uint32_t   qw[4] = { q.x, q.y, q.z, q.w };
+        const uint32_t * aq  = s_q + u * 8;
+        int dot = 0, sum = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dot = dot_us((qw[i] & 0x0F0F0F0Fu) | high4(qh, 4 * i), aq[i], dot);             // weights 4i..
+            dot = dot_us(((qw[i] >> 4) & 0x0F0F0F0Fu) | high4(qh, 16 + 4 * i), aq[4 + i], dot);  // 16 + 4i..
+            sum = dot_ss(0x01010101u, aq[i], sum);
+            sum = dot_ss(0x01010101u, aq[4 + i], sum);
+        }
+        return s_d[u] * (f16_to_f32((uint16_t) dm) * (float) dot + f16_to_f32((uint16_t) (dm >> 16)) * (float) sum);
+    }
+};
+
+// Q5_K: the Q4_K layout plus qh[32]; bit 2c of qh[l] tops sub-block 2c, bit 2c + 1 sub-block 2c + 1
+struct Q5_K {
+    static constexpr uint32_t kBlockElems = 256;
+    static constexpr uint32_t kBlockBytes = 176;  // f16 d, f16 dmin, scales[12], qh[32], qs[128]
+
+    __device__ __forceinline__ static float unit(const uint8_t * row, uint32_t u, const uint32_t * s_q,
+                                                 const float * s_d) {
+        const uint8_t * blk = row + (u >> 3) * kBlockBytes;
+        const uint32_t  j   = u & 7;
+        const uint32_t  c   = j >> 1;
+        const uint32_t  h   = j & 1;
+        const uint32_t  dm  = ld32(blk);
+        const u32x2     s01 = ld64(blk + 4);
+        const uint32_t  s2  = ld32(blk + 12);
+        const u32x4     qhv = ld128(blk + 16 + 16 * h);
+        const u32x4     q   = ld128(blk + 48 + 32 * c + 16 * h);
+
+        const uint32_t sc_lo = s01.x & 0x3F3F3F3Fu;
+        const uint32_t m_lo  = s01.y & 0x3F3F3F3Fu;
+        const uint32_t sc_hi = (s2 & 0x0F0F0F0Fu) | ((s01.x >> 2) & 0x30303030u);
+        const uint32_t m_hi  = ((s2 >> 4) & 0x0F0F0F0Fu) | ((s01.y >> 2) & 0x30303030u);
+        const uint32_t scw   = c < 2 ? sc_lo : sc_hi;
+        const uint32_t mw    = c < 2 ? m_lo : m_hi;
+        const uint32_t sh    = 16 * (c & 1);
+        const float    sc0 = (float) ((scw >> sh) & 0xFF), sc1 = (float) ((scw >> (sh + 8)) & 0xFF);
+        const float    m0 = (float) ((mw >> sh) & 0xFF), m1 = (float) ((mw >> (sh + 8)) & 0xFF);
+
+        const uint32_t   ab0 = (u >> 3) * 8 + 2 * c;
+        const uint32_t * a0  = s_q + ab0 * 8 + 4 * h;
+        const uint32_t * a1  = a0 + 8;
+        const uint32_t   qw[4]  = { q.x, q.y, q.z, q.w };
+        const uint32_t   qhw[4] = { qhv.x, qhv.y, qhv.z, qhv.w };
+        int dot0 = 0, dot1 = 0, sum0 = 0, sum1 = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t lo = (qw[i] & 0x0F0F0F0Fu) | (((qhw[i] >> (2 * c)) & 0x01010101u) << 4);
+            const uint32_t hi = ((qw[i] >> 4) & 0x0F0F0F0Fu) | (((qhw[i] >> (2 * c + 1)) & 0x01010101u) << 4);
+            dot0 = dot_us(lo, a0[i], dot0);
+            dot1 = dot_us(hi, a1[i], dot1);
+            sum0 = dot_ss(0x01010101u, a0[i], sum0);
+            sum1 = dot_ss(0x01010101u, a1[i], sum1);
+        }
+        const float d    = f16_to_f32((uint16_t) dm);
+        const float dmin = f16_to_f32((uint16_t) (dm >> 16));
+        return s_d[ab0] * (d * sc0 * (float) dot0 - dmin * m0 * (float) sum0) +
+               s_d[ab0 + 1] * (d * sc1 * (float) dot1 - dmin * m1 * (float) sum1);
+    }
+};
+
 __device__ __forceinline__ void stage_activation(const float * __restrict__ x, uint32_t k, uint32_t * s_q,
                                                  float * s_d) {
     const uint32_t lane = threadIdx.x & 31;
@@ -373,3 +453,5 @@ MOE_DECODE_ENTRIES(q4_k, Q4_K, 2)
 MOE_DECODE_ENTRIES(q6_k, Q6_K, 4)
 MOE_DECODE_ENTRIES(q8_0, Q8_0, 4)
 MOE_DECODE_ENTRIES(mxfp4, MXFP4, 4)
+MOE_DECODE_ENTRIES(q5_1, Q5_1, 4)
+MOE_DECODE_ENTRIES(q5_k, Q5_K, 2)

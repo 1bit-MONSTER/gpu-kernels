@@ -52,6 +52,8 @@ constexpr FormatKernels kFormats[] = {
     { CommonMulMatWeightFormat::Q6K, "moe_decode_mmid_q6_k", "moe_decode_swiglu_q6_k", 4, 256 },
     { CommonMulMatWeightFormat::Q8_0, "moe_decode_mmid_q8_0", "moe_decode_swiglu_q8_0", 4, 32 },
     { CommonMulMatWeightFormat::MXFP4, "moe_decode_mmid_mxfp4", "moe_decode_swiglu_mxfp4", 4, 32 },
+    { CommonMulMatWeightFormat::Q5_1, "moe_decode_mmid_q5_1", "moe_decode_swiglu_q5_1", 4, 32 },
+    { CommonMulMatWeightFormat::Q5K, "moe_decode_mmid_q5_k", "moe_decode_swiglu_q5_k", 2, 256 },
 };
 
 const FormatKernels * find_format(CommonMulMatWeightFormat format) {

@@ -22,6 +22,7 @@
 // Registered as Fused: the registry tries every Fused registration before any SingleOp one.
 // GGML_HRX_DISABLE_DISPATCH=hip.q36 turns it off.
 
+#include "fn-graph.h"
 #include "hip-hrx-addon.h"
 #include "hip/hip-kernel-registry.h"
 
@@ -101,6 +102,11 @@ bool match_q8_gemv(const DispatchMatchContext & context, DispatchMatch & match) 
     const Value * input  = common_graph_value(graph, root->inputs[1]);
     const Value * output = common_graph_value(graph, root->output);
     if (!q8_weight(weight) || input == nullptr || output == nullptr) {
+        return false;
+    }
+    // not on Qwen3.8-Flash-Next (fn-graph.h): its one-token Q8_0 GEMVs (K 320..10240, N 320..10240)
+    // measured faster on hip.gemv_small + the Loom decode kernels (tg128 24.9 vs 23.9, 2026-10-05)
+    if (graph_has_hyperconnections(graph)) {
         return false;
     }
     const int64_t k = weight->ne[0];

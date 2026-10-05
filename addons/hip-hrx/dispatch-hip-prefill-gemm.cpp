@@ -85,6 +85,9 @@ const PrefillKernel kMmidQ6K    = { "hrx_prefill_mmid_q6_k_m64_w4", launch_prefi
 const PrefillKernel kMmidMxfp4  = { "hrx_prefill_mmid_mxfp4_m128_w8", launch_prefill<128, 0, 256>, false, true };
 const PrefillKernel kMmidQ8_0   = { "hrx_prefill_mmid_q8_0_m64_w4", launch_prefill<128, 0, 128>, false, true };
 const PrefillKernel kSwigluQ4K  = { "hrx_prefill_mmid_swiglu_q4_k_m64_w4", launch_prefill<64, 0, 128>, true, true };
+const PrefillKernel kMmidQ5_1   = { "hrx_prefill_mmid_q5_1_m64_w4", launch_prefill<128, 0, 128>, false, true };
+const PrefillKernel kMmidQ5K    = { "hrx_prefill_mmid_q5_k_m64_w4", launch_prefill<128, 0, 128>, false, true };
+const PrefillKernel kSwigluQ5K  = { "hrx_prefill_mmid_swiglu_q5_k_m64_w4", launch_prefill<64, 0, 128>, true, true };
 const PrefillKernel kBmmQ8_0    = { "hrx_prefill_bmm_q8_0_m64_w4", launch_prefill<128, 64, 128>, false, false };
 const char * const  kMmQ8_0     = "hrx_prefill_mm_q8_0_m64_w4";
 
@@ -108,12 +111,14 @@ const PrefillKernel * mmid_kernel_for(ggml_type type) {
         case GGML_TYPE_Q6_K: return &kMmidQ6K;
         case GGML_TYPE_MXFP4: return &kMmidMxfp4;
         case GGML_TYPE_Q8_0: return &kMmidQ8_0;
+        case GGML_TYPE_Q5_1: return &kMmidQ5_1;
+        case GGML_TYPE_Q5_K: return &kMmidQ5K;
         default: return nullptr;
     }
 }
 
 bool k_supported(ggml_type type, int64_t k) {
-    if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
+    if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
         return k % 256 == 0;
     }
     return k % 32 == 0;
@@ -208,7 +213,7 @@ bool match_mmid_swiglu_prefill(const DispatchMatchContext & context, DispatchMat
         return false;
     }
     const CommonMulMatIdMatch root = common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan);
-    if (!root.matched() || root.weight->type != GGML_TYPE_Q4_K) {
+    if (!root.matched() || (root.weight->type != GGML_TYPE_Q4_K && root.weight->type != GGML_TYPE_Q5_K)) {
         return false;
     }
     const auto & consumers = context.graph.index().consumers(context.root_node->output);
@@ -260,7 +265,8 @@ bool match_mmid_swiglu_prefill(const DispatchMatchContext & context, DispatchMat
         return false;
     }
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kSwigluQ4K.symbol));
+    dispatch.kernel = make_kernel_specialization(
+        hip_kernel_ref(root.weight->type == GGML_TYPE_Q5_K ? kSwigluQ5K.symbol : kSwigluQ4K.symbol));
     if (!put_shape(dispatch, shape)) {
         return false;
     }
@@ -446,7 +452,8 @@ void register_hip_prefill_gemm_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded(kCodeObject)) {
         return;
     }
-    for (const PrefillKernel * k : { &kMmidQ4K, &kMmidQ6K, &kMmidMxfp4, &kMmidQ8_0, &kSwigluQ4K, &kBmmQ8_0 }) {
+    for (const PrefillKernel * k : { &kMmidQ4K, &kMmidQ6K, &kMmidMxfp4, &kMmidQ8_0, &kSwigluQ4K, &kBmmQ8_0, &kMmidQ5_1, &kMmidQ5K,
+                                     &kSwigluQ5K }) {
         register_prefill_kernel(*k);
     }
     std::vector<const char *> mm_parameters = launch_parameter_names();

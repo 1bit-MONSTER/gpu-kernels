@@ -47,6 +47,11 @@ typedef float    float8 __attribute__((ext_vector_type(8)));
 #define HRX_FMT_Q4_K  1
 #define HRX_FMT_Q6_K  2
 #define HRX_FMT_MXFP4 3
+#define HRX_FMT_Q5_1  4  // Qwen3.8-Flash-Next routed ffn_down
+#define HRX_FMT_Q5_K  5
+
+// formats with a per-block min term (Q4_K/Q5_K: - dmin * m, Q5_1: + m), applied through activation block sums
+#define HRX_FMT_HAS_MIN(F) ((F) == HRX_FMT_Q4_K || (F) == HRX_FMT_Q5_1 || (F) == HRX_FMT_Q5_K)
 
 #define KC      256          // K chunk staged in LDS per step
 #define KC_PAD  8            // f16 padding per LDS row
@@ -162,6 +167,8 @@ template <> struct WeightRaw<HRX_FMT_Q8_0>  { uint32_t d[9]; uint32_t o; };
 template <> struct WeightRaw<HRX_FMT_Q4_K>  { uint4 hd, lo, hi; };
 template <> struct WeightRaw<HRX_FMT_Q6_K>  { uint4 l0, l1, h0, h1; uint32_t sc, dbits; };
 template <> struct WeightRaw<HRX_FMT_MXFP4> { uint4 q; uint32_t e; };
+template <> struct WeightRaw<HRX_FMT_Q5_1>  { uint32_t dm, qh, q[4]; };
+template <> struct WeightRaw<HRX_FMT_Q5_K>  { uint4 hd, lo, hi, hlo, hhi; };
 
 template <int FMT>
 static __device__ __forceinline__ WeightRaw<FMT> fetch_weight_block(const uint8_t * row, uint32_t kb) {
@@ -187,6 +194,25 @@ static __device__ __forceinline__ WeightRaw<FMT> fetch_weight_block(const uint8_
         r.h1    = h[1];
         r.sc    = *(const u16_u *) (sb + 192 + 8 * H + 2 * Q);
         r.dbits = *(const u16_u *) (sb + 208);
+    } else if constexpr (FMT == HRX_FMT_Q5_1) {
+        // 24-byte blocks: f16 d, f16 m, u32 qh, qs[16]; 4-byte aligned when the row is
+        const uint32_t * b = (const uint32_t *) (row + (size_t) kb * 24);
+        r.dm = b[0];
+        r.qh = b[1];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            r.q[i] = b[2 + i];
+        }
+    } else if constexpr (FMT == HRX_FMT_Q5_K) {
+        // 176-byte super blocks: d, dmin, scales[12], qh[32], qs[128]
+        const uint8_t * sb = row + (size_t) (kb >> 3) * 176;
+        const uint32_t  j  = kb & 7;
+        r.hd = *(const uint4 *) sb;
+        r.hlo = *(const uint4 *) (sb + 16);
+        r.hhi = *(const uint4 *) (sb + 32);
+        const uint4 * q = (const uint4 *) (sb + 48 + 32 * (j >> 1));
+        r.lo = q[0];
+        r.hi = q[1];
     } else {
         const uint8_t * b = row + (size_t) kb * 17;
         r.e = *(const u32_u *) b;  // scale byte in bits 0..7 (a full dword: no 16-bit register halves)
@@ -257,6 +283,52 @@ static __device__ __forceinline__ WeightBlock decode_weight_block(const WeightRa
         wb.b1 = codes_to_half16(c1, (_Float16) 32.0f);
         wb.s0 = d * (float) (int8_t) (r.sc & 0xFF);
         wb.s1 = d * (float) (int8_t) (r.sc >> 8);
+    } else if constexpr (FMT == HRX_FMT_Q5_1) {
+        // value = d * q + m, q = low nibble | qh bit << 4; elements 0..15 low nibbles, 16..31 high
+        auto high4 = [](uint32_t qh, uint32_t i) {
+            const uint32_t b = (qh >> i) & 0xFu;
+            return ((b & 1u) | ((b & 2u) << 7) | ((b & 4u) << 14) | ((b & 8u) << 21)) << 4;
+        };
+        uint32_t c0[4], c1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            c0[i] = (r.q[i] & 0x0F0F0F0Fu) | high4(r.qh, 4 * i);
+            c1[i] = ((r.q[i] >> 4) & 0x0F0F0F0Fu) | high4(r.qh, 16 + 4 * i);
+        }
+        wb.b0 = codes_to_half16(c0, (_Float16) 0.0f);
+        wb.b1 = codes_to_half16(c1, (_Float16) 0.0f);
+        wb.s0 = f16_lo(r.dm);
+        wb.s1 = wb.s0;
+        wb.mn = -f16_lo(r.dm >> 16);
+    } else if constexpr (FMT == HRX_FMT_Q5_K) {
+        // the Q4_K layout plus a fifth bit: element l of sub-block j takes bit j of qh[l]
+        const uint32_t j  = kb & 7;
+        const float    d  = f16_lo(r.hd.x);
+        const float    dm = f16_lo(r.hd.x >> 16);
+        const uint32_t sc[3] = { r.hd.y, r.hd.z, r.hd.w };
+        auto scb = [&](uint32_t i) { return (sc[i >> 2] >> (8 * (i & 3))) & 0xFF; };
+        uint32_t s, m;
+        if (j < 4) {
+            s = scb(j) & 63;
+            m = scb(j + 4) & 63;
+        } else {
+            s = (scb(j + 4) & 0xF) | ((scb(j - 4) >> 6) << 4);
+            m = (scb(j + 4) >> 4) | ((scb(j) >> 6) << 4);
+        }
+        const uint32_t sh = (j & 1) * 4;
+        const uint32_t lo[4] = { r.lo.x, r.lo.y, r.lo.z, r.lo.w }, hi[4] = { r.hi.x, r.hi.y, r.hi.z, r.hi.w };
+        const uint32_t hl[4] = { r.hlo.x, r.hlo.y, r.hlo.z, r.hlo.w }, hh[4] = { r.hhi.x, r.hhi.y, r.hhi.z, r.hhi.w };
+        uint32_t c0[4], c1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            c0[i] = ((lo[i] >> sh) & 0x0F0F0F0Fu) | (((hl[i] >> j) & 0x01010101u) << 4);
+            c1[i] = ((hi[i] >> sh) & 0x0F0F0F0Fu) | (((hh[i] >> j) & 0x01010101u) << 4);
+        }
+        wb.b0 = codes_to_half16(c0, (_Float16) 0.0f);
+        wb.b1 = codes_to_half16(c1, (_Float16) 0.0f);
+        wb.s0 = d * (float) s;
+        wb.s1 = wb.s0;
+        wb.mn = dm * (float) m;
     } else {  // MXFP4: e8m0 scale byte + 16 bytes of e2m1 code pairs
         // value = (e2m1 x2) * 2^(e - 128). e2m1 x2 (0 1 2 3 4 6 8 12) are f16 with a zero low byte; for
         // e in [114, 140] the power of two is added to the exponents of the nonzero LUT entries (they
@@ -389,7 +461,7 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
                 for (int q = 0; q < 4; ++q) {
                     *(half8 *) &a_lds[r][32 * b + 8 * q] = h[q];
                 }
-                if constexpr (FMT == HRX_FMT_Q4_K) {
+                if constexpr (HRX_FMT_HAS_MIN(FMT)) {
                     sum_lds[r][b] = s;
                 }
             }
@@ -488,7 +560,7 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
                     const half16     a0  = *(const half16 *) src;
                     const half16     a1  = *(const half16 *) (src + 16);
                     float8           xs;
-                    if constexpr (FMT == HRX_FMT_Q4_K) {
+                    if constexpr (HRX_FMT_HAS_MIN(FMT)) {
                         #pragma unroll
                         for (int e = 0; e < 8; ++e) {
                             xs[e] = sum_lds[i * 16 + 2 * e + (lane >> 4)][b];
@@ -509,7 +581,7 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
                             float8 t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, wb.b0, (float8) 0.0f);
                             t        = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, wb.b1, t);
                             acc[i][j] += wb.s0 * t;
-                            if constexpr (FMT == HRX_FMT_Q4_K) {
+                            if constexpr (HRX_FMT_HAS_MIN(FMT)) {
                                 acc[i][j] -= wb.mn * xs;
                             }
                         }
@@ -617,6 +689,9 @@ HRX_PREFILL_MMID(hrx_prefill_mmid_q4_k_m64_w4, HRX_FMT_Q4_K, 64, 4, true)
 HRX_PREFILL_MMID(hrx_prefill_mmid_q6_k_m64_w4, HRX_FMT_Q6_K, 64, 4, true)
 HRX_PREFILL_MMID(hrx_prefill_mmid_q8_0_m64_w4, HRX_FMT_Q8_0, 64, 4, true)
 HRX_PREFILL_MMID_SWIGLU(hrx_prefill_mmid_swiglu_q4_k_m64_w4, HRX_FMT_Q4_K, 64, 4, true)
+HRX_PREFILL_MMID(hrx_prefill_mmid_q5_1_m64_w4, HRX_FMT_Q5_1, 64, 4, true)
+HRX_PREFILL_MMID(hrx_prefill_mmid_q5_k_m64_w4, HRX_FMT_Q5_K, 64, 4, true)
+HRX_PREFILL_MMID_SWIGLU(hrx_prefill_mmid_swiglu_q5_k_m64_w4, HRX_FMT_Q5_K, 64, 4, true)
 // 128-row tiles: one 16-row weight fragment per wave (16 * waves weight rows), K chunks of 128
 HRX_PREFILL_MMID(hrx_prefill_mmid_mxfp4_m128_w8, HRX_FMT_MXFP4, 128, 8, true, 1, 128)
 HRX_PREFILL_BMM(hrx_prefill_bmm_q8_0_m64_w4, HRX_FMT_Q8_0, 64, 4, true)

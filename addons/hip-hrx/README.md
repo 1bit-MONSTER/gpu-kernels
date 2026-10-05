@@ -51,13 +51,17 @@ example.
 
 | matcher file | registrations | kernel |
 |---|---|---|
-| dispatch-hip-moe-decode.cpp | `hip.moe_decode.swiglu`, `hip.moe_decode.mmid` (MUL_MAT_ID, 1..4 tokens, Q4_K/Q6_K/Q8_0/MXFP4) | moe_decode_mmid.hip |
+| dispatch-hip-moe-decode.cpp | `hip.moe_decode.swiglu`, `hip.moe_decode.mmid` (MUL_MAT_ID, 1..4 tokens, Q4_K/Q6_K/Q8_0/MXFP4/Q5_1/Q5_K) | moe_decode_mmid.hip |
 | dispatch-hip-mul-mat-rows.cpp | `hip.mul_mat_rows` (F32/F16 MUL_MAT few rows: MoE routers) | hip_mul_mat_rows_f32.hip |
 | dispatch-hip-dense-swiglu.cpp | one-token Q4_K/Q5_K gate/up + SwiGLU | dense_decode_kquant.hip |
+| dispatch-hip-gemv-small.cpp | `hip.gemv_small` (Fused MUL_MAT, 75: one-token F32/Q8_0 small GEMV), `hip.gemv_small_tokens` (Fused MUL_MAT, 300: 2..8-token verify batches); Flash-Next graphs only (`fn-graph.h`: hyper-connection nodes present), like the two matchers below | hrx_gemv_small.hip |
+| dispatch-hip-hyperconn.cpp | `hip.hc_pre_gated` (DSV4_HC_PRE), `hip.hc_post` (DSV4_HC_POST), `hip.hc_post_inject` (Fused SCALE, 400): Qwen3.8-Flash-Next hyper-connection mix/combine; `GGML_HRX_HIP_HYPERCONN=0` off | hrx_hyperconn.hip |
+| dispatch-hip-moe-combine.cpp | `hip.moe_weighted_sum` (Fused MUL, 400), `hip.shexp_gate_add` (Fused UNARY, 400): Flash-Next MoE expert weighted sum and gated shared-expert add | hrx_moe_combine.hip |
+| dispatch-hip-conv-window.cpp | `hip.conv_window_silu` (Fused CONCAT, 500): gated-delta-net CONCAT + SSM_CONV + SILU as one dispatch | hrx_conv_window.hip |
 | dispatch-hip-q36-moe-tail.cpp | qwen35moe/qwen3next one-token MoE tail with gated shared expert | q36_moe_tail.hip |
 | dispatch-hip-q36-gdn-decode.cpp | one-token gated-delta-net step (L2 norms, gate, beta, state update) | q36_gdn_decode.hip |
-| dispatch-hip-q36-q8-gemv.cpp | `hip.q36.q8_0_gemv` one-token Q8_0 GEMV (+ residual ADD), Fused, priority 90 | q36_q8_0_gemv.hip |
-| dispatch-hip-prefill-gemm.cpp | `hip.mul_mat_id_prefill`, `hip.mul_mat_id_swiglu_prefill`, `hip.mul_mat_batched_q8_0`, `hip.mul_mat_q8_0_prefill` | hrx_prefill_gemm.hip |
+| dispatch-hip-q36-q8-gemv.cpp | `hip.q36.q8_0_gemv` one-token Q8_0 GEMV (+ residual ADD), Fused, priority 90; not on Flash-Next graphs (`fn-graph.h`, slower there than gemv_small + Loom) | q36_q8_0_gemv.hip |
+| dispatch-hip-prefill-gemm.cpp | `hip.mul_mat_id_prefill` (Q4_K/Q6_K/Q8_0/MXFP4/Q5_1/Q5_K), `hip.mul_mat_id_swiglu_prefill` (Q4_K/Q5_K), `hip.mul_mat_batched_q8_0`, `hip.mul_mat_q8_0_prefill` | hrx_prefill_gemm.hip |
 | dispatch-hip-attention-sink.cpp | no matcher: installs the attention-sink hook (head size 64/128 WMMA rescale; `GGML_HRX_HIP_ATTENTION_SINK=0` keeps Loom) | hrx_attention_sink.hip |
 | dispatch-hip-generic.cpp | `hip.concat_f32`, `hip.ssm_conv_f32` fallbacks below Loom | hip_concat_f32.hip, hip_ssm_conv_f32.hip |
 | dispatch-hip-zaya-cca-prefill.cpp | ZAYA CCA prompt q/k path as one dispatch | zaya_cca_prefill_qk_f32.hip |
@@ -96,7 +100,10 @@ commits 8fc4895..3a4fe8b on top of the plumbing commit d567c41), never pushed an
 decode kernels: strixhalo `~/wt/loom-zaya-decode`, 1bit/zaya-decode-hip bd9ea7c..143ff56 on hip-all 3a4fe8b. The gpt-oss
 decode kernels: strixhalo `~/wt/loom-gptoss-decode`, 1bit/gptoss-decode-hip 41cb30e..3b099a1 on hip-all 3a4fe8b. The GLM-4.7-Flash
 decode kernels: strixhalo `~/wt/loom-glm-decode`, 1bit/glm-decode-hip e23bdcf..b4ebcbf on hip-all 3a4fe8b.
-The MXFP4/Q6_K prompt-GEMM changes in `kernels/hrx_prefill_gemm.hip` (MXFP4 e8m0 scale folded into the f16
+The Flash-Next kernels (hrx_gemv_small, hrx_hyperconn, hrx_moe_combine, hrx_conv_window, the Q5_1/Q5_K
+paths in moe_decode_mmid.hip and hrx_prefill_gemm.hip): strixhalo `~/wt/loom-flashnext`, 1bit/flashnext-hrx
+3cfeee8..d641f74 on hip-all d342386; the hyper-connection matchers need the public `hip_declare_eager_op`
+hook (fork branch 1bit/hrx-hip-plumbing 3527b56). The MXFP4/Q6_K prompt-GEMM changes in `kernels/hrx_prefill_gemm.hip` (MXFP4 e8m0 scale folded into the f16
 code LUT with an exact fallback for out-of-range scales, permute-LUT decode, unaligned 128-bit Q6_K/MXFP4 loads,
 Q6_K prefetch) came from a GEAK run (AMD-AGI/GEAK v4.1.0 + our gfx1151 backport, Apache-2.0) supervised by us
 (strixhalo `~/wt/gpu-kernels-geak`, branch geak-pilot f248d92). Measured on gfx1151: gpt-oss-20b pp512 2407 ->
@@ -122,7 +129,8 @@ move its declaration from hip-dispatches.h to hip-hrx-addon.h and its registrati
 hip-dispatches.cpp to hip-hrx-addon.cpp, and drop its line from `target_sources` in ggml-hrx-hip.cmake.
 
 Hooks in AMD files beyond the registry need a generic extension point in the public plumbing first
-(like `set_hip_attention_sink_hook`): the public tree must never name a private kernel or matcher.
+(like `set_hip_attention_sink_hook`, or `hip_declare_eager_op` for an op that ggml-hrx's supports_op does not
+list by itself, used by dispatch-hip-hyperconn.cpp): the public tree must never name a private kernel or matcher.
 
 Trap: for a root op the registry tries every Fused registration before any SingleOp one, whatever the
 priorities (priority orders only within a kind). Equal priorities keep registration order, so keep the
