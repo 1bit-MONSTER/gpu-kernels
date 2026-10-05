@@ -34,5 +34,8 @@ void register_hip_prefill_gemm_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_attention_sink_kernels(DispatchRegistryBuilder & registry);
 void register_hip_generic_dispatches(DispatchRegistryBuilder & registry);
 void register_hip_zaya_cca_prefill_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_qkv_rope_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_gemv_add_norm_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry);
 
 }  // namespace ggml::hrx

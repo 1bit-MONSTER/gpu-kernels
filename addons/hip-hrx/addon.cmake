@@ -29,3 +29,24 @@ target_link_libraries(q36-bench PRIVATE hrx::hrx ggml-base)
 target_include_directories(q36-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}" ../../include)
 target_compile_features(q36-bench PRIVATE cxx_std_17)
 add_dependencies(q36-bench ggml-hrx-hip-code-objects)
+
+# ggml-hrx-qkv-rope-bench: standalone check + timing of kernels/qkv_rope_decode.hip on real GGUF tensors.
+add_executable(ggml-hrx-qkv-rope-bench "${CMAKE_CURRENT_LIST_DIR}/tools/qkv-rope-bench.cpp" hip/hip-code-objects.cpp)
+target_link_libraries(ggml-hrx-qkv-rope-bench PRIVATE hrx::hrx ggml-base)
+target_include_directories(ggml-hrx-qkv-rope-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(ggml-hrx-qkv-rope-bench PRIVATE cxx_std_17)
+add_dependencies(ggml-hrx-qkv-rope-bench ggml-hrx-hip-code-objects)
+
+# ggml-hrx-gemv-add-norm-bench: standalone check + timing of kernels/gemv_add_norm_decode.hip on real GGUF tensors.
+add_executable(ggml-hrx-gemv-add-norm-bench "${CMAKE_CURRENT_LIST_DIR}/tools/gemv-add-norm-bench.cpp" hip/hip-code-objects.cpp)
+target_link_libraries(ggml-hrx-gemv-add-norm-bench PRIVATE hrx::hrx ggml-base)
+target_include_directories(ggml-hrx-gemv-add-norm-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(ggml-hrx-gemv-add-norm-bench PRIVATE cxx_std_17)
+add_dependencies(ggml-hrx-gemv-add-norm-bench ggml-hrx-hip-code-objects)
+
+# ggml-hrx-fa-decode-bench: standalone check + timing of kernels/fa_decode.hip.
+add_executable(ggml-hrx-fa-decode-bench "${CMAKE_CURRENT_LIST_DIR}/tools/fa-decode-bench.cpp" hip/hip-code-objects.cpp)
+target_link_libraries(ggml-hrx-fa-decode-bench PRIVATE hrx::hrx ggml-base)
+target_include_directories(ggml-hrx-fa-decode-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(ggml-hrx-fa-decode-bench PRIVATE cxx_std_17)
+add_dependencies(ggml-hrx-fa-decode-bench ggml-hrx-hip-code-objects)

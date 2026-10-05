@@ -1,0 +1,207 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// One-token FLASH_ATTN_EXT with n_kv >= 1024 -> fa_decode_d128_v2u4 (kernels/fa_decode.hip): q f32 [128, 1, Hq], K/V f16
+// cache views [128, n_kv, Hkv] (token stride Hkv*128), mask f16 [n_kv, 1], no ALiBi / softcap / sinks,
+// G = Hq / Hkv <= 8, output f32 [128, Hq, 1]. Publishes the block_q8_1_x4 copy of the output as its
+// Q8_1 alternate (the attention output projection reads it), as the Loom decode-split kernel does.
+//
+// Fused, priority 90 (below common.flash_attention_f32_f16_gate 100, which takes the gated form);
+// every Fused registration is tried before the Loom SingleOp ones (decode split 75, wmma 50).
+// GGML_HRX_DISABLE_DISPATCH=hip.fa_decode turns it off; GGML_HRX_HIP_FA_MIN_KV sets the threshold; GGML_HRX_HIP_FA_CHUNK=<32|64|128|256> fixes the
+// KV chunk per workgroup.
+
+#include "dispatch_registration/common/dispatch-mul-mat-common.h"
+#include "graph/graph-matcher.h"
+#include "hip-hrx-addon.h"
+#include "hip/hip-kernel-registry.h"
+
+#include "ggml.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
+
+namespace ggml::hrx {
+namespace {
+
+constexpr int64_t kD = 128;
+
+bool launch_fa(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    const auto hkv = parameters.find("Hkv");
+    const auto s   = parameters.find("S");
+    if (hkv == parameters.end() || s == parameters.end() || hkv->second <= 0 || s->second <= 0) {
+        return false;
+    }
+    geometry.workgroup_count = { static_cast<uint32_t>(hkv->second * s->second), 1, 1 };
+    geometry.workgroup_size  = { 256, 1, 1 };
+    return true;
+}
+
+const Value * value_of(const Graph & graph, ValueId id) {
+    return graph.values().find(id);
+}
+
+// Below this KV length the Loom decode-split kernel is as fast or faster (in-model profile, Qwen3-0.6B,
+// n_kv 256: Loom 12.2 us, fa_decode_d128 12.5 us); from it the HIP kernel takes over.
+int64_t min_kv() {
+    static const int64_t v = [] {
+        const char * env = std::getenv("GGML_HRX_HIP_FA_MIN_KV");
+        return env != nullptr ? static_cast<int64_t>(std::atoll(env)) : static_cast<int64_t>(1024);
+    }();
+    return v;
+}
+
+int64_t chunk_for(int64_t n_kv, int64_t hkv) {
+    if (const char * env = std::getenv("GGML_HRX_HIP_FA_CHUNK")) {
+        const int64_t c = std::atoi(env);
+        if (c == 32 || c == 64 || c == 128 || c == 256) {
+            return c;
+        }
+    }
+    (void) hkv;
+    // tools/fa-decode-bench, fa_decode_d128_v2u4 (Hq 16/32, Hkv 8): 64 fastest at n_kv 256, 128 at 4096
+    return n_kv <= 512 ? 64 : 128;
+}
+
+DispatchBinding view(const Value * v) {
+    return { v->storage_root, v->storage_offset, v->byte_count };
+}
+
+bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match) {
+    const Graph &     graph = context.graph;
+    const GraphNode * node  = context.root_node;
+    if (!graph.has_index() || node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || node->inputs.size() != 4) {
+        return false;
+    }
+    const FlashAttnExtParams * fp = op_params_as<FlashAttnExtParams>(node->params);
+    if (fp == nullptr || fp->max_bias != 0.0f || fp->logit_softcap != 0.0f || !std::isfinite(fp->scale)) {
+        return false;
+    }
+    const Value * q    = value_of(graph, node->inputs[0]);
+    const Value * k    = value_of(graph, node->inputs[1]);
+    const Value * v    = value_of(graph, node->inputs[2]);
+    const Value * mask = value_of(graph, node->inputs[3]);
+    const Value * out  = value_of(graph, node->output);
+    if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || out == nullptr || q->type != GGML_TYPE_F32 ||
+        k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 ||
+        out->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t Hq = q->ne[2], Hkv = k->ne[2], n_kv = mask->ne[0];
+    if (q->ne[0] != kD || q->ne[1] != 1 || q->ne[3] != 1 || k->ne[0] != kD || v->ne[0] != kD || k->ne[3] != 1 ||
+        v->ne[3] != 1 || v->ne[2] != Hkv || Hkv < 1 || Hq % Hkv != 0 || Hq / Hkv > 8 || Hq > 256 || n_kv < 1 ||
+        k->ne[1] < n_kv || v->ne[1] < n_kv || mask->ne[1] < 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+        out->ne[0] != kD || out->ne[1] != Hq || out->ne[2] != 1 || out->ne[3] != 1 || n_kv > (1 << 22)) {
+        return false;
+    }
+    // layouts: q head h at h*128 floats; K/V token stride Hkv*128 halves, head stride 128; mask row
+    // contiguous; out contiguous
+    if (q->nb[0] != 4 || q->nb[2] != kD * 4 || k->nb[0] != 2 || k->nb[2] != kD * 2 ||
+        k->nb[1] != static_cast<size_t>(Hkv * kD * 2) || v->nb[0] != 2 || v->nb[2] != kD * 2 ||
+        v->nb[1] != static_cast<size_t>(Hkv * kD * 2) || mask->nb[0] != 2 || !out->contiguous ||
+        out->alias_source.value >= 0) {
+        return false;
+    }
+    if (n_kv < min_kv()) {
+        return false;
+    }
+    const int64_t C = chunk_for(n_kv, Hkv);
+    const int64_t S = (n_kv + C - 1) / C;
+
+    const auto next_value = [&]() {
+        return ValueId(context.next_plan_value.value + static_cast<int32_t>(match.transients.size()) +
+                       static_cast<int32_t>(match.completion_counter_requests.size()));
+    };
+    const size_t  q8_bytes = ggml_row_size(GGML_TYPE_Q8_1, Hq * kD);
+    const ValueId q8       = next_value();
+    Status        status;
+    if (!match.metadata.append_alternate_value({ out->id, q8, GGML_TYPE_Q8_1, q8_bytes, "hip.fa_decode.q8_1_x4" },
+                                               status)) {
+        match.status.append(status);
+        return false;
+    }
+    match.transients.push_back({ q8, "hip.fa_decode.q8_1_x4", q8_bytes, 256 });
+    const size_t  ml_bytes = static_cast<size_t>(Hq * S * 2) * sizeof(float);
+    const ValueId ml       = next_value();
+    match.transients.push_back({ ml, "hip.fa_decode.partial_ml", ml_bytes, 256 });
+    const size_t  po_bytes = static_cast<size_t>(Hq * S * kD) * sizeof(float);
+    const ValueId po       = next_value();
+    match.transients.push_back({ po, "hip.fa_decode.partial_o", po_bytes, 256 });
+    const ValueId counters = next_value();
+    match.completion_counter_requests.push_back(
+        { counters, "hip.fa_decode.completion_counters", static_cast<uint32_t>(Hkv) });
+
+    match.covered_nodes.push_back(context.root_index);
+    if (const GraphNode * layout = find_single_layout_alias_consumer(graph, out->id)) {
+        if (!append_covered_node_index_once(graph, context.covered_nodes, layout, match.covered_nodes)) {
+            return false;
+        }
+    }
+    uint32_t scale_bits;
+    std::memcpy(&scale_bits, &fp->scale, 4);
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref("fa_decode_d128_v2u4"));
+    auto & ip       = dispatch.kernel.integer_parameters;
+    ip.emplace("n_kv", n_kv);
+    ip.emplace("Hq", Hq);
+    ip.emplace("Hkv", Hkv);
+    ip.emplace("scale_bits", static_cast<int64_t>(scale_bits));
+    ip.emplace("k_row_stride", static_cast<int64_t>(k->nb[1] / 2));
+    ip.emplace("v_row_stride", static_cast<int64_t>(v->nb[1] / 2));
+    ip.emplace("C", C);
+    ip.emplace("S", S);
+    dispatch.bindings.push_back(view(q));
+    dispatch.bindings.push_back(view(k));
+    dispatch.bindings.push_back(view(v));
+    dispatch.bindings.push_back(view(mask));
+    dispatch.bindings.push_back({ out->id, 0, out->byte_count });
+    dispatch.bindings.push_back({ q8, 0, q8_bytes });
+    dispatch.bindings.push_back({ ml, 0, ml_bytes });
+    dispatch.bindings.push_back({ po, 0, po_bytes });
+    dispatch.bindings.push_back({ counters, 0, static_cast<size_t>(Hkv) * sizeof(uint32_t) });
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+}  // namespace
+
+void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
+    if (!hip_code_object_embedded("fa_decode")) {
+        return;
+    }
+    register_hip_kernel({
+        "fa_decode_d128_v2u4",
+        "fa_decode",
+        { { "q", ResourceAccess::Read },
+          { "k", ResourceAccess::Read },
+          { "v", ResourceAccess::Read },
+          { "mask", ResourceAccess::Read },
+          { "out", ResourceAccess::Write },
+          { "q8_output", ResourceAccess::Write },
+          { "partial_ml", ResourceAccess::ReadWrite },
+          { "partial_o", ResourceAccess::ReadWrite },
+          { "counters", ResourceAccess::ReadWrite } },
+        { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S" },
+        { "Hkv", "S" },
+        launch_fa,
+    });
+    registry.add({ "hip.fa_decode", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 90, DispatchSource::Common,
+                   match_fa_decode });
+}
+
+}  // namespace ggml::hrx

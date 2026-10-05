@@ -40,7 +40,7 @@ What the fork does with this directory (ggml/src/ggml-hrx/hip/ggml-hrx-hip.cmake
 |---|---|
 | `kernels/*.hip` | amdclang++ `--cuda-device-only` raw code object per `GGML_HRX_HIP_TARGETS` entry, embedded in libggml-hrx next to the public ones (looked up by file stem; stems must not repeat a public one) |
 | `*.cpp`, `*.h` (top level only) | compiled into ggml-hrx with `GGML_HRX_HIP_ADDON` defined |
-| `addon.cmake` | included last; builds `ggml-hrx-dense-decode-bench` and `q36-bench` |
+| `addon.cmake` | included last; builds the bench/check tools under `tools/` |
 | `tools/`, `harness/` | not globbed; standalone checks (see below) |
 
 `register_hip_dispatches` (public) calls `ggml_hrx_hip_addon_register` (hip-hrx-addon.cpp) once per
@@ -61,12 +61,15 @@ example.
 | dispatch-hip-attention-sink.cpp | no matcher: installs the attention-sink hook (head size 64/128 WMMA rescale; `GGML_HRX_HIP_ATTENTION_SINK=0` keeps Loom) | hrx_attention_sink.hip |
 | dispatch-hip-generic.cpp | `hip.concat_f32`, `hip.ssm_conv_f32` fallbacks below Loom | hip_concat_f32.hip, hip_ssm_conv_f32.hip |
 | dispatch-hip-zaya-cca-prefill.cpp | ZAYA CCA prompt q/k path as one dispatch | zaya_cca_prefill_qk_f32.hip |
+| dispatch-hip-qkv-rope.cpp | `hip.qkv_rope` (Fused MUL_MAT, 250): one-token Qwen3 attention input block (Q/K/V Q4_K/Q6_K projections, q/k RMS norm, NEOX rope, K/V f16 cache writes) as one dispatch | qkv_rope_decode.hip |
+| dispatch-hip-gemv-add-norm.cpp | `hip.gemv_add_norm` (Fused MUL_MAT, 255): one-token Q4_K/Q6_K projection + residual ADD + the following RMS_NORM x weight + q8_1_x4 quantize | gemv_add_norm_decode.hip |
+| dispatch-hip-fa-decode.cpp | `hip.fa_decode` (Fused FLASH_ATTN_EXT, 90): one-token attention, head 128, f16 KV, n_kv >= 1024 (Loom decode split below) | fa_decode.hip |
 
 Each matcher file's header comment has the pattern, priorities and switches. `GGML_HRX_DISABLE_DISPATCH=hip.`
 turns every HIP matcher off; `GGML_HRX_LOG_DISPATCH=1` prints what matched.
 
-Tools: `tools/dense-decode-bench.cpp` and `tools/q36-bench.cpp` (built by addon.cmake, real GGUF tensors
-through libhrx), `tools/test-hrx-attention-sink.cpp` and `tools/test-hrx-prefill-gemm.cpp` (build line in
+Tools: `tools/dense-decode-bench.cpp`, `tools/q36-bench.cpp`, `tools/qkv-rope-bench.cpp`, `tools/gemv-add-norm-bench.cpp` and
+`tools/fa-decode-bench.cpp` (built by addon.cmake; real GGUF tensors or random inputs, CPU reference, through libhrx), `tools/test-hrx-attention-sink.cpp` and `tools/test-hrx-prefill-gemm.cpp` (build line in
 their headers), `tools/moe-decode-harness.cpp` + `tools/moe_decode_dump.py`, `harness/zaya-cca-prefill-harness.hip`
 + `harness/zaya_cca_ref.py`.
 
