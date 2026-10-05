@@ -62,6 +62,7 @@ example.
 | dispatch-hip-q36-gdn-decode.cpp | one-token gated-delta-net step (L2 norms, gate, beta, state update) | q36_gdn_decode.hip |
 | dispatch-hip-q36-q8-gemv.cpp | `hip.q36.q8_0_gemv` one-token Q8_0 GEMV (+ residual ADD), Fused, priority 90; not on Flash-Next graphs (`fn-graph.h`, slower there than gemv_small + Loom) | q36_q8_0_gemv.hip |
 | dispatch-hip-prefill-gemm.cpp | `hip.mul_mat_id_prefill` (Q4_K/Q6_K/Q8_0/MXFP4/Q5_1/Q5_K), `hip.mul_mat_id_swiglu_prefill` (Q4_K/Q5_K), `hip.mul_mat_batched_q8_0`, `hip.mul_mat_q8_0_prefill` | hrx_prefill_gemm.hip |
+| dispatch-hip-dense-prefill.cpp | `hip.dense_prefill.swiglu` (Fused MUL_MAT, 312: gate/up of one format + SwiGLU, publishes an f16 copy), `hip.dense_prefill.mm` (Fused MUL_MAT, 299: + bias / residual ADDs); Q3_K/Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/IQ4_NL weights, any token count >= 32 (own f32 to f16 activation copy, shared as the input's F16 alternate); by default every batch except 256-aligned Q4_K (mm and gate/up) and Q6_K (mm) ones, where the Loom f16 prefill kernels are faster; `GGML_HRX_HIP_DENSE_PREFILL=1` only the batches Loom declines (not a multiple of 256), `=2` every batch, `=0` off | hrx_dense_prefill.hip |
 | dispatch-hip-attention-sink.cpp | no matcher: installs the attention-sink hook (head size 64/128 WMMA rescale; `GGML_HRX_HIP_ATTENTION_SINK=0` keeps Loom) | hrx_attention_sink.hip |
 | dispatch-hip-generic.cpp | `hip.concat_f32`, `hip.ssm_conv_f32` fallbacks below Loom | hip_concat_f32.hip, hip_ssm_conv_f32.hip |
 | dispatch-hip-zaya-cca-prefill.cpp | ZAYA CCA prompt q/k path as one dispatch | zaya_cca_prefill_qk_f32.hip |
@@ -86,7 +87,7 @@ Each matcher file's header comment has the pattern, priorities and switches. `GG
 turns every HIP matcher off; `GGML_HRX_LOG_DISPATCH=1` prints what matched.
 
 Tools: `tools/dense-decode-bench.cpp`, `tools/q36-bench.cpp`, `tools/qkv-rope-bench.cpp`, `tools/gemv-add-norm-bench.cpp` and
-`tools/fa-decode-bench.cpp`, `tools/moe-top1-bench.cpp`, `tools/zaya-dense-bench.cpp` (built by addon.cmake; real GGUF tensors or random inputs, CPU reference, through libhrx), `tools/test-hrx-attention-sink.cpp` and `tools/test-hrx-prefill-gemm.cpp` (build line in
+`tools/fa-decode-bench.cpp`, `tools/moe-top1-bench.cpp`, `tools/zaya-dense-bench.cpp`, `tools/dense-prefill-bench.cpp` (built by addon.cmake; real GGUF tensors or random inputs, CPU reference, through libhrx), `tools/test-hrx-attention-sink.cpp` and `tools/test-hrx-prefill-gemm.cpp` (build line in
 their headers), `tools/moe-decode-harness.cpp` + `tools/moe_decode_dump.py`, `harness/zaya-cca-prefill-harness.hip`
 + `harness/zaya_cca_ref.py`, `tools/gptoss-moe-harness.cpp` + `tools/gptoss_moe_dump.py`,
 `tools/gptoss-attn-harness.cpp` (router + QKV), `tools/gptoss-fa-harness.cpp` (attention sinks; HIP module API on

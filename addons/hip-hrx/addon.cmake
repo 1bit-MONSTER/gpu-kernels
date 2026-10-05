@@ -65,6 +65,12 @@ target_include_directories(ggml-hrx-zaya-dense-bench PRIVATE . "${CMAKE_CURRENT_
 target_compile_features(ggml-hrx-zaya-dense-bench PRIVATE cxx_std_17)
 add_dependencies(ggml-hrx-zaya-dense-bench ggml-hrx-hip-code-objects)
 
+# ggml-hrx-dense-prefill-bench: standalone check + timing of kernels/hrx_dense_prefill.hip on real GGUF tensors.
+add_executable(ggml-hrx-dense-prefill-bench "${CMAKE_CURRENT_LIST_DIR}/tools/dense-prefill-bench.cpp")
+target_link_libraries(ggml-hrx-dense-prefill-bench PRIVATE hrx::hrx ggml-base)
+target_include_directories(ggml-hrx-dense-prefill-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(ggml-hrx-dense-prefill-bench PRIVATE cxx_std_17)
+
 # gpt-oss decode harnesses and gemv-harness (hrx_gemv_small.hip) (HIP module API on the raw code objects; test tools only). Built when the
 # HIP CMake package is found, e.g. -Dhip_DIR=$(rocm-sdk path --cmake)/hip; skipped otherwise.
 # GPU_TARGETS (hip::device's --offload-arch list) follows GGML_HRX_HIP_TARGETS unless set by the caller.

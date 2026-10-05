@@ -1,0 +1,541 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Prompt-batch dense matmuls on K-quant (Q3_K..Q6_K) / IQ4 / Q8_0 weights for any token count
+// (kernels/hrx_dense_prefill.hip):
+//
+//   hip.dense_prefill.swiglu  gate = MUL_MAT(Wg, x), up = MUL_MAT(Wu, x), out = SWIGLU(gate, up) with Wg and Wu
+//                             of one format; also publishes an f16 copy of out for the down projection
+//   hip.dense_prefill.mm      MUL_MAT(W, x) plus up to two following ADDs (a [N] bias and / or a residual
+//                             shaped like the output)
+//
+// Both read x as the shared f16 copy of the input (an existing F16 alternate, or one hrx_dp_f32_to_f16
+// dispatch published as the alternate for the other matmuls of the same input).
+//
+// Which batches they take (GGML_HRX_HIP_DENSE_PREFILL), at least kMinTokens tokens:
+//   unset (auto)  every batch, except where a Loom f16 prefill kernel is faster: 256-aligned batches of
+//                 256..2048 tokens of Q4_K (mm, and gate/up pairs) and Q6_K (mm) weights. Measured, performance
+//                 mode: Qwen3-8B pp512 Q4_K/Q6_K Loom f16 2394 tok/s vs these kernels ~2130 at pp507; Qwen3.8-27B
+//                 UD-Q4_K_XL pp512 (Q5_K/IQ4_XS on the Loom q8_1 x4 path, mixed gate/up pairs on the f32 WMMA
+//                 fallback) 360 tok/s Loom vs 498 with every batch here.
+//   1             only the batches the Loom prefill kernels decline (not a multiple of 256, or outside 256..2048).
+//   2             every batch.
+//   0             off.
+// GGML_HRX_DISABLE_DISPATCH=hip.dense_prefill turns both matchers off as well.
+
+#include "dispatch_registration/common/dispatch-mul-mat-common.h"
+#include "dispatch_registration/common/dispatch-mul-mat-id-common.h"
+#include "graph/graph-matcher.h"
+#include "graph/op-params.h"
+#include "hip-hrx-addon.h"
+#include "hip/hip-kernel-registry.h"
+
+#include "ggml.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ggml::hrx {
+namespace {
+
+constexpr const char * kCodeObject = "hrx_dense_prefill";
+
+// Smaller batches stay on the decode / few-token paths.
+constexpr int64_t kMinTokens = 32;
+
+// -1 auto (unset), 0 off, 1 remainders only, 2 every batch
+int policy() {
+    static const int value = [] {
+        const char * env = std::getenv("GGML_HRX_HIP_DENSE_PREFILL");
+        return env == nullptr || *env == '\0' ? -1 : std::atoi(env);
+    }();
+    return value;
+}
+
+// 256-aligned batches the Loom prefill kernels run
+bool loom_aligned(int64_t tokens) {
+    return tokens % 256 == 0 && tokens >= 256 && tokens <= 2048;
+}
+
+// Loom has a faster f16 prefill kernel for this format at aligned batches (see the policy note above).
+bool loom_fast(ggml_type type, bool swiglu) {
+    return type == GGML_TYPE_Q4_K || (!swiglu && type == GGML_TYPE_Q6_K);
+}
+
+bool take(ggml_type type, int64_t tokens, bool swiglu) {
+    const int p = policy();
+    if (p == 0 || tokens < kMinTokens) {
+        return false;
+    }
+    if (p == 2) {
+        return true;
+    }
+    if (p == 1) {
+        return !loom_aligned(tokens);
+    }
+    return !loom_aligned(tokens) || !loom_fast(type, swiglu);
+}
+
+const char * format_name(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_K: return "q4_k";
+        case GGML_TYPE_Q5_K: return "q5_k";
+        case GGML_TYPE_Q6_K: return "q6_k";
+        case GGML_TYPE_Q8_0: return "q8_0";
+        case GGML_TYPE_IQ4_XS: return "iq4_xs";
+        case GGML_TYPE_IQ4_NL: return "iq4_nl";
+        case GGML_TYPE_Q3_K: return "q3_k";
+        default: return nullptr;
+    }
+}
+
+// K is consumed in steps of 64; the kernel reads Q3_K / Q6_K / Q8_0 / IQ4_NL rows (110-, 210-, 34-, 18-byte
+// blocks) with 4-byte loads, so their rows must start 4-byte aligned: an even number of Q3_K / Q6_K
+// superblocks per row (K a multiple of 512), Q8_0 / IQ4_NL K a multiple of 64.
+bool k_supported(ggml_type type, int64_t k) {
+    if (k <= 0 || k > (1 << 20)) {
+        return false;
+    }
+    switch (type) {
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q6_K: return k % 512 == 0;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ4_XS: return k % 256 == 0;
+        default: return k % 64 == 0;
+    }
+}
+
+// Tile choices: rows per workgroup, waves, column fragments per wave, B lane-half pairs (the kernel names'
+// _m<rows>_w<waves>_f<fragments>[_sb]). Measured on Qwen3-8B Q4_K_M shapes (tools/dense-prefill-bench.cpp).
+struct Tile {
+    int  mt, nw, nf;
+    bool sb;
+};
+
+Tile mm_tile(ggml_type type, int64_t K, int64_t tokens) {
+    if (type == GGML_TYPE_Q6_K && tokens >= 256) {
+        return { 128, 4, 1, false };  // Q6_K decode is the expensive part: more row reuse per weight fragment
+    }
+    if (K >= 8192) {
+        return { 64, 8, 2, true };
+    }
+    return { 64, 4, 2, false };
+}
+
+Tile swiglu_tile(int64_t tokens) {
+    return tokens >= 256 ? Tile{ 128, 8, 1, true } : Tile{ 64, 8, 1, true };
+}
+
+std::string symbol(bool swiglu, ggml_type type, const Tile & t) {
+    return std::string("hrx_dp_") + (swiglu ? "swiglu_" : "mm_") + format_name(type) + "_m" + std::to_string(t.mt) +
+           "_w" + std::to_string(t.nw) + "_f" + std::to_string(t.nf) + (t.sb ? "_sb" : "");
+}
+
+int64_t param(const std::map<std::string, int64_t> & p, const char * name) {
+    const auto it = p.find(name);
+    return it == p.end() ? -1 : it->second;
+}
+
+// grid x = row tiles of MT tokens, y = column tiles of 16 * NF * NW outputs
+template <int MT, int NW, int NF> bool launch_dense(const std::map<std::string, int64_t> & p, HipLaunchGeometry & g) {
+    const int64_t n = param(p, "N"), t = param(p, "T");
+    if (n <= 0 || t <= 0) {
+        return false;
+    }
+    constexpr int64_t cols  = 16 * NF * NW;
+    g.workgroup_count = { static_cast<uint32_t>((t + MT - 1) / MT), static_cast<uint32_t>((n + cols - 1) / cols), 1 };
+    g.workgroup_size  = { 32u * NW, 1, 1 };
+    return true;
+}
+
+HipLaunchFunction launch_for(const Tile & t) {
+    if (t.mt == 128 && t.nw == 8 && t.nf == 1) {
+        return launch_dense<128, 8, 1>;
+    }
+    if (t.mt == 128 && t.nw == 4 && t.nf == 1) {
+        return launch_dense<128, 4, 1>;
+    }
+    if (t.mt == 64 && t.nw == 8 && t.nf == 1) {
+        return launch_dense<64, 8, 1>;
+    }
+    if (t.mt == 64 && t.nw == 8 && t.nf == 2) {
+        return launch_dense<64, 8, 2>;
+    }
+    if (t.mt == 64 && t.nw == 4 && t.nf == 2) {
+        return launch_dense<64, 4, 2>;
+    }
+    return nullptr;
+}
+
+constexpr const char * kConvertKernel = "hrx_dp_f32_to_f16";
+
+bool launch_convert(const std::map<std::string, int64_t> & p, HipLaunchGeometry & g) {
+    const int64_t n = param(p, "n");
+    if (n <= 0) {
+        return false;
+    }
+    g.workgroup_count = { static_cast<uint32_t>((n + 1023) / 1024), 1, 1 };
+    g.workgroup_size  = { 256, 1, 1 };
+    return true;
+}
+
+const std::vector<const char *> & shape_parameter_names() {
+    static const std::vector<const char *> names = { "K", "N", "T", "in_nb_t", "out_nb_t", "w_nb_n" };
+    return names;
+}
+
+// Symbols are built per (format, tile); the registry keeps them alive for the process.
+bool fits_u32_n(int64_t v) {
+    return v > 0 && v <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) - 4;
+}
+
+const char * intern(const std::string & s) {
+    static std::map<std::string, std::string> * strings = new std::map<std::string, std::string>();
+    return strings->emplace(s, s).first->second.c_str();
+}
+
+void register_kernels() {
+    static bool done = false;
+    if (done) {
+        return;
+    }
+    done = true;
+    register_hip_kernel({ kConvertKernel,
+                          kCodeObject,
+                          { { "input", ResourceAccess::Read }, { "output", ResourceAccess::Write } },
+                          { "n" },
+                          { "n" },
+                          launch_convert });
+    const Tile mm_tiles[]     = { { 64, 4, 2, false }, { 64, 8, 2, true }, { 128, 4, 1, false } };
+    const Tile swiglu_tiles[] = { { 128, 8, 1, true }, { 64, 8, 1, true } };
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
+                            GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K }) {
+        for (const Tile & t : mm_tiles) {
+            std::vector<const char *> params = shape_parameter_names();
+            params.push_back("has_bias");
+            params.push_back("has_residual");
+            register_hip_kernel({ intern(symbol(false, type, t)),
+                                  kCodeObject,
+                                  { { "input", ResourceAccess::Read },
+                                    { "weight", ResourceAccess::Read },
+                                    { "bias", ResourceAccess::Read },
+                                    { "residual", ResourceAccess::Read },
+                                    { "output", ResourceAccess::ReadWrite } },
+                                  params,
+                                  { "N", "T" },
+                                  launch_for(t) });
+        }
+        for (const Tile & t : swiglu_tiles) {
+            register_hip_kernel({ intern(symbol(true, type, t)),
+                                  kCodeObject,
+                                  { { "input", ResourceAccess::Read },
+                                    { "gate_weight", ResourceAccess::Read },
+                                    { "up_weight", ResourceAccess::Read },
+                                    { "output", ResourceAccess::Write },
+                                    { "f16_output", ResourceAccess::Write } },
+                                  shape_parameter_names(),
+                                  { "N", "T" },
+                                  launch_for(t) });
+        }
+    }
+}
+
+// The f16 copy of x shared by the matmuls that read it: an existing F16 alternate of the input (published
+// by another matcher, e.g. the Loom prefill ones), or one hrx_dp_f32_to_f16 dispatch published as that
+// alternate. (The Loom ggml_copy_f32_f16 behind common_prepare_f16_input fails to JIT when T * K is not a
+// multiple of 1024: SUBRANGE/010 on Qwen3-4B, K = 2560, T = 507.)
+bool prepare_f16_input(const DispatchMatchContext & context, const Value & input, int64_t K, int64_t T,
+                       DispatchMatch & match, DispatchBinding & binding) {
+    const size_t bytes = static_cast<size_t>(T * K) * sizeof(ggml_fp16_t);
+    if (const CommandPlanAlternateValue * alternate =
+            find_alternate_value(context.graph, context.plan, input.id, GGML_TYPE_F16, bytes)) {
+        binding = { alternate->alternate_value, 0, bytes };
+        return true;
+    }
+    if (!fits_u32_n(T * K)) {
+        return false;
+    }
+    constexpr const char * name = "hip.dense_prefill.f16";
+    const ValueId activation(context.next_plan_value.value + static_cast<int32_t>(match.transients.size()));
+    match.transients.push_back({ activation, name, bytes, 256 });
+    Dispatch convert;
+    convert.kernel = make_kernel_specialization(hip_kernel_ref(kConvertKernel));
+    convert.kernel.integer_parameters.emplace("n", T * K);
+    convert.bindings.push_back({ input.id, 0, input.byte_count });
+    convert.bindings.push_back({ activation, 0, bytes });
+    match.dispatches.push_back(std::move(convert));
+    Status status;
+    if (!match.metadata.append_alternate_value({ input.id, activation, GGML_TYPE_F16, bytes, name }, status)) {
+        match.status.append(status);
+        return false;
+    }
+    binding = { activation, 0, bytes };
+    return true;
+}
+
+bool fits_u32(int64_t v) {
+    return v >= 0 && v <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+}
+
+bool put_shape(Dispatch & d, int64_t K, int64_t N, int64_t T, const Value & w) {
+    const int64_t values[] = { K, N, T, K, N, static_cast<int64_t>(w.nb[1]) };
+    const auto &  names    = shape_parameter_names();
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (!fits_u32(values[i])) {
+            return false;
+        }
+        d.kernel.integer_parameters.emplace(names[i], values[i]);
+    }
+    return true;
+}
+
+bool node_uncovered(const DispatchMatchContext & context, const GraphNode * node) {
+    size_t index = 0;
+    return node != nullptr && context.graph.index().node_index(node, index) && index < context.covered_nodes.size() &&
+           !context.covered_nodes[index];
+}
+
+// out = W x with W [K, N] (unmodified GGUF rows, supported format), x [K, T] f32 and out [N, T] f32, all
+// packed 2-D.
+struct DenseMatMul {
+    const Value * input  = nullptr;
+    const Value * weight = nullptr;
+    const Value * output = nullptr;
+    int64_t       K = 0, N = 0, T = 0;
+};
+
+bool match_dense(const Graph & graph, const GraphNode * node, DenseMatMul & m) {
+    if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2) {
+        return false;
+    }
+    const Value * w   = common_graph_value(graph, node->inputs[0]);
+    const Value * x   = common_graph_value(graph, node->inputs[1]);
+    const Value * out = common_graph_value(graph, node->output);
+    if (w == nullptr || x == nullptr || out == nullptr || format_name(w->type) == nullptr ||
+        x->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 || !common_is_2d(*w) || !common_is_2d(*x) ||
+        !common_is_2d(*out) || !w->contiguous || !x->contiguous || !out->contiguous) {
+        return false;
+    }
+    const int64_t K = w->ne[0], N = w->ne[1], T = x->ne[1];
+    if (!k_supported(w->type, K) || x->ne[0] != K || out->ne[0] != N || out->ne[1] != T || N < 16 || N % 16 != 0 ||
+        w->nb[1] != ggml_row_size(w->type, K) || w->alias_source.value >= 0 || w->storage_offset % 16 != 0 ||
+        x->storage == out->storage || w->storage == out->storage) {
+        return false;
+    }
+    m = { x, w, out, K, N, T };
+    return true;
+}
+
+bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
+    const Graph & graph = context.graph;
+    DenseMatMul   root;
+    if (!graph.has_index() || !match_dense(graph, context.root_node, root) || !take(root.weight->type, root.T, true)) {
+        return false;
+    }
+    const std::vector<const GraphNode *> & consumers = graph.index().consumers(context.root_node->output);
+    if (consumers.size() != 1 || consumers.front() == nullptr) {
+        return false;
+    }
+    const GraphNode * glu = consumers.front();
+    BinaryKind        op;
+    if (glu->inputs.size() != 2 || !common_fused_binary_kind_from_params(glu->params, op) ||
+        op != BinaryKind::SwiGLU || !node_uncovered(context, glu)) {
+        return false;
+    }
+    const GluParams * glu_params = op_params_as<GluParams>(glu->params);
+    if (glu_params != nullptr && glu_params->swapped) {
+        return false;
+    }
+    const bool root_is_gate = glu->inputs[0] == context.root_node->output;
+    const bool root_is_up   = glu->inputs[1] == context.root_node->output;
+    if (root_is_gate == root_is_up) {
+        return false;
+    }
+    const ValueId     peer_id = root_is_gate ? glu->inputs[1] : glu->inputs[0];
+    const GraphNode * peer    = graph.index().producer(peer_id);
+    DenseMatMul       other;
+    if (peer == nullptr || peer == context.root_node || !node_uncovered(context, peer) ||
+        !match_dense(graph, peer, other)) {
+        return false;
+    }
+    const std::vector<const GraphNode *> & peer_consumers = graph.index().consumers(peer_id);
+    if (peer_consumers.size() != 1 || peer_consumers.front() != glu) {
+        return false;
+    }
+    if (other.weight->type != root.weight->type || other.input->id != root.input->id || other.K != root.K ||
+        other.N != root.N || other.T != root.T || other.weight->nb[1] != root.weight->nb[1] ||
+        other.weight->storage == root.weight->storage) {
+        return false;
+    }
+    const Value * output = common_graph_value(graph, glu->output);
+    if (output == nullptr || output->type != GGML_TYPE_F32 || !output->contiguous ||
+        !common_same_shape(*output, *root.output) || output->alias_source.value >= 0 ||
+        output->storage == root.input->storage) {
+        return false;
+    }
+    const DenseMatMul & gate = root_is_gate ? root : other;
+    const DenseMatMul & up   = root_is_gate ? other : root;
+
+    DispatchBinding activation;
+    if (!prepare_f16_input(context, *root.input, root.K, root.T, match, activation)) {
+        return false;
+    }
+    const Tile tile = swiglu_tile(root.T);
+    Dispatch   dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(intern(symbol(true, root.weight->type, tile))));
+    if (!put_shape(dispatch, root.K, root.N, root.T, *root.weight)) {
+        return false;
+    }
+    dispatch.bindings.push_back(activation);
+    dispatch.bindings.push_back({ gate.weight->id, 0, gate.weight->byte_count });
+    dispatch.bindings.push_back({ up.weight->id, 0, up.weight->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    const size_t  f16_bytes = static_cast<size_t>(root.T * root.N) * sizeof(ggml_fp16_t);
+    const ValueId f16_output(context.next_plan_value.value + static_cast<int32_t>(match.transients.size()));
+    constexpr const char * f16_name = "hip.dense_prefill.swiglu_f16";
+    match.transients.push_back({ f16_output, f16_name, f16_bytes, 256 });
+    dispatch.bindings.push_back({ f16_output, 0, f16_bytes });
+    Status status;
+    if (!match.metadata.append_alternate_value({ output->id, f16_output, GGML_TYPE_F16, f16_bytes, f16_name },
+                                               status)) {
+        match.status.append(status);
+        return false;
+    }
+    const GraphNode * gate_node = root_is_gate ? context.root_node : peer;
+    const GraphNode * up_node   = root_is_gate ? peer : context.root_node;
+    if (!append_covered_node_index_once(graph, context.covered_nodes, gate_node, match.covered_nodes) ||
+        !append_covered_node_index_once(graph, context.covered_nodes, up_node, match.covered_nodes) ||
+        !append_covered_node_index_once(graph, context.covered_nodes, glu, match.covered_nodes)) {
+        return false;
+    }
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+bool is_bias_of(const Value & v, int64_t n) {
+    if (v.type != GGML_TYPE_F32 || !v.contiguous || v.ne[0] != n || v.storage_offset % 4 != 0) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (v.ne[i] != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool match_mm(const DispatchMatchContext & context, DispatchMatch & match) {
+    const Graph & graph = context.graph;
+    DenseMatMul   m;
+    if (!graph.has_index() || !match_dense(graph, context.root_node, m) || !take(m.weight->type, m.T, false)) {
+        return false;
+    }
+    // up to two single-consumer ADDs: a bias row and / or a residual of the output's shape
+    const Value *                  current  = m.output;
+    const Value *                  bias     = nullptr;
+    const Value *                  residual = nullptr;
+    std::vector<const GraphNode *> adds;
+    for (int i = 0; i < 2; ++i) {
+        const GraphNode * add = common_mul_mat_id_find_only_consumer_with_op(graph, current->id, GGML_OP_ADD);
+        if (add == nullptr || !common_mul_mat_id_binary_node_is_add(*add) || add->inputs.size() != 2 ||
+            !node_uncovered(context, add)) {
+            break;
+        }
+        const bool    lhs   = add->inputs[0] == current->id;
+        const Value * other = common_graph_value(graph, lhs ? add->inputs[1] : add->inputs[0]);
+        const Value * sum   = common_graph_value(graph, add->output);
+        if (other == nullptr || sum == nullptr || sum->type != GGML_TYPE_F32 || !sum->contiguous ||
+            !common_mul_mat_id_same_shape(*sum, *m.output) || (!lhs && add->inputs[1] != current->id)) {
+            break;
+        }
+        // the fused dispatch runs at the MUL_MAT's place, so the addend must be ready by then
+        if (const GraphNode * producer = graph.index().producer(other->id)) {
+            size_t producer_index = 0;
+            if (!graph.index().node_index(producer, producer_index) || producer_index >= context.root_index) {
+                break;
+            }
+        }
+        if (bias == nullptr && is_bias_of(*other, m.N)) {
+            bias = other;
+        } else if (residual == nullptr && other->type == GGML_TYPE_F32 && other->contiguous &&
+                   common_mul_mat_id_same_shape(*other, *m.output) && other->storage_offset % 4 == 0) {
+            residual = other;
+        } else {
+            break;
+        }
+        adds.push_back(add);
+        current = sum;
+    }
+    if (current->storage == m.input->storage || current->storage == m.weight->storage ||
+        (bias != nullptr && current->storage == bias->storage)) {
+        return false;
+    }
+    DispatchBinding activation;
+    if (!prepare_f16_input(context, *m.input, m.K, m.T, match, activation)) {
+        return false;
+    }
+    const Tile tile = mm_tile(m.weight->type, m.K, m.T);
+    Dispatch   dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(intern(symbol(false, m.weight->type, tile))));
+    if (!put_shape(dispatch, m.K, m.N, m.T, *m.weight)) {
+        return false;
+    }
+    dispatch.kernel.integer_parameters.emplace("has_bias", bias != nullptr ? 1 : 0);
+    dispatch.kernel.integer_parameters.emplace("has_residual", residual != nullptr ? 1 : 0);
+    dispatch.bindings.push_back(activation);
+    dispatch.bindings.push_back({ m.weight->id, 0, m.weight->byte_count });
+    // an unused bias / residual slot binds the weight (read-only; the kernel does not read it)
+    const Value * b = bias != nullptr ? bias : m.weight;
+    const Value * r = residual != nullptr ? residual : m.weight;
+    dispatch.bindings.push_back({ b->id, 0, b->byte_count });
+    dispatch.bindings.push_back({ r->id, 0, r->byte_count });
+    dispatch.bindings.push_back({ current->id, 0, current->byte_count });
+    if (!append_covered_node_index_once(graph, context.covered_nodes, context.root_node, match.covered_nodes)) {
+        return false;
+    }
+    for (const GraphNode * add : adds) {
+        if (!append_covered_node_index_once(graph, context.covered_nodes, add, match.covered_nodes)) {
+            return false;
+        }
+    }
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+}  // namespace
+
+void register_hip_dense_prefill_dispatch(DispatchRegistryBuilder & registry) {
+    if (!hip_code_object_embedded(kCodeObject) || policy() == 0) {
+        return;
+    }
+    register_kernels();
+    // swiglu: above the Loom gate/up prefill matchers (common.mul_mat_swiglu.* 285..310); the one-token
+    // matchers (kquant 315, hip.dense_kquant_swiglu 330) keep their batches (they take <= 8 tokens).
+    registry.add({ "hip.dense_prefill.swiglu", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 312, DispatchSource::Common,
+                   match_swiglu });
+    // mm: above the generic f32 WMMA matmuls (common.mul_mat_unary 290, postops 180, plain 80) and below the
+    // fused Loom patterns that also start at a MUL_MAT (projection pairs, attention output, SSM conv: 300+).
+    // Policy 2 (every batch) goes above all of them.
+    registry.add({ "hip.dense_prefill.mm", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, policy() >= 2 ? 320 : 299,
+                   DispatchSource::Common, match_mm });
+}
+
+}  // namespace ggml::hrx
