@@ -94,6 +94,9 @@ the raw code objects, built by addon.cmake when the HIP CMake package is found, 
 `-Dhip_DIR=$(rocm-sdk path --cmake)/hip`), `harness/glm-mla-decode-harness.hip` and
 `harness/glm-moe-decode-harness.hip` (GLM-4.7-Flash decode kernels against a CPU reference on random inputs; built
 by addon.cmake as `ggml-hrx-glm-{mla,moe}-decode-harness` under the same condition, with a clang C++ compiler).
+`tools/attn-masked-kv-check.cpp` (built by addon.cmake): one FLASH_ATTN_EXT graph through the HRX backend, whichever
+kernel the dispatcher picks (GGML_HRX_LOG_DISPATCH=1 names it); random stale K/V in masked and out-of-view cells
+must give the same bits as zeroed cells, repeats identical, NMSE vs CPU reported.
 
 Source history: the hip-all integration branch on strixhalo (`~/wt/hip-all`, 1bit/hip-all 3a4fe8b;
 commits 8fc4895..3a4fe8b on top of the plumbing commit d567c41), never pushed anywhere public. The ZAYA1

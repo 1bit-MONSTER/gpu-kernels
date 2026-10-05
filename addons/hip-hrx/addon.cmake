@@ -91,3 +91,9 @@ if(hip_FOUND)
         endforeach()
     endif()
 endif()
+
+# ggml-hrx-attn-masked-kv-check: FLASH_ATTN_EXT through the HRX backend must give the same bits whatever
+# masked KV cells hold (whichever kernel the dispatcher picks; GGML_HRX_LOG_DISPATCH=1 names it).
+add_executable(ggml-hrx-attn-masked-kv-check "${CMAKE_CURRENT_LIST_DIR}/tools/attn-masked-kv-check.cpp")
+target_link_libraries(ggml-hrx-attn-masked-kv-check PRIVATE ggml ggml-base)
+target_compile_features(ggml-hrx-attn-masked-kv-check PRIVATE cxx_std_17)
