@@ -32,6 +32,7 @@ void ggml_hrx_hip_addon_register(DispatchRegistryBuilder & registry) {
     register_hip_attention_sink_kernels(registry);
     register_hip_generic_dispatches(registry);
     register_hip_zaya_cca_prefill_dispatch(registry);
+    register_hip_zaya_decode_dispatches(registry);
     register_hip_qkv_rope_dispatch(registry);
     register_hip_gemv_add_norm_dispatch(registry);
     register_hip_fa_decode_dispatch(registry);

@@ -15,7 +15,7 @@
 
 // One-token FLASH_ATTN_EXT with n_kv >= 1024 -> fa_decode_d128_v2u4 (kernels/fa_decode.hip): q f32 [128, 1, Hq], K/V f16
 // cache views [128, n_kv, Hkv] (token stride Hkv*128), mask f16 [n_kv, 1], no ALiBi / softcap / sinks,
-// G = Hq / Hkv <= 8, output f32 [128, Hq, 1]. Publishes the block_q8_1_x4 copy of the output as its
+// G = Hq / Hkv <= 8, Hkv > 4 (fewer KV heads stay on the Loom decode split), output f32 [128, Hq, 1]. Publishes the block_q8_1_x4 copy of the output as its
 // Q8_1 alternate (the attention output projection reads it), as the Loom decode-split kernel does.
 //
 // Fused, priority 90 (below common.flash_attention_f32_f16_gate 100, which takes the gated form);
@@ -118,6 +118,11 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
         return false;
     }
     if (n_kv < min_kv()) {
+        return false;
+    }
+    // <= 4 KV heads (ZAYA1: 8 query / 2 KV heads): the Loom decode split measured faster above 1024
+    // cells (ZAYA1-8B tg64 -d 2048: 138 vs 132 t/s; -d 4096: 123 vs 116), so leave those to it.
+    if (Hkv <= 4) {
         return false;
     }
     const int64_t C = chunk_for(n_kv, Hkv);

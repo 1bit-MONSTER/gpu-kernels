@@ -63,18 +63,26 @@ example.
 | dispatch-hip-zaya-cca-prefill.cpp | ZAYA CCA prompt q/k path as one dispatch | zaya_cca_prefill_qk_f32.hip |
 | dispatch-hip-qkv-rope.cpp | `hip.qkv_rope` (Fused MUL_MAT, 250): one-token Qwen3 attention input block (Q/K/V Q4_K/Q6_K projections, q/k RMS norm, NEOX rope, K/V f16 cache writes) as one dispatch | qkv_rope_decode.hip |
 | dispatch-hip-gemv-add-norm.cpp | `hip.gemv_add_norm` (Fused MUL_MAT, 255): one-token Q4_K/Q6_K projection + residual ADD + the following RMS_NORM x weight + q8_1_x4 quantize | gemv_add_norm_decode.hip |
-| dispatch-hip-fa-decode.cpp | `hip.fa_decode` (Fused FLASH_ATTN_EXT, 90): one-token attention, head 128, f16 KV, n_kv >= 1024 (Loom decode split below) | fa_decode.hip |
+| dispatch-hip-fa-decode.cpp | `hip.fa_decode` (Fused FLASH_ATTN_EXT, 90): one-token attention, head 128, f16 KV, n_kv >= 1024, more than 4 KV heads (Loom decode split below 1024 cells and for <= 4 KV heads, e.g. ZAYA1, where it measured faster) | fa_decode.hip |
+| zaya-decode-dispatches.cpp | `register_hip_zaya_decode_dispatches` (one call from hip-hrx-addon.cpp, right after the CCA prefill matcher) registers the six ZAYA1 one-token matchers below; shared helpers `zaya_value_ready`, `zaya_router_parts` (zaya-decode-dispatches.h) | |
+| dispatch-hip-moe-top1.cpp | `hip.moe_top1.swiglu` (Fused MUL_MAT_ID, 700), `hip.moe_top1.down` (690): one-token top-1 MoE expert GEMVs, q8_1_x4 activations, Q4_K/Q6_K, with ZAYA's residual epilogue | moe_top1_q8.hip |
+| dispatch-hip-zaya-router.cpp | `hip.zaya_router.eda` (Fused ADD, 800), `hip.zaya_router.norm` (Fused RMS_NORM, 800): ZAYA1 MoE router tail (norm, MLP, softmax, top-1 order/weight/keep) as one dispatch | zaya_router_decode.hip |
+| dispatch-hip-zaya-dense.cpp | `hip.zaya_attn_out` (Fused MUL_MAT, 700): attention out projection + residual scales; `hip.zaya_norm_gemv` (Fused RMS_NORM, 790): norm + F32 router down GEMV, q8_1_x4 alternate | zaya_decode_dense.hip |
+| dispatch-hip-zaya-qkv.cpp | `hip.zaya_qkv` (Fused RMS_NORM, 780): ZAYA1 CCA input projections + V cache row | zaya_qkv_decode.hip |
+| dispatch-hip-zaya-cca.cpp | `hip.zaya_cca` (Fused CONCAT, 600): CCA conv + state, Q/K mixing, norms, RoPE, K cache row | zaya_cca_decode.hip |
+| dispatch-hip-zaya-attn.cpp | `hip.zaya_attn` (Fused FLASH_ATTN_EXT, 600): one-token attention, head 128, <= 4 KV heads, n_kv <= 1024 (longer: Loom decode split) | zaya_attn_decode.hip |
 
 Each matcher file's header comment has the pattern, priorities and switches. `GGML_HRX_DISABLE_DISPATCH=hip.`
 turns every HIP matcher off; `GGML_HRX_LOG_DISPATCH=1` prints what matched.
 
 Tools: `tools/dense-decode-bench.cpp`, `tools/q36-bench.cpp`, `tools/qkv-rope-bench.cpp`, `tools/gemv-add-norm-bench.cpp` and
-`tools/fa-decode-bench.cpp` (built by addon.cmake; real GGUF tensors or random inputs, CPU reference, through libhrx), `tools/test-hrx-attention-sink.cpp` and `tools/test-hrx-prefill-gemm.cpp` (build line in
+`tools/fa-decode-bench.cpp`, `tools/moe-top1-bench.cpp`, `tools/zaya-dense-bench.cpp` (built by addon.cmake; real GGUF tensors or random inputs, CPU reference, through libhrx), `tools/test-hrx-attention-sink.cpp` and `tools/test-hrx-prefill-gemm.cpp` (build line in
 their headers), `tools/moe-decode-harness.cpp` + `tools/moe_decode_dump.py`, `harness/zaya-cca-prefill-harness.hip`
 + `harness/zaya_cca_ref.py`.
 
 Source history: the hip-all integration branch on strixhalo (`~/wt/hip-all`, 1bit/hip-all 3a4fe8b;
-commits 8fc4895..3a4fe8b on top of the plumbing commit d567c41), never pushed anywhere public.
+commits 8fc4895..3a4fe8b on top of the plumbing commit d567c41), never pushed anywhere public. The ZAYA1
+decode kernels: strixhalo `~/wt/loom-zaya-decode`, 1bit/zaya-decode-hip bd9ea7c..143ff56 on hip-all 3a4fe8b.
 
 ## Adding a kernel
 
