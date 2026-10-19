@@ -61,6 +61,7 @@ static const char * fmt_name(ggml_type t) {
         case GGML_TYPE_IQ4_XS: return "iq4_xs";
         case GGML_TYPE_IQ4_NL: return "iq4_nl";
         case GGML_TYPE_Q3_K: return "q3_k";
+        case GGML_TYPE_IQ3_S: return "iq3_s";
         default: return nullptr;
     }
 }

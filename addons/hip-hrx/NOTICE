@@ -7,7 +7,13 @@ distribution only; this does not change the copyright or license of the files.
 Third-party-derived code in this directory
 ------------------------------------------
 
-None yet. Every kernel, matcher and tool here is our own work.
+- kernels/hrx_dense_prefill.hip, table dp_iq3s_grid: the 512-entry IQ3_S grid, copied from
+  ggml/src/ggml-common.h (iq3s_grid) of ggml as vendored in llama.cpp
+  (https://github.com/ggml-org/llama.cpp, 1bit-MONSTER/llama.cpp commit 8d9ce2c1aa60ed6b2334df3576e203e40c533a9c).
+  MIT License, Copyright (c) 2023-2026 The ggml authors. The table is part of the GGUF IQ3_S
+  format definition; the kernel code around it is our own.
+
+Every other kernel, matcher and tool here is our own work.
 
 When code derived from a third-party project is added (for example MIT-licensed GSQHalo
 kernels), list it here: the file(s), the upstream project and commit, the license, and the

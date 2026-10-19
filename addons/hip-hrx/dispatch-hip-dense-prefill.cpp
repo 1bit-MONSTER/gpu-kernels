@@ -34,6 +34,12 @@
 //   2             every batch.
 //   0             off.
 // GGML_HRX_DISABLE_DISPATCH=hip.dense_prefill turns both matchers off as well.
+// GGML_HRX_HIP_DENSE_PREFILL_M128 (default 1): mm batches of >= 256 tokens use the 128-row, 8-wave,
+// 256-column m128_w8_f2 tile (each weight fragment decoded once per 128 tokens instead of 64; engine #390),
+// except IQ3_S, whose m128_w8_f2 build spills, and except where it measured slower (see m128_fits).
+// Measured 2026-10-19 on gfx1151: Qwen3.8-27B UD-Q4_K_XL pp512/2048/4096 +4.1/+4.7/+4.4%, Qwen3-4B IQ4_XS and
+// Q5_K_M +0.6..2.3%, outputs identical (KLD and greedy). =0 turns it off, =2 takes it for every such batch
+// (the unconditional rule, for A/B).
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "dispatch_registration/common/dispatch-mul-mat-id-common.h"
@@ -102,6 +108,7 @@ const char * format_name(ggml_type type) {
         case GGML_TYPE_IQ4_XS: return "iq4_xs";
         case GGML_TYPE_IQ4_NL: return "iq4_nl";
         case GGML_TYPE_Q3_K: return "q3_k";
+        case GGML_TYPE_IQ3_S: return "iq3_s";
         default: return nullptr;
     }
 }
@@ -115,6 +122,7 @@ bool k_supported(ggml_type type, int64_t k) {
     }
     switch (type) {
         case GGML_TYPE_Q3_K:
+        case GGML_TYPE_IQ3_S:
         case GGML_TYPE_Q6_K: return k % 512 == 0;
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
@@ -130,7 +138,33 @@ struct Tile {
     bool sb;
 };
 
-Tile mm_tile(ggml_type type, int64_t K, int64_t tokens) {
+int m128_mode() {
+    static const int value = [] {
+        const char * env = std::getenv("GGML_HRX_HIP_DENSE_PREFILL_M128");
+        return env == nullptr ? 1 : std::atoi(env);
+    }();
+    return value;
+}
+
+// m128_w8_f2 against the default tiles, dense-prefill-bench on Qwen3.8-27B UD-Q4_K_XL tensors (gfx1151,
+// 2026-10-19): slower with few workgroups (N = 1024 at 256 tokens: 8 workgroups, 0.177 vs 0.110 ms; N = 48
+// at 256..2048 tokens: 0.156..0.176 vs 0.065..0.107 ms) and on IQ4_XS at K = 17408 (vs the m64_w8_f2_sb
+// tile, 1.50 vs 1.39 ms at 256 tokens, 3.01 vs 2.79 ms at 512); 5..25% faster on the other measured shapes.
+bool m128_fits(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
+    if (tokens < 256 || type == GGML_TYPE_IQ3_S) {
+        return false;
+    }
+    if (m128_mode() == 2) {
+        return true;
+    }
+    const int64_t workgroups = ((tokens + 127) / 128) * ((N + 255) / 256);
+    return m128_mode() == 1 && N >= 1024 && workgroups >= 16 && !(type == GGML_TYPE_IQ4_XS && K >= 8192);
+}
+
+Tile mm_tile(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
+    if (m128_fits(type, K, N, tokens)) {
+        return { 128, 8, 2, false };
+    }
     if (type == GGML_TYPE_Q6_K && tokens >= 256) {
         return { 128, 4, 1, false };  // Q6_K decode is the expensive part: more row reuse per weight fragment
     }
@@ -167,6 +201,9 @@ template <int MT, int NW, int NF> bool launch_dense(const std::map<std::string, 
 }
 
 HipLaunchFunction launch_for(const Tile & t) {
+    if (t.mt == 128 && t.nw == 8 && t.nf == 2) {
+        return launch_dense<128, 8, 2>;
+    }
     if (t.mt == 128 && t.nw == 8 && t.nf == 1) {
         return launch_dense<128, 8, 1>;
     }
@@ -224,11 +261,14 @@ void register_kernels() {
                           { "n" },
                           { "n" },
                           launch_convert });
-    const Tile mm_tiles[]     = { { 64, 4, 2, false }, { 64, 8, 2, true }, { 128, 4, 1, false } };
+    const Tile mm_tiles[]     = { { 64, 4, 2, false }, { 64, 8, 2, true }, { 128, 4, 1, false }, { 128, 8, 2, false } };
     const Tile swiglu_tiles[] = { { 128, 8, 1, true }, { 64, 8, 1, true } };
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
-                            GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K }) {
+                            GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S }) {
         for (const Tile & t : mm_tiles) {
+            if (type == GGML_TYPE_IQ3_S && t.mt == 128 && t.nf == 2) {
+                continue;  // not built (see mm_tile)
+            }
             std::vector<const char *> params = shape_parameter_names();
             params.push_back("has_bias");
             params.push_back("has_residual");
@@ -492,7 +532,7 @@ bool match_mm(const DispatchMatchContext & context, DispatchMatch & match) {
     if (!prepare_f16_input(context, *m.input, m.K, m.T, match, activation)) {
         return false;
     }
-    const Tile tile = mm_tile(m.weight->type, m.K, m.T);
+    const Tile tile = mm_tile(m.weight->type, m.K, m.N, m.T);
     Dispatch   dispatch;
     dispatch.kernel = make_kernel_specialization(hip_kernel_ref(intern(symbol(false, m.weight->type, tile))));
     if (!put_shape(dispatch, m.K, m.N, m.T, *m.weight)) {
