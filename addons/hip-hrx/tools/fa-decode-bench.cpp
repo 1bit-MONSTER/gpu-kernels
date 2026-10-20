@@ -7,6 +7,9 @@
 //
 //   ggml-hrx-fa-decode-bench Hq Hkv n_kv [chunk=64] [iters=2000] [masked_tail=7] [seed=1] [symbol=fa_decode_d128]
 //   env FA_BENCH_CO=<code object, default fa_decode> FA_BENCH_WG=<workgroup size, default 256>
+//   env FA_BENCH_KQ8=1: K as a q8_0 cache (34-byte blocks) for fa_decode_q8_d128 (FA_BENCH_CO=fa_decode_q8),
+//       which takes a ninth parameter v_f16; FA_BENCH_VQ8=1 makes V q8_0 too (v_f16 = 0), otherwise V stays
+//       f16 (v_f16 = 1, -ctk q8_0 alone). The reference reads the dequantized caches.
 //
 // Random q and f16 K/V caches (n_kv tokens, the last `masked_tail` cells masked with -inf as in a
 // padded KV cache). Checks out against a double-precision reference and the q8_1_x4 copy against
@@ -73,6 +76,39 @@ int main(int argc, char ** argv) {
     for (auto & x : kc) x = ggml_fp32_to_fp16(nd(rng));
     for (auto & x : vc) x = ggml_fp32_to_fp16(nd(rng));
     for (uint32_t t = 0; t < n_kv; ++t) mask[t] = ggml_fp32_to_fp16(t + tail < n_kv ? 0.0f : -INFINITY);
+    // q8_0 caches: quantize the f16 values, then the reference reads them dequantized
+    const bool kq8 = std::getenv("FA_BENCH_KQ8") && std::atoi(std::getenv("FA_BENCH_KQ8")) != 0;
+    const bool vq8 = kq8 && std::getenv("FA_BENCH_VQ8") && std::atoi(std::getenv("FA_BENCH_VQ8")) != 0;
+    auto quantize_q8_0 = [](const std::vector<uint16_t> & cache, std::vector<uint8_t> & blocks) {
+        blocks.assign(cache.size() / 32 * 34, 0);
+        for (size_t b = 0; b < cache.size() / 32; ++b) {
+            float amax = 0;
+            for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(ggml_fp16_to_fp32(cache[b * 32 + i])));
+            const ggml_fp16_t dh = ggml_fp32_to_fp16(amax / 127.0f);
+            const float       d  = ggml_fp16_to_fp32(dh);
+            std::memcpy(&blocks[b * 34], &dh, 2);
+            for (int i = 0; i < 32; ++i) {
+                const int8_t v = d > 0 ? (int8_t) std::lround(ggml_fp16_to_fp32(cache[b * 32 + i]) / d) : 0;
+                blocks[b * 34 + 2 + i] = (uint8_t) v;
+            }
+        }
+    };
+    std::vector<uint8_t> kq, vq;
+    std::vector<float>   kdq, vdq;  // dequantized values the reference reads (q8_0) or the f16 values
+    auto dequant = [](const std::vector<uint8_t> & blocks, std::vector<float> & out) {
+        out.resize(blocks.size() / 34 * 32);
+        for (size_t b = 0; b < blocks.size() / 34; ++b) {
+            ggml_fp16_t dh; std::memcpy(&dh, &blocks[b * 34], 2);
+            const float d = ggml_fp16_to_fp32(dh);
+            for (int i = 0; i < 32; ++i) out[b * 32 + i] = d * (float) (int8_t) blocks[b * 34 + 2 + i];
+        }
+    };
+    auto widen = [](const std::vector<uint16_t> & cache, std::vector<float> & out) {
+        out.resize(cache.size());
+        for (size_t i = 0; i < cache.size(); ++i) out[i] = ggml_fp16_to_fp32(cache[i]);
+    };
+    if (kq8) { quantize_q8_0(kc, kq); dequant(kq, kdq); } else { widen(kc, kdq); }
+    if (vq8) { quantize_q8_0(vc, vq); dequant(vq, vdq); } else { widen(vc, vdq); }
     // reference
     std::vector<double> ref(Hq * D);
     for (uint32_t h = 0; h < Hq; ++h) {
@@ -81,7 +117,7 @@ int main(int argc, char ** argv) {
         double m = -INFINITY;
         for (uint32_t t = 0; t < n_kv; ++t) {
             double d = 0;
-            for (uint32_t i = 0; i < D; ++i) d += (double) (q[h * D + i] * scale) * ggml_fp16_to_fp32(kc[t * row + kvh * D + i]);
+            for (uint32_t i = 0; i < D; ++i) d += (double) (q[h * D + i] * scale) * kdq[t * row + kvh * D + i];
             sc[t] = d + ggml_fp16_to_fp32(mask[t]);
             m = std::max(m, sc[t]);
         }
@@ -89,7 +125,7 @@ int main(int argc, char ** argv) {
         for (uint32_t t = 0; t < n_kv; ++t) { sc[t] = std::exp(sc[t] - m); l += sc[t]; }
         for (uint32_t i = 0; i < D; ++i) {
             double o = 0;
-            for (uint32_t t = 0; t < n_kv; ++t) o += sc[t] * ggml_fp16_to_fp32(vc[t * row + kvh * D + i]);
+            for (uint32_t t = 0; t < n_kv; ++t) o += sc[t] * vdq[t * row + kvh * D + i];
             ref[h * D + i] = o / l;
         }
     }
@@ -108,13 +144,16 @@ int main(int argc, char ** argv) {
     CHECK(hrx_executable_lookup_export_by_name(exe, sym, &fn));
     hrx_stream_t stream = nullptr;
     CHECK(hrx_stream_create(device, 0, &stream));
-    const size_t cbytes = kc.size() * 2;
+    const size_t kbytes = kq8 ? kq.size() : kc.size() * 2, vbytes = vq8 ? vq.size() : vc.size() * 2;
+    const void * khost = kq8 ? (const void *) kq.data() : (const void *) kc.data();
+    const void * vhost = vq8 ? (const void *) vq.data() : (const void *) vc.data();
+    const size_t cbytes = (kbytes + vbytes) / 2;
     const int copies = std::max(1, (int) ((128u << 20) / (2 * cbytes)) + 1);
     std::vector<hrx_buffer_t> kb(copies), vb(copies);
     for (int j = 0; j < copies; ++j) {
-        kb[j] = device_buffer(device, cbytes); vb[j] = device_buffer(device, cbytes);
-        CHECK(hrx_synchronous_h2d(device, kc.data(), kb[j], 0, cbytes));
-        CHECK(hrx_synchronous_h2d(device, vc.data(), vb[j], 0, cbytes));
+        kb[j] = device_buffer(device, kbytes); vb[j] = device_buffer(device, vbytes);
+        CHECK(hrx_synchronous_h2d(device, khost, kb[j], 0, kbytes));
+        CHECK(hrx_synchronous_h2d(device, vhost, vb[j], 0, vbytes));
     }
     hrx_buffer_t qb = device_buffer(device, q.size() * 4), mb = device_buffer(device, n_kv * 2);
     hrx_buffer_t ob = device_buffer(device, q.size() * 4);
@@ -127,16 +166,18 @@ int main(int argc, char ** argv) {
     std::vector<uint32_t> zeros((size_t) slots * Hkv, 0);
     CHECK(hrx_synchronous_h2d(device, q.data(), qb, 0, q.size() * 4));
     CHECK(hrx_synchronous_h2d(device, mask.data(), mb, 0, n_kv * 2));
-    struct { uint32_t n_kv, Hq, Hkv, scale_bits, krs, vrs, C, S; } c = { n_kv, Hq, Hkv, 0, (uint32_t) row, (uint32_t) row, C, S };
+    // row strides count elements for f16 and q8_0 caches alike; fa_decode_q8_d128 takes v_f16 ninth
+    struct { uint32_t n_kv, Hq, Hkv, scale_bits, krs, vrs, C, S, v_f16; } c = { n_kv, Hq, Hkv, 0, (uint32_t) row, (uint32_t) row, C, S, vq8 ? 0u : 1u };
+    const size_t c_size = kq8 ? sizeof(c) : sizeof(c) - sizeof(uint32_t);
     std::memcpy(&c.scale_bits, &scale, 4);
     const hrx_dispatch_config_t config = { { Hkv * S, 1, 1 }, { (uint32_t) (std::getenv("FA_BENCH_WG") ? std::atoi(std::getenv("FA_BENCH_WG")) : 256), 1, 1 }, 32 };
     auto dispatch = [&](int j, int slot) {
         hrx_buffer_ref_t refs[9] = {
-            { qb, 0, q.size() * 4 }, { kb[j], 0, cbytes }, { vb[j], 0, cbytes }, { mb, 0, n_kv * 2 },
+            { qb, 0, q.size() * 4 }, { kb[j], 0, kbytes }, { vb[j], 0, vbytes }, { mb, 0, n_kv * 2 },
             { ob, 0, q.size() * 4 }, { q8, 0, q8b }, { mlbuf, 0, mlb }, { pobuf, 0, pob },
             { cb, (size_t) slot * Hkv * 4, Hkv * 4 },
         };
-        CHECK(hrx_stream_dispatch(stream, exe, fn, &config, &c, sizeof(c), refs, 9, 0));
+        CHECK(hrx_stream_dispatch(stream, exe, fn, &config, &c, c_size, refs, 9, 0));
     };
     std::vector<float> o(q.size()), o0; std::vector<uint8_t> qq(q8b), qq0;
     bool identical = true;
