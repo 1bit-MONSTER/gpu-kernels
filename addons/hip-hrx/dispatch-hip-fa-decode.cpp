@@ -134,10 +134,12 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     const Value * mask = value_of(graph, node->inputs[3]);
     const Value * out  = value_of(graph, node->output);
     if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || out == nullptr || q->type != GGML_TYPE_F32 ||
-        k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 ||
-        out->type != GGML_TYPE_F32) {
+        !((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
+          (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0)) ||
+        mask->type != GGML_TYPE_F16 || out->type != GGML_TYPE_F32) {
         return false;
     }
+    const bool kv_q8 = k->type == GGML_TYPE_Q8_0;
     const int64_t Hq = q->ne[2], Hkv = k->ne[2], n_kv = mask->ne[0];
     if (q->ne[0] != kD || q->ne[1] != 1 || q->ne[3] != 1 || k->ne[0] != kD || v->ne[0] != kD || k->ne[3] != 1 ||
         v->ne[3] != 1 || v->ne[2] != Hkv || Hkv < 1 || Hq % Hkv != 0 || Hq / Hkv > 8 || Hq > 256 || n_kv < 1 ||
@@ -147,16 +149,26 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     }
     // layouts: q head h at h*128 floats; K/V token stride Hkv*128 halves, head stride 128; mask row
     // contiguous; out contiguous
-    if (q->nb[0] != 4 || q->nb[2] != kD * 4 || k->nb[0] != 2 || k->nb[2] != kD * 2 ||
-        k->nb[1] != static_cast<size_t>(Hkv * kD * 2) || v->nb[0] != 2 || v->nb[2] != kD * 2 ||
-        v->nb[1] != static_cast<size_t>(Hkv * kD * 2) || mask->nb[0] != 2 || !out->contiguous ||
+    if (q->nb[0] != 4 || q->nb[2] != kD * 4 || mask->nb[0] != 2 || !out->contiguous ||
         out->alias_source.value >= 0) {
+        return false;
+    }
+    if (kv_q8) {
+        // q8_0 caches are 34-byte blocks of 32 elements: head and token strides are block-aligned
+        const size_t head_bytes = static_cast<size_t>(kD / 32) * 34u;
+        if ((k->nb[1] % 34u) != 0 || (v->nb[1] % 34u) != 0 || k->nb[2] != head_bytes ||
+            k->nb[1] != static_cast<size_t>(Hkv) * head_bytes || v->nb[2] != head_bytes ||
+            v->nb[1] != static_cast<size_t>(Hkv) * head_bytes) {
+            return false;
+        }
+    } else if (k->nb[0] != 2 || k->nb[2] != kD * 2 || k->nb[1] != static_cast<size_t>(Hkv * kD * 2) ||
+               v->nb[0] != 2 || v->nb[2] != kD * 2 || v->nb[1] != static_cast<size_t>(Hkv * kD * 2)) {
         return false;
     }
     if (n_kv < min_kv()) {
         return false;
     }
-    const int  mode = Hq / Hkv == 8 ? gqa_mode() : 0;
+    const int  mode = (!kv_q8 && Hq / Hkv == 8) ? gqa_mode() : 0;
     const bool gqa8 = mode == 1;
     // <= 4 KV heads (ZAYA1: 8 query / 2 KV heads): the Loom decode split measured faster above 1024
     // cells (ZAYA1-8B tg64 -d 2048: 138 vs 132 t/s; -d 4096: 123 vs 116), so leave those to it.
@@ -198,14 +210,15 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     uint32_t scale_bits;
     std::memcpy(&scale_bits, &fp->scale, 4);
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(gqa8 ? "fa_decode_gqa_g8_u2" : "fa_decode_d128_v2u4"));
+    dispatch.kernel = make_kernel_specialization(
+        hip_kernel_ref(kv_q8 ? "fa_decode_q8_d128_v2u4" : (gqa8 ? "fa_decode_gqa_g8_u2" : "fa_decode_d128_v2u4")));
     auto & ip       = dispatch.kernel.integer_parameters;
     ip.emplace("n_kv", n_kv);
     ip.emplace("Hq", Hq);
     ip.emplace("Hkv", Hkv);
     ip.emplace("scale_bits", static_cast<int64_t>(scale_bits));
-    ip.emplace("k_row_stride", static_cast<int64_t>(k->nb[1] / 2));
-    ip.emplace("v_row_stride", static_cast<int64_t>(v->nb[1] / 2));
+    ip.emplace("k_row_stride", static_cast<int64_t>(kv_q8 ? k->nb[1] / 34 * 32 : k->nb[1] / 2));
+    ip.emplace("v_row_stride", static_cast<int64_t>(kv_q8 ? v->nb[1] / 34 * 32 : v->nb[1] / 2));
     ip.emplace("C", C);
     ip.emplace("S", S);
     dispatch.bindings.push_back(view(q));
@@ -259,6 +272,24 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
             { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S" },
             { "Hkv", "S" },
             launch_fa_gqa,
+        });
+    }
+    if (hip_code_object_embedded("fa_decode_q8")) {
+        register_hip_kernel({
+            "fa_decode_q8_d128_v2u4",
+            "fa_decode_q8",
+            { { "q", ResourceAccess::Read },
+              { "k", ResourceAccess::Read },
+              { "v", ResourceAccess::Read },
+              { "mask", ResourceAccess::Read },
+              { "out", ResourceAccess::Write },
+              { "q8_output", ResourceAccess::Write },
+              { "partial_ml", ResourceAccess::ReadWrite },
+              { "partial_o", ResourceAccess::ReadWrite },
+              { "counters", ResourceAccess::ReadWrite } },
+            { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S" },
+            { "Hkv", "S" },
+            launch_fa,
         });
     }
     registry.add({ "hip.fa_decode", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 90, DispatchSource::Common,
