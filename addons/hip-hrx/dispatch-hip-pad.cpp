@@ -41,11 +41,15 @@ constexpr const char * kCodeObject = "pad_f32";
 bool                   g_registered = false;
 
 bool launch_pad(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
-    const auto rows = parameters.find("rows");
-    if (rows == parameters.end() || rows->second <= 0 || rows->second > (1 << 30)) {
+    const auto ne1 = parameters.find("ne1"), ne2 = parameters.find("ne2"), ne3 = parameters.find("ne3");
+    if (ne1 == parameters.end() || ne2 == parameters.end() || ne3 == parameters.end()) {
         return false;
     }
-    geometry.workgroup_count = { static_cast<uint32_t>((rows->second + 7) / 8), 1, 1 };
+    const int64_t rows = ne1->second * ne2->second * ne3->second;
+    if (rows <= 0 || rows > (1 << 30)) {
+        return false;
+    }
+    geometry.workgroup_count = { static_cast<uint32_t>((rows + 7) / 8), 1, 1 };
     geometry.workgroup_size  = { 256, 1, 1 };
     return true;
 }
@@ -63,6 +67,11 @@ bool match_pad(const DispatchMatchContext & context, DispatchMatch & match) {
     }
     const PadParams * pads = op_params_as<PadParams>(node->params);
     if (pads == nullptr) {
+        return false;
+    }
+    // A circular pad wraps the rows instead of filling with zero, which this kernel does not implement:
+    // claiming it would compute wrong values (it failed every circular case in test-backend-ops).
+    if (pads->circular != 0) {
         return false;
     }
     const int32_t p[8] = { pads->lp0, pads->rp0, pads->lp1, pads->rp1,
@@ -93,9 +102,15 @@ bool match_pad(const DispatchMatchContext & context, DispatchMatch & match) {
     dispatch.kernel.integer_parameters.emplace("rp1", p[3]);
     dispatch.kernel.integer_parameters.emplace("rp2", p[5]);
     dispatch.kernel.integer_parameters.emplace("rp3", p[7]);
-    // the kernel sizes its grid from ne1*ne2*ne3
-    dispatch.kernel.integer_parameters.emplace("rows", ne[1] * ne[2] * ne[3]);
-    dispatch.bindings.push_back({ x->storage_root, x->storage_offset, x->byte_count });
+    // An empty source (the MTP drafter pads [248320,0] to [248320,1] on its first step) has a zero-length
+    // binding, which the dispatcher rejects before launch. Every row is outside the source in that case, so
+    // the kernel reads nothing: bind the output as the source placeholder and let the guard write zeros.
+    const bool src_empty = x->ne[0] * x->ne[1] * x->ne[2] * x->ne[3] == 0;
+    if (src_empty) {
+        dispatch.bindings.push_back({ out->storage_root, out->storage_offset, out->byte_count });
+    } else {
+        dispatch.bindings.push_back({ x->storage_root, x->storage_offset, x->byte_count });
+    }
     dispatch.bindings.push_back({ out->id, 0, out->byte_count });
     match.covered_nodes.push_back(context.root_index);
     match.dispatches.push_back(std::move(dispatch));
@@ -112,8 +127,8 @@ void register_hip_pad_dispatch(DispatchRegistryBuilder & registry) {
         "pad_f32",
         kCodeObject,
         { { "x", ResourceAccess::Read }, { "y", ResourceAccess::Write } },
-        { "ne0", "ne1", "ne2", "ne3", "lp0", "lp1", "lp2", "lp3", "rp0", "rp1", "rp2", "rp3", "rows" },
-        { "rows" },
+        { "ne0", "ne1", "ne2", "ne3", "lp0", "lp1", "lp2", "lp3", "rp0", "rp1", "rp2", "rp3" },
+        { "ne1", "ne2", "ne3" },
         launch_pad,
     });
     g_registered = true;

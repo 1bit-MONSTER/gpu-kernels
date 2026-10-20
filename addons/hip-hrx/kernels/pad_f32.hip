@@ -51,8 +51,12 @@ pad_f32(const float * __restrict__ x, float * __restrict__ y, uint32_t ne0, uint
 
     float * dst = y + (size_t) row * ne0;
     const bool inside = i1 >= lp1 && i1 < ne1 - rp1 && i2 >= lp2 && i2 < ne2 - rp2 && i3 >= lp3 && i3 < ne3 - rp3;
+    // the source is the unpadded input: its row width and its row strides are the OUTPUT dims minus the
+    // padding on each dim, not the output dims themselves
     const uint32_t src_width = ne0 - lp0 - rp0;
-    const float *  src       = inside ? x + (((size_t) (i3 - lp3) * ne2 + (i2 - lp2)) * ne1 + (i1 - lp1)) * src_width :
+    const uint32_t src_ne1   = ne1 - lp1 - rp1;
+    const uint32_t src_ne2   = ne2 - lp2 - rp2;
+    const float *  src       = inside ? x + (((size_t) (i3 - lp3) * src_ne2 + (i2 - lp2)) * src_ne1 + (i1 - lp1)) * src_width :
                                         nullptr;
     for (uint32_t c = lane; c < ne0; c += 32u) {
         float v = 0.0f;
