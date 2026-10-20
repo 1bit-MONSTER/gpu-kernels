@@ -40,6 +40,7 @@ void ggml_hrx_hip_addon_register(DispatchRegistryBuilder & registry) {
     register_hip_qkv_rope_dispatch(registry);
     register_hip_gemv_add_norm_dispatch(registry);
     register_hip_fa_decode_dispatch(registry);
+    register_hip_pad_dispatch(registry);
 }
 
 }  // namespace ggml::hrx
