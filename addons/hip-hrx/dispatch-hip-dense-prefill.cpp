@@ -401,7 +401,10 @@ bool match_dense(const Graph & graph, const GraphNode * node, DenseMatMul & m) {
 bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
     const Graph & graph = context.graph;
     DenseMatMul   root;
-    if (!graph.has_index() || !match_dense(graph, context.root_node, root) || !take(root.weight->type, root.T, true)) {
+    if (!graph.has_index() || !match_dense(graph, context.root_node, root) || root.batched ||
+        !take(root.weight->type, root.T, true)) {
+        // a flattened multi-sequence batch stays on the mm path: the gate/up pair's own 3-D case is not
+        // measured, and widening it would put an untested shape on the fused SwiGLU dispatch
         return false;
     }
     const std::vector<const GraphNode *> & consumers = graph.index().consumers(context.root_node->output);
