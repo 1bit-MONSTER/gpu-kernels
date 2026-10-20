@@ -6,7 +6,8 @@ extern "C" __global__ void __launch_bounds__(FA_T)
 FA_KERNEL_NAME(const float * __restrict__ q, const uint8_t * __restrict__ k, const uint8_t * __restrict__ v,
                   const uint16_t * __restrict__ mask, float * __restrict__ out, uint32_t n_kv, uint32_t n_q,
                   uint32_t Hq, uint32_t Hkv, uint32_t scale_bits, uint32_t q_row_stride, uint32_t q_head_stride, uint32_t k_row_blocks,
-                  uint32_t k_head_blocks, uint32_t v_row_blocks, uint32_t v_head_blocks, uint32_t mask_row_stride) {
+                  uint32_t k_head_blocks, uint32_t v_row_blocks, uint32_t v_head_blocks, uint32_t mask_row_stride,
+                  uint32_t v_f16) {
     __shared__ __attribute__((aligned(16))) float qs[FA_TQ][FA_D];
     static_assert(FA_KVD <= FA_D, "the shared KV buffer is as wide as the key row");
     __shared__ __attribute__((aligned(16))) float kv[FA_C][FA_D];  // K rows, then V rows (narrower or equal)
@@ -81,7 +82,17 @@ FA_KERNEL_NAME(const float * __restrict__ q, const uint8_t * __restrict__ k, con
         }
         __syncthreads();
 
-        if (tid < jn * (FA_KVD / 32u)) {
+        if (v_f16 != 0u) {
+            // V stayed f16 (-ctk q8_0 alone, census gap 9): one thread per token copies the head row, and
+            // v_row_blocks/v_head_blocks carry element strides instead of block counts
+            if (tid < jn) {
+                const uint16_t * row = reinterpret_cast<const uint16_t *>(v) +
+                                       (size_t) (j0 + tid) * v_row_blocks + (size_t) kvh * v_head_blocks;
+                for (uint32_t d = 0; d < FA_KVD; ++d) {
+                    kv[tid][d] = h2f(row[d]);
+                }
+            }
+        } else if (tid < jn * (FA_KVD / 32u)) {
             dequant_block(v, v_row_blocks, v_head_blocks, j0 + tid / (FA_KVD / 32u), kvh, tid % (FA_KVD / 32u),
                           &kv[tid / (FA_KVD / 32u)][(tid % (FA_KVD / 32u)) * 32u]);
         }
