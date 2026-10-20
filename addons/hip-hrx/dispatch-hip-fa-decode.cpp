@@ -24,6 +24,7 @@
 
 #include "ggml.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -34,6 +35,7 @@ namespace ggml::hrx {
 namespace {
 
 constexpr int64_t kD = 128;
+
 
 bool launch_fa(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
     const auto hkv = parameters.find("Hkv");
@@ -48,6 +50,33 @@ bool launch_fa(const std::map<std::string, int64_t> & parameters, HipLaunchGeome
 
 const Value * value_of(const Graph & graph, ValueId id) {
     return graph.values().find(id);
+}
+
+// The kernel walks (n_kv-1) token strides plus (kv_heads-1) head strides and reads one head row: that has to
+// fit inside the cache view it was given, or the load faults on a page the process does not own.
+bool kv_extent_fits(const Value & kv, int64_t n_kv, int64_t kv_heads, int64_t token_bytes, int64_t head_bytes,
+                    int64_t head_row_bytes) {
+    const size_t end = static_cast<size_t>(n_kv - 1) * static_cast<size_t>(token_bytes) +
+                       static_cast<size_t>(kv_heads - 1) * static_cast<size_t>(head_bytes) +
+                       static_cast<size_t>(head_row_bytes);
+    return end <= kv.byte_count;
+}
+
+
+// Which of nb[1] and nb[2] strides over KV tokens: llama.cpp's cache view is built [head, n_kv, Hkv] by a
+// permute (nb[1] over tokens) while test-backend-ops' tensors are [head, n_kv, Hkv] laid out token-major
+// inside a head (nb[2] over tokens). Match by dimension size rather than assuming an order: reading the
+// strides swapped gives attention over the wrong cache cells and a garbage answer.
+bool kv_token_axis(const Value & kv, int64_t n_kv, int64_t kv_heads, bool & tokens_are_dim1) {
+    if (kv.ne[1] == n_kv && kv.ne[2] == kv_heads) {
+        tokens_are_dim1 = true;
+        return true;
+    }
+    if (kv.ne[2] == n_kv && kv.ne[1] == kv_heads) {
+        tokens_are_dim1 = false;
+        return true;
+    }
+    return false;
 }
 
 // Below this KV length the Loom decode-split kernel is as fast or faster (in-model profile, Qwen3-0.6B,
@@ -66,6 +95,37 @@ bool launch_fa_gqa(const std::map<std::string, int64_t> & parameters, HipLaunchG
     }
     geometry.workgroup_size = { 128, 1, 1 };
     return true;
+}
+
+// Prompt path: one workgroup per (query head, tile of 32 query tokens).
+constexpr int64_t kPromptTQ = 32;
+
+static bool launch_fa_prompt_tiled(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry,
+                                   int64_t tile, uint32_t threads) {
+    const auto n_q = parameters.find("n_q");
+    const auto hq  = parameters.find("Hq");
+    if (n_q == parameters.end() || hq == parameters.end() || n_q->second <= 0 || hq->second <= 0 || tile <= 0) {
+        return false;
+    }
+    const int64_t tiles = (n_q->second + tile - 1) / tile;
+    geometry.workgroup_count = { static_cast<uint32_t>(hq->second * tiles), 1, 1 };
+    geometry.workgroup_size  = { threads, 1, 1 };
+    return true;
+}
+
+// head 64 and 128 use 32 query tokens per workgroup, head 256 only 8 (its LDS rows are twice as wide) with
+// 128 threads, matching each kernel s __launch_bounds__.
+static bool launch_fa_prompt(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    return launch_fa_prompt_tiled(parameters, geometry, kPromptTQ, 256);
+}
+
+static bool launch_fa_prompt_small(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    return launch_fa_prompt_tiled(parameters, geometry, 8, 128);
+}
+
+// MLA keeps 256 threads: its query rows are 576 wide, so the tile is small but each row is long.
+static bool launch_fa_prompt_mla(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    return launch_fa_prompt_tiled(parameters, geometry, 8, 256);
 }
 
 // GGML_HRX_HIP_FA_GQA: unset or 1 = G = 8 -> fa_decode_gqa_g8_u2; 0 = previous routing; 2 = G = 8 -> fa_decode_d128_v2u4
@@ -123,10 +183,12 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     const Value * mask = value_of(graph, node->inputs[3]);
     const Value * out  = value_of(graph, node->output);
     if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || out == nullptr || q->type != GGML_TYPE_F32 ||
-        k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 ||
-        out->type != GGML_TYPE_F32) {
+        !((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
+          (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0)) ||
+        mask->type != GGML_TYPE_F16 || out->type != GGML_TYPE_F32) {
         return false;
     }
+    const bool kv_q8 = k->type == GGML_TYPE_Q8_0;
     const int64_t Hq = q->ne[2], Hkv = k->ne[2], n_kv = mask->ne[0];
     if (q->ne[0] != kD || q->ne[1] != 1 || q->ne[3] != 1 || k->ne[0] != kD || v->ne[0] != kD || k->ne[3] != 1 ||
         v->ne[3] != 1 || v->ne[2] != Hkv || Hkv < 1 || Hq % Hkv != 0 || Hq / Hkv > 8 || Hq > 256 || n_kv < 1 ||
@@ -136,16 +198,26 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     }
     // layouts: q head h at h*128 floats; K/V token stride Hkv*128 halves, head stride 128; mask row
     // contiguous; out contiguous
-    if (q->nb[0] != 4 || q->nb[2] != kD * 4 || k->nb[0] != 2 || k->nb[2] != kD * 2 ||
-        k->nb[1] != static_cast<size_t>(Hkv * kD * 2) || v->nb[0] != 2 || v->nb[2] != kD * 2 ||
-        v->nb[1] != static_cast<size_t>(Hkv * kD * 2) || mask->nb[0] != 2 || !out->contiguous ||
+    if (q->nb[0] != 4 || q->nb[2] != kD * 4 || mask->nb[0] != 2 || !out->contiguous ||
         out->alias_source.value >= 0) {
+        return false;
+    }
+    if (kv_q8) {
+        // q8_0 caches are 34-byte blocks of 32 elements: head and token strides are block-aligned
+        const size_t head_bytes = static_cast<size_t>(kD / 32) * 34u;
+        if ((k->nb[1] % 34u) != 0 || (v->nb[1] % 34u) != 0 || k->nb[2] != head_bytes ||
+            k->nb[1] != static_cast<size_t>(Hkv) * head_bytes || v->nb[2] != head_bytes ||
+            v->nb[1] != static_cast<size_t>(Hkv) * head_bytes) {
+            return false;
+        }
+    } else if (k->nb[0] != 2 || k->nb[2] != kD * 2 || k->nb[1] != static_cast<size_t>(Hkv * kD * 2) ||
+               v->nb[0] != 2 || v->nb[2] != kD * 2 || v->nb[1] != static_cast<size_t>(Hkv * kD * 2)) {
         return false;
     }
     if (n_kv < min_kv()) {
         return false;
     }
-    const int  mode = Hq / Hkv == 8 ? gqa_mode() : 0;
+    const int  mode = (!kv_q8 && Hq / Hkv == 8) ? gqa_mode() : 0;
     const bool gqa8 = mode == 1;
     // <= 4 KV heads (ZAYA1: 8 query / 2 KV heads): the Loom decode split measured faster above 1024
     // cells (ZAYA1-8B tg64 -d 2048: 138 vs 132 t/s; -d 4096: 123 vs 116), so leave those to it.
@@ -187,14 +259,30 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     uint32_t scale_bits;
     std::memcpy(&scale_bits, &fp->scale, 4);
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(gqa8 ? "fa_decode_gqa_g8_u2" : "fa_decode_d128_v2u4"));
+    dispatch.kernel = make_kernel_specialization(
+        hip_kernel_ref(kv_q8 ? "fa_decode_q8_d128" : (gqa8 ? "fa_decode_gqa_g8_u2" : "fa_decode_d128_v2u4")));
     auto & ip       = dispatch.kernel.integer_parameters;
     ip.emplace("n_kv", n_kv);
     ip.emplace("Hq", Hq);
     ip.emplace("Hkv", Hkv);
     ip.emplace("scale_bits", static_cast<int64_t>(scale_bits));
-    ip.emplace("k_row_stride", static_cast<int64_t>(k->nb[1] / 2));
-    ip.emplace("v_row_stride", static_cast<int64_t>(v->nb[1] / 2));
+    bool k_tokens_dim1 = true, v_tokens_dim1 = true;
+    if (!kv_token_axis(*k, n_kv, Hkv, k_tokens_dim1) || !kv_token_axis(*v, n_kv, Hkv, v_tokens_dim1)) {
+        return false;
+    }
+    const size_t k_tok = k_tokens_dim1 ? k->nb[1] : k->nb[2];
+    const size_t v_tok = v_tokens_dim1 ? v->nb[1] : v->nb[2];
+    if (kv_q8) {
+        const size_t k_head = k_tokens_dim1 ? k->nb[2] : k->nb[1];
+        const size_t v_head = v_tokens_dim1 ? v->nb[2] : v->nb[1];
+        const int64_t head_row_bytes = static_cast<int64_t>(kD / 32) * 34;
+        if (!kv_extent_fits(*k, n_kv, Hkv, static_cast<int64_t>(k_tok), static_cast<int64_t>(k_head), head_row_bytes) ||
+            !kv_extent_fits(*v, n_kv, Hkv, static_cast<int64_t>(v_tok), static_cast<int64_t>(v_head), head_row_bytes)) {
+            return false;
+        }
+    }
+    ip.emplace("k_row_stride", static_cast<int64_t>(kv_q8 ? k_tok / 34 * 32 : k_tok / 2));
+    ip.emplace("v_row_stride", static_cast<int64_t>(kv_q8 ? v_tok / 34 * 32 : v_tok / 2));
     ip.emplace("C", C);
     ip.emplace("S", S);
     dispatch.bindings.push_back(view(q));
@@ -210,14 +298,136 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     return true;
 }
 
+// Prompt path (kernels/fa_prompt_q8.hip): FLASH_ATTN_EXT over more than one query token with a q8_0 K/V
+// cache. head 128, any head count and GQA ratio, f16 mask [n_kv, n_q], no ALiBi / softcap / sinks. Also
+// takes n_q = 1 when hip.fa_decode declined the node (few KV heads or a KV cache shorter than its
+// threshold). GGML_HRX_DISABLE_DISPATCH=hip.fa_prompt_q8 turns it off.
+bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & match) {
+    const Graph &     graph = context.graph;
+    const GraphNode * node  = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || node->inputs.size() != 4) {
+        return false;
+    }
+    const FlashAttnExtParams * fp = op_params_as<FlashAttnExtParams>(node->params);
+    if (fp == nullptr || fp->max_bias != 0.0f || fp->logit_softcap != 0.0f || !std::isfinite(fp->scale)) {
+        return false;
+    }
+    const Value * q    = value_of(graph, node->inputs[0]);
+    const Value * k    = value_of(graph, node->inputs[1]);
+    const Value * v    = value_of(graph, node->inputs[2]);
+    const Value * mask = value_of(graph, node->inputs[3]);
+    const Value * out  = value_of(graph, node->output);
+    if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || out == nullptr) { return false; }  // null
+    if (q->type != GGML_TYPE_F32) { return false; }           // q-ne0
+    if (k->type != GGML_TYPE_Q8_0) { return false; }          // k-type
+    if (v->type != GGML_TYPE_Q8_0) { return false; }          // v-type
+    if (mask->type != GGML_TYPE_F16) { return false; }        // mask-type
+    if (out->type != GGML_TYPE_F32) { return false; }         // out-type
+    const int64_t Hq = q->ne[2], Hkv = k->ne[2], n_kv = mask->ne[0], n_q = q->ne[1];
+    // head 128 is the Qwen/Llama family, 64 is LFM2, 256 is Qwen3.8-27B's full-attention layers; the kernel
+    // is instantiated once per head size, with tiles small enough for the 64 KB LDS budget.
+    const int64_t head_size = q->ne[0];
+    // 576 is MLA: the query/key are 512 latent + 64 rope wide, the value and the output only the 512 latent
+    if (head_size != 64 && head_size != kD && head_size != 256 && head_size != 576) { return false; }  // head-size
+    const int64_t value_size = v->ne[0];
+    if (head_size == 576 ? value_size != 512 : value_size != head_size) { return false; }  // v-head-size
+    if (q->ne[3] != 1) { return false; }                      // q-seq
+    if (k->ne[0] != head_size) { return false; }              // k-head-size
+    if (k->ne[3] != 1) { return false; }                      // k-seq
+    if (v->ne[3] != 1) { return false; }                       // v-seq
+    if (v->ne[2] != Hkv) { return false; }                    // v-kv-heads
+    if (Hkv < 1) { return false; }                            // kv-heads
+    if (Hq % Hkv != 0) { return false; }                      // gqa-ratio
+    if (Hq > 256) { return false; }                           // query-heads
+    if (n_kv < 1) { return false; }                           // n-kv
+    if (n_q < 1) { return false; }                            // n-q
+    if (k->ne[1] < n_kv) { return false; }                    // k-tokens
+    if (v->ne[1] < n_kv) { return false; }                    // v-tokens
+    if (mask->ne[1] != n_q) { return false; }                 // mask-tokens
+    if (mask->ne[2] != 1) { return false; }                   // mask-heads
+    if (mask->ne[3] != 1) { return false; }                   // mask-seq
+    if (out->ne[0] != value_size) { return false; }           // out-head-size
+    if (out->ne[1] != Hq) { return false; }                   // out-heads
+    if (out->ne[2] != n_q) { return false; }                  // out-tokens
+    if (out->ne[3] != 1) { return false; }                    // out-seq
+    if (n_kv > (1 << 22)) { return false; }                   // n-kv-cap
+    // q is head-major whichever way ggml hands it over: llama.cpp's FA q is a permute to [D,Hq,n_q] (head stride
+    // nb[1], token stride nb[2]), test-backend-ops builds a contiguous [D,n_q,Hq] (the other way round). In both
+    // consecutive tokens inside one head are kD floats apart, so the head stride is the larger of the two and the
+    // smaller must be exactly one head row. n_q == 1 makes them equal and either reading is right.
+    // ggml_flash_attn_ext builds its result as [v->ne[0], q->ne[2], q->ne[1]], so dim1 of the query is the
+    // query tokens and dim2 the query heads, whichever way the caller stored them (llama.cpp permutes q to
+    // [D, n_q, Hq]; test-backend-ops builds a contiguous tensor with the same dims).
+    const size_t q_row_bytes  = q->nb[1];   // query tokens
+    const size_t q_head_bytes = q->nb[2];   // query heads
+    if (q->nb[0] != sizeof(float)) { return false; }                                        // q-row
+    if (q_row_bytes % sizeof(float) != 0 || q_head_bytes % sizeof(float) != 0) { return false; }  // q-stride-align
+    if (static_cast<size_t>(n_q - 1) * q_row_bytes + static_cast<size_t>(Hq - 1) * q_head_bytes +
+            static_cast<size_t>(head_size) * sizeof(float) > q->byte_count) { return false; }  // q-extent
+    if (mask->nb[0] != sizeof(uint16_t)) { return false; }                                  // mask-row
+    if (!out->contiguous) { return false; }                                                 // out-contiguous
+    if (out->alias_source.value >= 0) { return false; }                                     // out-alias
+    if (k->nb[0] != 34 || v->nb[0] != 34) { return false; }                                 // kv-block-bytes
+    if (k->nb[1] % 34 != 0 || k->nb[2] % 34 != 0) { return false; }                         // k-stride-blocks
+    if (v->nb[1] % 34 != 0 || v->nb[2] % 34 != 0) { return false; }                         // v-stride-blocks
+    uint32_t scale_bits;
+    std::memcpy(&scale_bits, &fp->scale, 4);
+    Dispatch dispatch;
+    const char * prompt_kernel = head_size == 576   ? "fa_prompt_q8_mla"
+                                 : head_size == 256 ? "fa_prompt_q8_d256"
+                                 : head_size == kD  ? "fa_prompt_q8_d128"
+                                                    : "fa_prompt_q8_d64";
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(prompt_kernel));
+    auto & ip       = dispatch.kernel.integer_parameters;
+    ip.emplace("n_kv", n_kv);
+    ip.emplace("n_q", n_q);
+    ip.emplace("Hq", Hq);
+    ip.emplace("Hkv", Hkv);
+    ip.emplace("scale_bits", static_cast<int64_t>(scale_bits));
+    ip.emplace("q_row_stride", static_cast<int64_t>(q_row_bytes / sizeof(float)));
+    ip.emplace("q_head_stride", static_cast<int64_t>(q_head_bytes / sizeof(float)));
+    bool k_tokens_dim1 = true, v_tokens_dim1 = true;
+    if (!kv_token_axis(*k, n_kv, Hkv, k_tokens_dim1) || !kv_token_axis(*v, n_kv, Hkv, v_tokens_dim1)) {
+        return false;
+    }
+    const int64_t k_tok_bytes = static_cast<int64_t>(k_tokens_dim1 ? k->nb[1] : k->nb[2]);
+    const int64_t k_head_bytes = static_cast<int64_t>(k_tokens_dim1 ? k->nb[2] : k->nb[1]);
+    const int64_t v_tok_bytes = static_cast<int64_t>(v_tokens_dim1 ? v->nb[1] : v->nb[2]);
+    const int64_t v_head_bytes = static_cast<int64_t>(v_tokens_dim1 ? v->nb[2] : v->nb[1]);
+    const int64_t k_row_bytes = static_cast<int64_t>(head_size / 32) * 34;
+    const int64_t v_row_bytes = static_cast<int64_t>(value_size / 32) * 34;
+    if (!kv_extent_fits(*k, n_kv, Hkv, k_tok_bytes, k_head_bytes, k_row_bytes) ||
+        !kv_extent_fits(*v, n_kv, Hkv, v_tok_bytes, v_head_bytes, v_row_bytes)) {
+        return false;
+    }
+    ip.emplace("k_row_blocks", static_cast<int64_t>((k_tokens_dim1 ? k->nb[1] : k->nb[2]) / 34));
+    ip.emplace("k_head_blocks", static_cast<int64_t>((k_tokens_dim1 ? k->nb[2] : k->nb[1]) / 34));
+    ip.emplace("v_row_blocks", static_cast<int64_t>((v_tokens_dim1 ? v->nb[1] : v->nb[2]) / 34));
+    ip.emplace("v_head_blocks", static_cast<int64_t>((v_tokens_dim1 ? v->nb[2] : v->nb[1]) / 34));
+    ip.emplace("mask_row_stride", static_cast<int64_t>(mask->nb[1] / sizeof(uint16_t)));
+    dispatch.bindings.push_back(view(q));
+    dispatch.bindings.push_back(view(k));
+    dispatch.bindings.push_back(view(v));
+    dispatch.bindings.push_back(view(mask));
+    dispatch.bindings.push_back({ out->id, 0, out->byte_count });
+    match.covered_nodes.push_back(context.root_index);
+    if (const GraphNode * layout = find_single_layout_alias_consumer(graph, out->id)) {
+        if (!append_covered_node_index_once(graph, context.covered_nodes, layout, match.covered_nodes)) {
+            return false;
+        }
+    }
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 }  // namespace
 
+
 void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
-    if (!hip_code_object_embedded("fa_decode")) {
-        return;
-    }
-    register_hip_kernel({
-        "fa_decode_d128_v2u4",
+    const bool fa_decode = hip_code_object_embedded("fa_decode");
+    if (fa_decode) {
+        register_hip_kernel({
+            "fa_decode_d128_v2u4",
         "fa_decode",
         { { "q", ResourceAccess::Read },
           { "k", ResourceAccess::Read },
@@ -231,8 +441,9 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
         { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S" },
         { "Hkv", "S" },
         launch_fa,
-    });
-    if (hip_code_object_embedded("fa_decode_gqa")) {
+        });
+    }
+    if (fa_decode && hip_code_object_embedded("fa_decode_gqa")) {
         register_hip_kernel({
             "fa_decode_gqa_g8_u2",
             "fa_decode_gqa",
@@ -250,8 +461,90 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
             launch_fa_gqa,
         });
     }
-    registry.add({ "hip.fa_decode", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 90, DispatchSource::Common,
-                   match_fa_decode });
+    if (hip_code_object_embedded("fa_decode_q8")) {
+        register_hip_kernel({
+            "fa_decode_q8_d128",   // block-wise q8_0 loads; fa_decode_q8_d128_v2u4 is the f16 v2 body
+            "fa_decode_q8",
+            { { "q", ResourceAccess::Read },
+              { "k", ResourceAccess::Read },
+              { "v", ResourceAccess::Read },
+              { "mask", ResourceAccess::Read },
+              { "out", ResourceAccess::Write },
+              { "q8_output", ResourceAccess::Write },
+              { "partial_ml", ResourceAccess::ReadWrite },
+              { "partial_o", ResourceAccess::ReadWrite },
+              { "counters", ResourceAccess::ReadWrite } },
+            { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S" },
+            { "Hkv", "S" },
+            launch_fa,
+        });
+    }
+    if (fa_decode) {
+        registry.add({ "hip.fa_decode", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 90, DispatchSource::Common,
+                       match_fa_decode });
+    }
+
+    if (hip_code_object_embedded("fa_prompt_q8")) {
+        register_hip_kernel({
+            "fa_prompt_q8_d64",
+            "fa_prompt_q8",
+            { { "q", ResourceAccess::Read },
+              { "k", ResourceAccess::Read },
+              { "v", ResourceAccess::Read },
+              { "mask", ResourceAccess::Read },
+              { "out", ResourceAccess::Write } },
+            { "n_kv", "n_q", "Hq", "Hkv", "scale_bits", "q_row_stride", "q_head_stride", "k_row_blocks", "k_head_blocks",
+              "v_row_blocks", "v_head_blocks", "mask_row_stride" },
+            { "n_q", "Hq" },
+            launch_fa_prompt,
+        });
+        register_hip_kernel({
+            "fa_prompt_q8_mla",
+            "fa_prompt_q8",
+            { { "q", ResourceAccess::Read },
+              { "k", ResourceAccess::Read },
+              { "v", ResourceAccess::Read },
+              { "mask", ResourceAccess::Read },
+              { "out", ResourceAccess::Write } },
+            { "n_kv", "n_q", "Hq", "Hkv", "scale_bits", "q_row_stride", "q_head_stride", "k_row_blocks", "k_head_blocks",
+              "v_row_blocks", "v_head_blocks", "mask_row_stride" },
+            { "n_q", "Hq" },
+            launch_fa_prompt_mla,
+        });
+        register_hip_kernel({
+            "fa_prompt_q8_d256",
+            "fa_prompt_q8",
+            { { "q", ResourceAccess::Read },
+              { "k", ResourceAccess::Read },
+              { "v", ResourceAccess::Read },
+              { "mask", ResourceAccess::Read },
+              { "out", ResourceAccess::Write } },
+            { "n_kv", "n_q", "Hq", "Hkv", "scale_bits", "q_row_stride", "q_head_stride", "k_row_blocks", "k_head_blocks",
+              "v_row_blocks", "v_head_blocks", "mask_row_stride" },
+            { "n_q", "Hq" },
+            launch_fa_prompt_small,
+        });
+        register_hip_kernel({
+            "fa_prompt_q8_d128",
+            "fa_prompt_q8",
+            { { "q", ResourceAccess::Read },
+              { "k", ResourceAccess::Read },
+              { "v", ResourceAccess::Read },
+              { "mask", ResourceAccess::Read },
+              { "out", ResourceAccess::Write } },
+            { "n_kv", "n_q", "Hq", "Hkv", "scale_bits", "q_row_stride", "q_head_stride", "k_row_blocks", "k_head_blocks",
+              "v_row_blocks", "v_head_blocks", "mask_row_stride" },
+            { "n_q", "Hq" },
+            launch_fa_prompt,
+        });
+        registry.add({ "hip.fa_prompt_q8", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 89,
+                       DispatchSource::Common, match_fa_prompt_q8 });
+        // The same kernel also has to claim a FLASH_ATTN_EXT node outside a fused chain: a model graph whose
+        // attention is not part of a fused pattern, and test-backend-ops, which asks about one node in
+        // isolation (the Loom decode split is registered the same way, as SingleOp).
+        registry.add({ "hip.fa_prompt_q8.standalone", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::SingleOp, 89,
+                       DispatchSource::Common, match_fa_prompt_q8 });
+    }
 }
 
 }  // namespace ggml::hrx
