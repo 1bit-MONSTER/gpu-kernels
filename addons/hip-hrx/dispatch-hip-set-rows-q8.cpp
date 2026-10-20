@@ -69,16 +69,20 @@ bool hip_set_rows_q8(const HipSetRowsArgs & a, DispatchMatch & match) {
     const size_t  slice_cache = static_cast<size_t>(a.cache_row_count) * row_bytes;
     // One dispatch per (dim 2, dim 3) slice: llama.cpp writes a 2-D KV cache (one slice), test-backend-ops'
     // cases are 4-D. A slice's rows start at its own base and its indices index its own cache slice.
+    // ggml_set_rows' indices are 3-D [rows, dim2, dim3] while rows and the cache are 4-D, so dim2 of the
+    // indices pairs with dim2 of the cache and dim3 with dim3 (llama.cpp writes one slice: 1-D indices,
+    // 2-D rows). test-backend-ops' cases batch over both.
     const int64_t slices = rows.ne[2] * rows.ne[3];
-    if (slices < 1 || slices > 64 || indices.ne[2] != rows.ne[2] || indices.ne[3] != rows.ne[3] ||
-        output.ne[2] != rows.ne[2] || output.ne[3] != rows.ne[3] || output.ne[1] != a.cache_row_count) {
+    if (slices < 1 || slices > 64 || indices.ne[0] != a.token_count || indices.ne[1] != rows.ne[2] ||
+        indices.ne[2] != rows.ne[3] || indices.ne[3] != 1 || output.ne[2] != rows.ne[2] ||
+        output.ne[3] != rows.ne[3] || output.ne[1] != a.cache_row_count) {
         return false;
     }
     for (int64_t i2 = 0; i2 < rows.ne[2]; ++i2) {
         for (int64_t i3 = 0; i3 < rows.ne[3]; ++i3) {
             const size_t off = static_cast<size_t>(i2) * rows.nb[2] + static_cast<size_t>(i3) * rows.nb[3];
             const size_t off_idx =
-                static_cast<size_t>(i2) * indices.nb[2] + static_cast<size_t>(i3) * indices.nb[3];
+                static_cast<size_t>(i2) * indices.nb[1] + static_cast<size_t>(i3) * indices.nb[2];
             const size_t off_out =
                 static_cast<size_t>(i2) * output.nb[2] + static_cast<size_t>(i3) * output.nb[3];
             Dispatch dispatch;

@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Prompt/prefill flash attention, head size 128, q8_0 K/V cache, f16 mask, GQA:
+// Prompt/prefill flash attention, head size 64 or 128, q8_0 K/V cache, f16 mask, GQA:
 //
 //   out[h][t] = softmax(scale * q[h][t] . K[kvh]^T + mask) V[kvh]      kvh = h / (Hq / Hkv)
 //
@@ -28,10 +28,10 @@
 // out = out * correction + P V. acc, rowm and rowl stay in LDS because a row's output is spread over the
 // workgroup; rowc carries the online-softmax rescale of the row's running output.
 //
-// Bindings: q (f32, head h at h*128, token stride q_row_stride), k and v (q8_0 blocks: 34 bytes per 32
+// Bindings: q (f32, query token t at t*q_row_stride, head h at h*q_head_stride), k and v (q8_0 blocks: 34 bytes per 32
 // elements, block b of a row at 34*b, head stride k_head_blocks * 34 bytes, token stride k_row_blocks * 34
-// bytes), mask (f16 [n_kv, n_q], stride mask_row_stride elements), out (f32 [128, Hq, n_q] contiguous).
-// Parameters: n_kv, n_q, Hq, Hkv, scale (f32 bits), q_row_stride, k_row_blocks, k_head_blocks,
+// bytes), mask (f16 [n_kv, n_q], stride mask_row_stride elements), out (f32 [head, Hq, n_q] contiguous).
+// Parameters: n_kv, n_q, Hq, Hkv, scale (f32 bits), q_row_stride, q_head_stride, k_row_blocks, k_head_blocks,
 // v_row_blocks, v_head_blocks, mask_row_stride.
 //
 // Grid: Hq * ceil(n_q / kTQ) workgroups of 256 threads.
@@ -41,11 +41,6 @@
 
 namespace {
 
-constexpr uint32_t kD       = 128;
-constexpr uint32_t kTQ      = 32;  // query tokens per workgroup
-constexpr uint32_t kC       = 32;  // KV tokens per chunk
-constexpr uint32_t kThreads = 256;
-constexpr uint32_t kBlocks  = kD / 32;  // q8_0 blocks per head
 constexpr uint32_t kBlockBytes = 34;
 
 __device__ __forceinline__ float h2f(uint16_t h) {
@@ -68,104 +63,64 @@ __device__ __forceinline__ void dequant_block(const uint8_t * __restrict__ base,
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(kThreads)
-fa_prompt_q8_d128(const float * __restrict__ q, const uint8_t * __restrict__ k, const uint8_t * __restrict__ v,
-                  const uint16_t * __restrict__ mask, float * __restrict__ out, uint32_t n_kv, uint32_t n_q,
-                  uint32_t Hq, uint32_t Hkv, uint32_t scale_bits, uint32_t q_row_stride, uint32_t k_row_blocks,
-                  uint32_t k_head_blocks, uint32_t v_row_blocks, uint32_t v_head_blocks, uint32_t mask_row_stride) {
-    __shared__ __attribute__((aligned(16))) float qs[kTQ][kD];
-    __shared__ __attribute__((aligned(16))) float kv[kC][kD];
-    __shared__ __attribute__((aligned(16))) float sp[kTQ][kC];
-    __shared__ __attribute__((aligned(16))) float acc[kTQ][kD];
-    __shared__ float rowm[kTQ], rowl[kTQ], rowc[kTQ];
+// One instantiation per head size: LFM2 (head 64) and the Qwen/Llama family (head 128) both run a q8_0 KV
+// cache, and the kernel's LDS footprint and block count follow the head size.
+// FA_TQ query tokens and FA_C KV tokens per workgroup step, FA_T threads. The LDS footprint is
+// FA_TQ*FA_D + FA_C*FA_D + FA_TQ*FA_C + FA_TQ*FA_D floats, so a 256-wide head needs smaller tiles.
+#define FA_KERNEL_NAME fa_prompt_q8_d64
+#define FA_D 64u
+#define FA_KVD 64u
+#define FA_TQ 32u
+#define FA_C 32u
+#define FA_T 256u
+#include "fa_prompt_q8_body.inc"
+#undef FA_T
+#undef FA_C
+#undef FA_TQ
+#undef FA_KVD
+#undef FA_D
+#undef FA_KERNEL_NAME
 
-    const uint32_t tid  = threadIdx.x;
-    const uint32_t h    = blockIdx.x % Hq;
-    const uint32_t tile = blockIdx.x / Hq;
-    const uint32_t t0   = tile * kTQ;
-    const uint32_t tn   = min(kTQ, n_q - t0);
-    const uint32_t kvh  = h / (Hq / Hkv);
-    const float    scale = __builtin_bit_cast(float, scale_bits);
+#define FA_KERNEL_NAME fa_prompt_q8_d128
+#define FA_D 128u
+#define FA_KVD 128u
+#define FA_TQ 32u
+#define FA_C 32u
+#define FA_T 256u
+#include "fa_prompt_q8_body.inc"
+#undef FA_T
+#undef FA_C
+#undef FA_TQ
+#undef FA_KVD
+#undef FA_D
+#undef FA_KERNEL_NAME
 
-    for (uint32_t i = tid; i < tn * kD; i += kThreads) {
-        const uint32_t t   = i >> 7, d = i & (kD - 1);
-        qs[t][d] = q[(size_t) (t0 + t) * q_row_stride + (size_t) h * kD + d] * scale;
-        acc[t][d] = 0.0f;
-    }
-    if (tid < kTQ) {
-        rowm[tid] = -INFINITY;
-        rowl[tid] = 0.0f;
-        rowc[tid] = 1.0f;
-    }
-    __syncthreads();
+#define FA_KERNEL_NAME fa_prompt_q8_d256
+#define FA_D 256u
+#define FA_KVD 256u
+#define FA_TQ 8u
+#define FA_C 8u
+#define FA_T 128u
+#include "fa_prompt_q8_body.inc"
+#undef FA_T
+#undef FA_C
+#undef FA_TQ
+#undef FA_KVD
+#undef FA_D
+#undef FA_KERNEL_NAME
 
-    for (uint32_t j0 = 0; j0 < n_kv; j0 += kC) {
-        const uint32_t jn = min(kC, n_kv - j0);
-        // one thread per (chunk token, q8_0 block): jn * 4 <= 128 threads, 32 elements each
-        if (tid < jn * kBlocks) {
-            dequant_block(k, k_row_blocks, k_head_blocks, j0 + tid / kBlocks, kvh, tid % kBlocks,
-                          &kv[tid / kBlocks][(tid % kBlocks) * 32u]);
-        }
-        __syncthreads();
-
-        for (uint32_t idx = tid; idx < tn * jn; idx += kThreads) {
-            const uint32_t t = idx / jn, j = idx % jn;
-            float          s = 0.0f;
-#pragma unroll
-            for (uint32_t p = 0; p < kD; p += 4) {
-                const float4 a = *(const float4 *) &qs[t][p];
-                const float4 b = *(const float4 *) &kv[j][p];
-                s = fmaf(a.x, b.x, s);
-                s = fmaf(a.y, b.y, s);
-                s = fmaf(a.z, b.z, s);
-                s = fmaf(a.w, b.w, s);
-            }
-            sp[t][j] = s + h2f(mask[(size_t) t * mask_row_stride + j0 + j]);
-        }
-        __syncthreads();
-
-        if (tid < tn) {
-            float mx = -INFINITY;
-            for (uint32_t j = 0; j < jn; ++j) {
-                mx = fmaxf(mx, sp[tid][j]);
-            }
-            const float m_new = fmaxf(rowm[tid], mx);
-            float       corr  = 0.0f, l = 0.0f;
-            const bool  live  = m_new != -INFINITY;
-            if (live) {
-                corr = rowm[tid] == -INFINITY ? 0.0f : __expf(rowm[tid] - m_new);
-            }
-            for (uint32_t j = 0; j < jn; ++j) {
-                const float p = live && sp[tid][j] != -INFINITY ? __expf(sp[tid][j] - m_new) : 0.0f;
-                sp[tid][j]    = p;
-                l += p;
-            }
-            rowc[tid] = corr;
-            rowl[tid] = rowl[tid] * corr + l;
-            rowm[tid] = m_new;
-        }
-        __syncthreads();
-
-        if (tid < jn * kBlocks) {
-            dequant_block(v, v_row_blocks, v_head_blocks, j0 + tid / kBlocks, kvh, tid % kBlocks,
-                          &kv[tid / kBlocks][(tid % kBlocks) * 32u]);
-        }
-        __syncthreads();
-
-        for (uint32_t i = tid; i < tn * kD; i += kThreads) {
-            const uint32_t t = i >> 7, d = i & (kD - 1);
-            float          s = 0.0f;
-            for (uint32_t j = 0; j < jn; ++j) {
-                s = fmaf(sp[t][j], kv[j][d], s);
-            }
-            acc[t][d] = acc[t][d] * rowc[t] + s;
-        }
-        __syncthreads();
-    }
-
-    for (uint32_t i = tid; i < tn * kD; i += kThreads) {
-        const uint32_t t = i >> 7, d = i & (kD - 1);
-        const float    l = rowl[t];
-        out[((size_t) (t0 + t) * Hq + h) * kD + d] = l > 0.0f ? acc[t][d] / l : 0.0f;
-    }
-}
+// MLA attention (GLM-4.7-Flash, DeepSeek-style): q and K are 576 wide (512 latent + 64 rope), V and the
+// output 512, one KV head. The shared KV buffer holds a 576-wide K row and then the 512-wide V row.
+#define FA_KERNEL_NAME fa_prompt_q8_mla
+#define FA_D 576u
+#define FA_KVD 512u
+#define FA_TQ 8u
+#define FA_C 8u
+#define FA_T 256u
+#include "fa_prompt_q8_body.inc"
+#undef FA_T
+#undef FA_C
+#undef FA_TQ
+#undef FA_KVD
+#undef FA_D
+#undef FA_KERNEL_NAME
