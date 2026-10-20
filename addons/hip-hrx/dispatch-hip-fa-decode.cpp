@@ -61,6 +61,17 @@ const Value * value_of(const Graph & graph, ValueId id) {
     return graph.values().find(id);
 }
 
+// The kernel walks (n_kv-1) token strides plus (kv_heads-1) head strides and reads one head row: that has to
+// fit inside the cache view it was given, or the load faults on a page the process does not own.
+bool kv_extent_fits(const Value & kv, int64_t n_kv, int64_t kv_heads, int64_t token_bytes, int64_t head_bytes,
+                    int64_t head_row_bytes) {
+    const size_t end = static_cast<size_t>(n_kv - 1) * static_cast<size_t>(token_bytes) +
+                       static_cast<size_t>(kv_heads - 1) * static_cast<size_t>(head_bytes) +
+                       static_cast<size_t>(head_row_bytes);
+    return end <= kv.byte_count;
+}
+
+
 // Which of nb[1] and nb[2] strides over KV tokens: llama.cpp's cache view is built [head, n_kv, Hkv] by a
 // permute (nb[1] over tokens) while test-backend-ops' tensors are [head, n_kv, Hkv] laid out token-major
 // inside a head (nb[2] over tokens). Match by dimension size rather than assuming an order: reading the
@@ -242,7 +253,7 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     std::memcpy(&scale_bits, &fp->scale, 4);
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(
-        hip_kernel_ref(kv_q8 ? "fa_decode_q8_d128_v2u4" : (gqa8 ? "fa_decode_gqa_g8_u2" : "fa_decode_d128_v2u4")));
+        hip_kernel_ref(kv_q8 ? "fa_decode_q8_d128" : (gqa8 ? "fa_decode_gqa_g8_u2" : "fa_decode_d128_v2u4")));
     auto & ip       = dispatch.kernel.integer_parameters;
     ip.emplace("n_kv", n_kv);
     ip.emplace("Hq", Hq);
@@ -254,6 +265,15 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     }
     const size_t k_tok = k_tokens_dim1 ? k->nb[1] : k->nb[2];
     const size_t v_tok = v_tokens_dim1 ? v->nb[1] : v->nb[2];
+    if (kv_q8) {
+        const size_t k_head = k_tokens_dim1 ? k->nb[2] : k->nb[1];
+        const size_t v_head = v_tokens_dim1 ? v->nb[2] : v->nb[1];
+        const int64_t head_row_bytes = static_cast<int64_t>(kD / 32) * 34;
+        if (!kv_extent_fits(*k, n_kv, Hkv, static_cast<int64_t>(k_tok), static_cast<int64_t>(k_head), head_row_bytes) ||
+            !kv_extent_fits(*v, n_kv, Hkv, static_cast<int64_t>(v_tok), static_cast<int64_t>(v_head), head_row_bytes)) {
+            return false;
+        }
+    }
     ip.emplace("k_row_stride", static_cast<int64_t>(kv_q8 ? k_tok / 34 * 32 : k_tok / 2));
     ip.emplace("v_row_stride", static_cast<int64_t>(kv_q8 ? v_tok / 34 * 32 : v_tok / 2));
     ip.emplace("C", C);
@@ -325,6 +345,15 @@ bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & ma
     if (!kv_token_axis(*k, n_kv, Hkv, k_tokens_dim1) || !kv_token_axis(*v, n_kv, Hkv, v_tokens_dim1)) {
         return false;
     }
+    const int64_t k_tok_bytes = static_cast<int64_t>(k_tokens_dim1 ? k->nb[1] : k->nb[2]);
+    const int64_t k_head_bytes = static_cast<int64_t>(k_tokens_dim1 ? k->nb[2] : k->nb[1]);
+    const int64_t v_tok_bytes = static_cast<int64_t>(v_tokens_dim1 ? v->nb[1] : v->nb[2]);
+    const int64_t v_head_bytes = static_cast<int64_t>(v_tokens_dim1 ? v->nb[2] : v->nb[1]);
+    const int64_t head_row_bytes = static_cast<int64_t>(kD / 32) * 34;
+    if (!kv_extent_fits(*k, n_kv, Hkv, k_tok_bytes, k_head_bytes, head_row_bytes) ||
+        !kv_extent_fits(*v, n_kv, Hkv, v_tok_bytes, v_head_bytes, head_row_bytes)) {
+        return false;
+    }
     ip.emplace("k_row_blocks", static_cast<int64_t>((k_tokens_dim1 ? k->nb[1] : k->nb[2]) / 34));
     ip.emplace("k_head_blocks", static_cast<int64_t>((k_tokens_dim1 ? k->nb[2] : k->nb[1]) / 34));
     ip.emplace("v_row_blocks", static_cast<int64_t>((v_tokens_dim1 ? v->nb[1] : v->nb[2]) / 34));
@@ -387,7 +416,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
     }
     if (hip_code_object_embedded("fa_decode_q8")) {
         register_hip_kernel({
-            "fa_decode_q8_d128_v2u4",
+            "fa_decode_q8_d128",   // block-wise q8_0 loads; fa_decode_q8_d128_v2u4 is the f16 v2 body
             "fa_decode_q8",
             { { "q", ResourceAccess::Read },
               { "k", ResourceAccess::Read },
