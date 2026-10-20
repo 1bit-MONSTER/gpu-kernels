@@ -410,5 +410,7 @@ __device__ __forceinline__ void fa_v2(const float * __restrict__ q, const uint16
                  v_row_stride, C, S);                                                                               \
     }
 
-FA_V2(fa_decode_q8_d128_v2u4, 4)   // q8_0 KV: same bindings and parameters as fa_decode_q8_d128
+// No FA_V2 instantiation here on purpose: fa_v2 is the f16 body (uint16_t K/V). Exporting it under a q8_0
+// name is how the q8_0 decode path came to walk the cache as f16 halves, which reads past the cache at long
+// contexts (gfxhub page fault, strixhalo 07:20). The q8_0 entry is fa_decode_q8_d128 above.
 FA_V2(fa_decode_d128_v2u8, 8)
