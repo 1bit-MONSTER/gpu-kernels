@@ -293,7 +293,10 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     }
     ip.emplace("k_row_stride", static_cast<int64_t>(kv_q8 ? k_tok / 34 * 32 : k_tok / 2));
     ip.emplace("v_row_stride", static_cast<int64_t>(v_q8 ? v_tok / 34 * 32 : v_tok / 2));
-    ip.emplace("v_f16", static_cast<int64_t>(v_q8 ? 0 : 1));
+    if (kv_q8) {
+        // only fa_decode_q8_d128 takes v_f16; the f16 kernels (fa_decode_d128_v2u4, fa_decode_gqa_g8_u2) do not
+        ip.emplace("v_f16", static_cast<int64_t>(v_q8 ? 0 : 1));
+    }
     ip.emplace("C", C);
     ip.emplace("S", S);
     dispatch.bindings.push_back(view(q));
@@ -476,7 +479,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
               { "partial_ml", ResourceAccess::ReadWrite },
               { "partial_o", ResourceAccess::ReadWrite },
               { "counters", ResourceAccess::ReadWrite } },
-            { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S", "v_f16" },
+            { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S" },
             { "Hkv", "S" },
             launch_fa_gqa,
         });
@@ -494,7 +497,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
               { "partial_ml", ResourceAccess::ReadWrite },
               { "partial_o", ResourceAccess::ReadWrite },
               { "counters", ResourceAccess::ReadWrite } },
-            { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S" },
+            { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S", "v_f16" },
             { "Hkv", "S" },
             launch_fa,
         });

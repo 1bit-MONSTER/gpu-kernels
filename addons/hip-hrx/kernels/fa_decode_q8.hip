@@ -134,7 +134,7 @@ fa_decode_q8_d128(const float * __restrict__ q, const uint8_t * __restrict__ k, 
         float v0, v1, v2, v3;
         if (v_f16 != 0u) {
             const uint16_t * vr16 = reinterpret_cast<const uint16_t *>(v) + (size_t) (t0 + tt) * v_row_stride +
-                                    (size_t) kvh * kD + 4u * (uint32_t) (lane & 7u);
+                                    (size_t) kvh * kD + 4u * lane;  // dims 4 lane .. 4 lane + 3, as the q8_0 path
             v0 = h2f(vr16[0]); v1 = h2f(vr16[1]); v2 = h2f(vr16[2]); v3 = h2f(vr16[3]);
         } else {
             const uint8_t * vr  = v + ((size_t) (t0 + tt) * (v_row_stride / 32u) + (size_t) kvh * (kD / 32u) +
