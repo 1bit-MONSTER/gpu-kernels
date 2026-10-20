@@ -68,7 +68,14 @@ bool match_l2_norm(const DispatchMatchContext & context, DispatchMatch & match) 
     const int64_t hidden = x->ne[0];
     const int64_t rows   = x->ne[1] * x->ne[2] * x->ne[3];
     if (hidden < 4 || hidden % 4 != 0 || hidden > 8192 || rows < 1 || rows > (1 << 20) ||
-        x->nb[1] % sizeof(float) != 0 || out->nb[1] % sizeof(float) != 0 ||
+        // the kernel reads and writes float4, so a padded view whose row stride is not a multiple of four
+        // floats would start every row on an unaligned address (test-backend-ops catches exactly this:
+        // v=0 passes, every v=1 case fails)
+        // contiguous rows only: a view with padded or offset rows was computed wrongly (test-backend-ops
+        // passes every v=0 case and fails every v=1 one), and the model path is always contiguous
+        x->nb[1] != static_cast<size_t>(hidden) * sizeof(float) ||
+        out->nb[1] != static_cast<size_t>(hidden) * sizeof(float) || x->storage_offset != 0 ||
+        out->storage_offset != 0 ||
         x->nb[1] < static_cast<size_t>(hidden) * sizeof(float) ||
         out->nb[1] < static_cast<size_t>(hidden) * sizeof(float) ||
         x->nb[1] / sizeof(float) > std::numeric_limits<uint32_t>::max() ||
