@@ -79,6 +79,21 @@ bool launch_fa_gqa(const std::map<std::string, int64_t> & parameters, HipLaunchG
     return true;
 }
 
+// Prompt path: one workgroup per (query head, tile of 32 query tokens).
+constexpr int64_t kPromptTQ = 32;
+
+bool launch_fa_prompt(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    const auto n_q = parameters.find("n_q");
+    const auto hq  = parameters.find("Hq");
+    if (n_q == parameters.end() || hq == parameters.end() || n_q->second <= 0 || hq->second <= 0) {
+        return false;
+    }
+    const int64_t tiles = (n_q->second + kPromptTQ - 1) / kPromptTQ;
+    geometry.workgroup_count = { static_cast<uint32_t>(hq->second * tiles), 1, 1 };
+    geometry.workgroup_size  = { 256, 1, 1 };
+    return true;
+}
+
 // GGML_HRX_HIP_FA_GQA: unset or 1 = G = 8 -> fa_decode_gqa_g8_u2; 0 = previous routing; 2 = G = 8 -> fa_decode_d128_v2u4
 // (the f32 reference kernel, for A/B accuracy checks).
 int gqa_mode() {
@@ -234,14 +249,83 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     return true;
 }
 
+// Prompt path (kernels/fa_prompt_q8.hip): FLASH_ATTN_EXT over more than one query token with a q8_0 K/V
+// cache. head 128, any head count and GQA ratio, f16 mask [n_kv, n_q], no ALiBi / softcap / sinks. Also
+// takes n_q = 1 when hip.fa_decode declined the node (few KV heads or a KV cache shorter than its
+// threshold). GGML_HRX_DISABLE_DISPATCH=hip.fa_prompt_q8 turns it off.
+bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & match) {
+    const Graph &     graph = context.graph;
+    const GraphNode * node  = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || node->inputs.size() != 4) {
+        return false;
+    }
+    const FlashAttnExtParams * fp = op_params_as<FlashAttnExtParams>(node->params);
+    if (fp == nullptr || fp->max_bias != 0.0f || fp->logit_softcap != 0.0f || !std::isfinite(fp->scale)) {
+        return false;
+    }
+    const Value * q    = value_of(graph, node->inputs[0]);
+    const Value * k    = value_of(graph, node->inputs[1]);
+    const Value * v    = value_of(graph, node->inputs[2]);
+    const Value * mask = value_of(graph, node->inputs[3]);
+    const Value * out  = value_of(graph, node->output);
+    if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || out == nullptr || q->type != GGML_TYPE_F32 ||
+        k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q8_0 || mask->type != GGML_TYPE_F16 ||
+        out->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t Hq = q->ne[2], Hkv = k->ne[2], n_kv = mask->ne[0], n_q = q->ne[1];
+    if (q->ne[0] != kD || q->ne[3] != 1 || k->ne[0] != kD || v->ne[0] != kD || k->ne[3] != 1 || v->ne[3] != 1 ||
+        v->ne[2] != Hkv || Hkv < 1 || Hq % Hkv != 0 || Hq > 256 || n_kv < 1 || n_q < 1 || k->ne[1] < n_kv ||
+        v->ne[1] < n_kv || mask->ne[1] != n_q || mask->ne[2] != 1 || mask->ne[3] != 1 || out->ne[0] != kD ||
+        out->ne[1] != Hq || out->ne[2] != n_q || out->ne[3] != 1 || n_kv > (1 << 22)) {
+        return false;
+    }
+    // q head h at h*128 floats; mask row contiguous; out contiguous. The q8_0 K/V rows are 34-byte blocks of
+    // 32 elements, so the head stride and the token stride are both whole blocks (a model KV cache keeps the
+    // heads inside one token row, test-backend-ops' own tensors put the tokens inside one head row).
+    if (q->nb[0] != 4 || q->nb[2] != kD * 4 || mask->nb[0] != 2 || !out->contiguous ||
+        out->alias_source.value >= 0 || k->nb[0] != 34 || v->nb[0] != 34 || k->nb[1] % 34 != 0 ||
+        k->nb[2] % 34 != 0 || v->nb[1] % 34 != 0 || v->nb[2] % 34 != 0) {
+        return false;
+    }
+    uint32_t scale_bits;
+    std::memcpy(&scale_bits, &fp->scale, 4);
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref("fa_prompt_q8_d128"));
+    auto & ip       = dispatch.kernel.integer_parameters;
+    ip.emplace("n_kv", n_kv);
+    ip.emplace("n_q", n_q);
+    ip.emplace("Hq", Hq);
+    ip.emplace("Hkv", Hkv);
+    ip.emplace("scale_bits", static_cast<int64_t>(scale_bits));
+    ip.emplace("q_row_stride", static_cast<int64_t>(q->nb[1] / sizeof(float)));
+    ip.emplace("k_row_blocks", static_cast<int64_t>(k->nb[1] / 34));
+    ip.emplace("k_head_blocks", static_cast<int64_t>(k->nb[2] / 34));
+    ip.emplace("v_row_blocks", static_cast<int64_t>(v->nb[1] / 34));
+    ip.emplace("v_head_blocks", static_cast<int64_t>(v->nb[2] / 34));
+    ip.emplace("mask_row_stride", static_cast<int64_t>(mask->nb[1] / sizeof(uint16_t)));
+    dispatch.bindings.push_back(view(q));
+    dispatch.bindings.push_back(view(k));
+    dispatch.bindings.push_back(view(v));
+    dispatch.bindings.push_back(view(mask));
+    dispatch.bindings.push_back({ out->id, 0, out->byte_count });
+    match.covered_nodes.push_back(context.root_index);
+    if (const GraphNode * layout = find_single_layout_alias_consumer(graph, out->id)) {
+        if (!append_covered_node_index_once(graph, context.covered_nodes, layout, match.covered_nodes)) {
+            return false;
+        }
+    }
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 }  // namespace
 
 void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
-    if (!hip_code_object_embedded("fa_decode")) {
-        return;
-    }
-    register_hip_kernel({
-        "fa_decode_d128_v2u4",
+    const bool fa_decode = hip_code_object_embedded("fa_decode");
+    if (fa_decode) {
+        register_hip_kernel({
+            "fa_decode_d128_v2u4",
         "fa_decode",
         { { "q", ResourceAccess::Read },
           { "k", ResourceAccess::Read },
@@ -255,8 +339,9 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
         { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S" },
         { "Hkv", "S" },
         launch_fa,
-    });
-    if (hip_code_object_embedded("fa_decode_gqa")) {
+        });
+    }
+    if (fa_decode && hip_code_object_embedded("fa_decode_gqa")) {
         register_hip_kernel({
             "fa_decode_gqa_g8_u2",
             "fa_decode_gqa",
@@ -292,8 +377,28 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
             launch_fa,
         });
     }
-    registry.add({ "hip.fa_decode", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 90, DispatchSource::Common,
-                   match_fa_decode });
+    if (fa_decode) {
+        registry.add({ "hip.fa_decode", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 90, DispatchSource::Common,
+                       match_fa_decode });
+    }
+
+    if (hip_code_object_embedded("fa_prompt_q8")) {
+        register_hip_kernel({
+            "fa_prompt_q8_d128",
+            "fa_prompt_q8",
+            { { "q", ResourceAccess::Read },
+              { "k", ResourceAccess::Read },
+              { "v", ResourceAccess::Read },
+              { "mask", ResourceAccess::Read },
+              { "out", ResourceAccess::Write } },
+            { "n_kv", "n_q", "Hq", "Hkv", "scale_bits", "q_row_stride", "k_row_blocks", "k_head_blocks",
+              "v_row_blocks", "v_head_blocks", "mask_row_stride" },
+            { "n_q", "Hq" },
+            launch_fa_prompt,
+        });
+        registry.add({ "hip.fa_prompt_q8", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 89,
+                       DispatchSource::Common, match_fa_prompt_q8 });
+    }
 }
 
 }  // namespace ggml::hrx
