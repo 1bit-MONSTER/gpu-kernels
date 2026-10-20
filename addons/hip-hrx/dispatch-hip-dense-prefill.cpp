@@ -354,13 +354,24 @@ bool node_uncovered(const DispatchMatchContext & context, const GraphNode * node
 }
 
 // out = W x with W [K, N] (unmodified GGUF rows, supported format), x [K, T] f32 and out [N, T] f32, all
-// packed 2-D.
+// packed 2-D. Also takes a multi-sequence batch [K, T, S] (S > 1, ne[3] == 1) whose S matrices are a
+// contiguous stack of T rows: element (i, j, k) sits at i*4 + j*nb[1] + k*nb[2] and nb[2] == nb[1] * T, so
+// the whole batch is layout-identical to [K, T*S] and the kernel's T becomes T*S rows. No matcher has a
+// dispatch for that 3-D shape (LFM2's conv in/out projections under --parallel, census gap 5), so it is
+// taken even below kMinTokens, where the tile is slower than Loom on 2-D shapes.
 struct DenseMatMul {
     const Value * input  = nullptr;
     const Value * weight = nullptr;
     const Value * output = nullptr;
     int64_t       K = 0, N = 0, T = 0;
+    bool          batched = false;   // x and out are a flattened multi-sequence batch
 };
+
+bool flat_batch_3d(const Value & value) {
+    return value.ne[2] > 1 && value.ne[3] == 1 && value.ne[1] >= 1 &&
+           value.nb[1] == static_cast<size_t>(value.ne[0]) * sizeof(float) &&
+           value.nb[2] == value.nb[1] * static_cast<size_t>(value.ne[1]);
+}
 
 bool match_dense(const Graph & graph, const GraphNode * node, DenseMatMul & m) {
     if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2) {
@@ -370,17 +381,20 @@ bool match_dense(const Graph & graph, const GraphNode * node, DenseMatMul & m) {
     const Value * x   = common_graph_value(graph, node->inputs[1]);
     const Value * out = common_graph_value(graph, node->output);
     if (w == nullptr || x == nullptr || out == nullptr || format_name(w->type) == nullptr ||
-        x->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 || !common_is_2d(*w) || !common_is_2d(*x) ||
-        !common_is_2d(*out) || !w->contiguous || !x->contiguous || !out->contiguous) {
+        x->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 || !common_is_2d(*w) ||
+        !(common_is_2d(*x) || flat_batch_3d(*x)) || !(common_is_2d(*out) || flat_batch_3d(*out)) ||
+        !w->contiguous || !x->contiguous || !out->contiguous) {
         return false;
     }
-    const int64_t K = w->ne[0], N = w->ne[1], T = x->ne[1];
-    if (!k_supported(w->type, K) || x->ne[0] != K || out->ne[0] != N || out->ne[1] != T || N < 16 || N % 16 != 0 ||
+    const bool    batched = flat_batch_3d(*x);
+    const int64_t K       = w->ne[0], N = w->ne[1], T = x->ne[1] * x->ne[2];
+    if (!k_supported(w->type, K) || x->ne[0] != K || out->ne[0] != N ||
+        out->ne[1] != x->ne[1] || out->ne[2] != x->ne[2] || N < 16 || N % 16 != 0 ||
         w->nb[1] != ggml_row_size(w->type, K) || w->alias_source.value >= 0 || w->storage_offset % 16 != 0 ||
         x->storage == out->storage || w->storage == out->storage) {
         return false;
     }
-    m = { x, w, out, K, N, T };
+    m = { x, w, out, K, N, T, batched };
     return true;
 }
 
@@ -485,7 +499,8 @@ bool is_bias_of(const Value & v, int64_t n) {
 bool match_mm(const DispatchMatchContext & context, DispatchMatch & match) {
     const Graph & graph = context.graph;
     DenseMatMul   m;
-    if (!graph.has_index() || !match_dense(graph, context.root_node, m) || !take(m.weight->type, m.T, false)) {
+    if (!graph.has_index() || !match_dense(graph, context.root_node, m) ||
+        !(take(m.weight->type, m.T, false) || (m.batched && policy() != 0))) {
         return false;
     }
     // up to two single-consumer ADDs: a bias row and / or a residual of the output's shape
