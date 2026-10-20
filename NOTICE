@@ -1,0 +1,29 @@
+gpu-kernels (private)
+Copyright 2026 bong-water-water-bong. All rights reserved.
+
+This repository, its kernels and the libraries built from them are proprietary and
+confidential. They are distributed only as compiled binaries, under the 1bit Binary License
+(LICENSE-BINARY), which covers those binaries and grants no right to the source code here.
+
+Third-party-derived code
+------------------------
+
+- kernels/hrx_dense_prefill.hip, table dp_iq3s_grid: the 512-entry IQ3_S grid, copied from
+  ggml/src/ggml-common.h (iq3s_grid) of ggml as vendored in llama.cpp
+  (https://github.com/ggml-org/llama.cpp, 1bit-MONSTER/llama.cpp commit 8d9ce2c1aa60ed6b2334df3576e203e40c533a9c).
+  MIT License, Copyright (c) 2023-2026 The ggml authors. The table is part of the GGUF IQ3_S
+  format definition; the kernel code around it is our own.
+
+Every other kernel, matcher and tool here is our own work.
+
+When code derived from a third-party project is added (for example MIT-licensed GSQHalo
+kernels), list it here: the file(s), the upstream project and commit, the license, and the
+upstream copyright line, and keep the upstream license header in the derived file.
+
+Design informed by (information only, no code)
+----------------------------------------------
+
+- Aristo94/GSQHalo.cpp (MIT, https://github.com/Aristo94/GSQHalo.cpp): its README and docs
+  (which Qwen3.8-Flash-Next ops matter on gfx1151, hyper-connection fusions, measured numbers)
+  informed the Flash-Next kernels hrx_gemv_small.hip, hrx_hyperconn.hip, hrx_moe_combine.hip and
+  hrx_conv_window.hip. No GSQHalo code was copied or ported; the kernels are our own.
