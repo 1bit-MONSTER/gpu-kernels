@@ -32,6 +32,7 @@ void register_hip_zaya_cca_prefill_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_qkv_rope_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_gemv_add_norm_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_l2_norm_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_pad_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_zaya_decode_dispatches(DispatchRegistryBuilder & registry);  // zaya-decode-dispatches.cpp
 void register_hip_gptoss_moe_dispatch(DispatchRegistryBuilder & registry);
