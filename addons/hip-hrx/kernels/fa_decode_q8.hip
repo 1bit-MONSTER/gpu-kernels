@@ -43,7 +43,8 @@ extern "C" __global__ void __launch_bounds__(kThreads)
 fa_decode_q8_d128(const float * __restrict__ q, const uint8_t * __restrict__ k, const uint8_t * __restrict__ v,
                const uint16_t * __restrict__ mask, float * out, uint8_t * __restrict__ q8, float * partial_ml,
                float * partial_o, uint32_t * counters, uint32_t n_kv, uint32_t Hq, uint32_t Hkv,
-               uint32_t scale_bits, uint32_t k_row_stride, uint32_t v_row_stride, uint32_t C, uint32_t S) {
+               uint32_t scale_bits, uint32_t k_row_stride, uint32_t v_row_stride, uint32_t C, uint32_t S,
+               uint32_t v_f16) {
     __shared__ float    qs[kMaxG][kD];
     __shared__ float    sc[kMaxG][kMaxC];
     __shared__ float    red[kWaves][kMaxG][kD];
@@ -128,13 +129,21 @@ fa_decode_q8_d128(const float * __restrict__ q, const uint8_t * __restrict__ k, 
         acc[g][0] = acc[g][1] = acc[g][2] = acc[g][3] = 0.0f;
     }
     for (uint32_t tt = wave; tt < tn; tt += kWaves) {
-        // q8_0 V: the lane's four dims sit inside one 34-byte block, eight lanes share a block
-        const uint8_t * vr  = v + ((size_t) (t0 + tt) * (v_row_stride / 32u) + (size_t) kvh * (kD / 32u) +
-                                  (uint32_t) (lane >> 3)) * 34u;
-        const float   dv    = h2f(*(const uint16_t *) vr);
-        const int8_t * vs8  = (const int8_t *) (vr + 2) + 4u * (uint32_t) (lane & 7u);
-        const float v0 = dv * (float) vs8[0], v1 = dv * (float) vs8[1];
-        const float v2 = dv * (float) vs8[2], v3 = dv * (float) vs8[3];
+        // q8_0 V: the lane's four dims sit inside one 34-byte block, eight lanes share a block. With
+        // -ctk q8_0 alone V stays f16 (census gap 9): v_row_stride then counts elements, not blocks.
+        float v0, v1, v2, v3;
+        if (v_f16 != 0u) {
+            const uint16_t * vr16 = reinterpret_cast<const uint16_t *>(v) + (size_t) (t0 + tt) * v_row_stride +
+                                    (size_t) kvh * kD + 4u * (uint32_t) (lane & 7u);
+            v0 = h2f(vr16[0]); v1 = h2f(vr16[1]); v2 = h2f(vr16[2]); v3 = h2f(vr16[3]);
+        } else {
+            const uint8_t * vr  = v + ((size_t) (t0 + tt) * (v_row_stride / 32u) + (size_t) kvh * (kD / 32u) +
+                                      (uint32_t) (lane >> 3)) * 34u;
+            const float   dv    = h2f(*(const uint16_t *) vr);
+            const int8_t * vs8  = (const int8_t *) (vr + 2) + 4u * (uint32_t) (lane & 7u);
+            v0 = dv * (float) vs8[0]; v1 = dv * (float) vs8[1];
+            v2 = dv * (float) vs8[2]; v3 = dv * (float) vs8[3];
+        }
 #pragma unroll
         for (uint32_t g = 0; g < kMaxG; ++g) {
             if (g < G) {

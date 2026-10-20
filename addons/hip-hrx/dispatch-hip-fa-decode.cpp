@@ -184,11 +184,13 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     const Value * out  = value_of(graph, node->output);
     if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || out == nullptr || q->type != GGML_TYPE_F32 ||
         !((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
-          (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0)) ||
+          (k->type == GGML_TYPE_Q8_0 && (v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_F16))) ||
         mask->type != GGML_TYPE_F16 || out->type != GGML_TYPE_F32) {
         return false;
     }
     const bool kv_q8 = k->type == GGML_TYPE_Q8_0;
+    // V may stay f16 when only K is quantized (-ctk q8_0 alone, census gap 9)
+    const bool v_q8 = v->type == GGML_TYPE_Q8_0;
     const int64_t Hq = q->ne[2], Hkv = k->ne[2], n_kv = mask->ne[0];
     if (q->ne[0] != kD || q->ne[1] != 1 || q->ne[3] != 1 || k->ne[0] != kD || v->ne[0] != kD || k->ne[3] != 1 ||
         v->ne[3] != 1 || v->ne[2] != Hkv || Hkv < 1 || Hq % Hkv != 0 || Hq / Hkv > 8 || Hq > 256 || n_kv < 1 ||
@@ -205,9 +207,16 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     if (kv_q8) {
         // q8_0 caches are 34-byte blocks of 32 elements: head and token strides are block-aligned
         const size_t head_bytes = static_cast<size_t>(kD / 32) * 34u;
-        if ((k->nb[1] % 34u) != 0 || (v->nb[1] % 34u) != 0 || k->nb[2] != head_bytes ||
-            k->nb[1] != static_cast<size_t>(Hkv) * head_bytes || v->nb[2] != head_bytes ||
-            v->nb[1] != static_cast<size_t>(Hkv) * head_bytes) {
+        if ((k->nb[1] % 34u) != 0 || k->nb[2] != head_bytes || k->nb[1] != static_cast<size_t>(Hkv) * head_bytes) {
+            return false;
+        }
+        if (v_q8) {
+            if ((v->nb[1] % 34u) != 0 || v->nb[2] != head_bytes ||
+                v->nb[1] != static_cast<size_t>(Hkv) * head_bytes) {
+                return false;
+            }
+        } else if (v->nb[0] != 2 || v->nb[2] != static_cast<size_t>(kD) * 2u ||
+                   v->nb[1] != static_cast<size_t>(Hkv * kD) * 2u) {
             return false;
         }
     } else if (k->nb[0] != 2 || k->nb[2] != kD * 2 || k->nb[1] != static_cast<size_t>(Hkv * kD * 2) ||
@@ -276,13 +285,15 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
         const size_t k_head = k_tokens_dim1 ? k->nb[2] : k->nb[1];
         const size_t v_head = v_tokens_dim1 ? v->nb[2] : v->nb[1];
         const int64_t head_row_bytes = static_cast<int64_t>(kD / 32) * 34;
+        const int64_t v_row_bytes    = v_q8 ? head_row_bytes : static_cast<int64_t>(kD) * 2;
         if (!kv_extent_fits(*k, n_kv, Hkv, static_cast<int64_t>(k_tok), static_cast<int64_t>(k_head), head_row_bytes) ||
-            !kv_extent_fits(*v, n_kv, Hkv, static_cast<int64_t>(v_tok), static_cast<int64_t>(v_head), head_row_bytes)) {
+            !kv_extent_fits(*v, n_kv, Hkv, static_cast<int64_t>(v_tok), static_cast<int64_t>(v_head), v_row_bytes)) {
             return false;
         }
     }
     ip.emplace("k_row_stride", static_cast<int64_t>(kv_q8 ? k_tok / 34 * 32 : k_tok / 2));
-    ip.emplace("v_row_stride", static_cast<int64_t>(kv_q8 ? v_tok / 34 * 32 : v_tok / 2));
+    ip.emplace("v_row_stride", static_cast<int64_t>(v_q8 ? v_tok / 34 * 32 : v_tok / 2));
+    ip.emplace("v_f16", static_cast<int64_t>(v_q8 ? 0 : 1));
     ip.emplace("C", C);
     ip.emplace("S", S);
     dispatch.bindings.push_back(view(q));
@@ -320,7 +331,9 @@ bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & ma
     if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || out == nullptr) { return false; }  // null
     if (q->type != GGML_TYPE_F32) { return false; }           // q-ne0
     if (k->type != GGML_TYPE_Q8_0) { return false; }          // k-type
-    if (v->type != GGML_TYPE_Q8_0) { return false; }          // v-type
+    // V may stay f16 when only K is quantized (-ctk q8_0 alone, census gap 9)
+    const bool v_q8 = v->type == GGML_TYPE_Q8_0;
+    if (v->type != GGML_TYPE_Q8_0 && v->type != GGML_TYPE_F16) { return false; }  // v-type
     if (mask->type != GGML_TYPE_F16) { return false; }        // mask-type
     if (out->type != GGML_TYPE_F32) { return false; }         // out-type
     const int64_t Hq = q->ne[2], Hkv = k->ne[2], n_kv = mask->ne[0], n_q = q->ne[1];
@@ -367,9 +380,11 @@ bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & ma
     if (mask->nb[0] != sizeof(uint16_t)) { return false; }                                  // mask-row
     if (!out->contiguous) { return false; }                                                 // out-contiguous
     if (out->alias_source.value >= 0) { return false; }                                     // out-alias
-    if (k->nb[0] != 34 || v->nb[0] != 34) { return false; }                                 // kv-block-bytes
+    if (k->nb[0] != 34) { return false; }                                                   // k-block-bytes
     if (k->nb[1] % 34 != 0 || k->nb[2] % 34 != 0) { return false; }                         // k-stride-blocks
-    if (v->nb[1] % 34 != 0 || v->nb[2] % 34 != 0) { return false; }                         // v-stride-blocks
+    if (v_q8) {
+        if (v->nb[0] != 34 || v->nb[1] % 34 != 0 || v->nb[2] % 34 != 0) { return false; }    // v-stride-blocks
+    } else if (v->nb[0] != sizeof(uint16_t)) { return false; }                               // v-f16-row
     uint32_t scale_bits;
     std::memcpy(&scale_bits, &fp->scale, 4);
     Dispatch dispatch;
@@ -395,16 +410,21 @@ bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & ma
     const int64_t v_tok_bytes = static_cast<int64_t>(v_tokens_dim1 ? v->nb[1] : v->nb[2]);
     const int64_t v_head_bytes = static_cast<int64_t>(v_tokens_dim1 ? v->nb[2] : v->nb[1]);
     const int64_t k_row_bytes = static_cast<int64_t>(head_size / 32) * 34;
-    const int64_t v_row_bytes = static_cast<int64_t>(value_size / 32) * 34;
+    const int64_t v_row_bytes = v_q8 ? static_cast<int64_t>(value_size / 32) * 34
+                                     : static_cast<int64_t>(value_size) * 2;
     if (!kv_extent_fits(*k, n_kv, Hkv, k_tok_bytes, k_head_bytes, k_row_bytes) ||
         !kv_extent_fits(*v, n_kv, Hkv, v_tok_bytes, v_head_bytes, v_row_bytes)) {
         return false;
     }
     ip.emplace("k_row_blocks", static_cast<int64_t>((k_tokens_dim1 ? k->nb[1] : k->nb[2]) / 34));
     ip.emplace("k_head_blocks", static_cast<int64_t>((k_tokens_dim1 ? k->nb[2] : k->nb[1]) / 34));
-    ip.emplace("v_row_blocks", static_cast<int64_t>((v_tokens_dim1 ? v->nb[1] : v->nb[2]) / 34));
-    ip.emplace("v_head_blocks", static_cast<int64_t>((v_tokens_dim1 ? v->nb[2] : v->nb[1]) / 34));
+    // q8_0 V: block counts; f16 V: element strides (the body branches on v_f16)
+    ip.emplace("v_row_blocks", static_cast<int64_t>(v_q8 ? (v_tokens_dim1 ? v->nb[1] : v->nb[2]) / 34
+                                                        : (v_tokens_dim1 ? v->nb[1] : v->nb[2]) / sizeof(uint16_t)));
+    ip.emplace("v_head_blocks", static_cast<int64_t>(v_q8 ? (v_tokens_dim1 ? v->nb[2] : v->nb[1]) / 34
+                                                         : (v_tokens_dim1 ? v->nb[2] : v->nb[1]) / sizeof(uint16_t)));
     ip.emplace("mask_row_stride", static_cast<int64_t>(mask->nb[1] / sizeof(uint16_t)));
+    ip.emplace("v_f16", static_cast<int64_t>(v_q8 ? 0 : 1));
     dispatch.bindings.push_back(view(q));
     dispatch.bindings.push_back(view(k));
     dispatch.bindings.push_back(view(v));
@@ -456,7 +476,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
               { "partial_ml", ResourceAccess::ReadWrite },
               { "partial_o", ResourceAccess::ReadWrite },
               { "counters", ResourceAccess::ReadWrite } },
-            { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S" },
+            { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S", "v_f16" },
             { "Hkv", "S" },
             launch_fa_gqa,
         });
@@ -494,7 +514,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
               { "mask", ResourceAccess::Read },
               { "out", ResourceAccess::Write } },
             { "n_kv", "n_q", "Hq", "Hkv", "scale_bits", "q_row_stride", "q_head_stride", "k_row_blocks", "k_head_blocks",
-              "v_row_blocks", "v_head_blocks", "mask_row_stride" },
+              "v_row_blocks", "v_head_blocks", "mask_row_stride", "v_f16" },
             { "n_q", "Hq" },
             launch_fa_prompt,
         });
@@ -507,7 +527,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
               { "mask", ResourceAccess::Read },
               { "out", ResourceAccess::Write } },
             { "n_kv", "n_q", "Hq", "Hkv", "scale_bits", "q_row_stride", "q_head_stride", "k_row_blocks", "k_head_blocks",
-              "v_row_blocks", "v_head_blocks", "mask_row_stride" },
+              "v_row_blocks", "v_head_blocks", "mask_row_stride", "v_f16" },
             { "n_q", "Hq" },
             launch_fa_prompt_mla,
         });
@@ -520,7 +540,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
               { "mask", ResourceAccess::Read },
               { "out", ResourceAccess::Write } },
             { "n_kv", "n_q", "Hq", "Hkv", "scale_bits", "q_row_stride", "q_head_stride", "k_row_blocks", "k_head_blocks",
-              "v_row_blocks", "v_head_blocks", "mask_row_stride" },
+              "v_row_blocks", "v_head_blocks", "mask_row_stride", "v_f16" },
             { "n_q", "Hq" },
             launch_fa_prompt_small,
         });
@@ -533,7 +553,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
               { "mask", ResourceAccess::Read },
               { "out", ResourceAccess::Write } },
             { "n_kv", "n_q", "Hq", "Hkv", "scale_bits", "q_row_stride", "q_head_stride", "k_row_blocks", "k_head_blocks",
-              "v_row_blocks", "v_head_blocks", "mask_row_stride" },
+              "v_row_blocks", "v_head_blocks", "mask_row_stride", "v_f16" },
             { "n_q", "Hq" },
             launch_fa_prompt,
         });
