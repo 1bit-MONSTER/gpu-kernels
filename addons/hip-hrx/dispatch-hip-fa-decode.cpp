@@ -15,13 +15,18 @@
 
 // One-token FLASH_ATTN_EXT with n_kv >= 1024 -> fa_decode_d128_v2u4 (kernels/fa_decode.hip): q f32 [128, 1, Hq], K/V f16
 // cache views [128, n_kv, Hkv] (token stride Hkv*128), mask f16 [n_kv, 1], no ALiBi / softcap / sinks,
-// G = Hq / Hkv <= 8, Hkv > 4 (fewer KV heads stay on the Loom decode split), output f32 [128, Hq, 1]. Publishes the block_q8_1_x4 copy of the output as its
+// G = Hq / Hkv <= 8, Hkv > 4 or G = 8 (other shapes with fewer KV heads stay on the Loom decode split), output f32 [128, Hq, 1]. Publishes the block_q8_1_x4 copy of the output as its
 // Q8_1 alternate (the attention output projection reads it), as the Loom decode-split kernel does.
 //
 // Fused, priority 90 (below common.flash_attention_f32_f16_gate 100, which takes the gated form);
 // every Fused registration is tried before the Loom SingleOp ones (decode split 75, wmma 50).
 // GGML_HRX_DISABLE_DISPATCH=hip.fa_decode turns it off; GGML_HRX_HIP_FA_MIN_KV sets the threshold; GGML_HRX_HIP_FA_CHUNK=<32|64|128|256> fixes the
 // KV chunk per workgroup.
+//
+// G = 8 (any Hkv, e.g. Qwen3-Coder-30B-A3B: 32 query / 4 KV heads) -> fa_decode_gqa_g8_u2 (kernels/fa_decode_gqa.hip,
+// 128 threads, q in registers). fa-decode-bench Hq 32 Hkv 4: n_kv 30720 297 us (212 GB/s of K+V) vs fa_decode_d128 541 us and
+// the Loom decode split 1205 us in-model; n_kv 4096 45 vs 93 us; n_kv 1024 18 vs 36 us. GGML_HRX_HIP_FA_GQA=0 keeps G = 8 on the
+// previous routing (Loom decode split for Hkv <= 4); =2 sends G = 8 to fa_decode_d128_v2u4 (accuracy reference).
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "graph/graph-matcher.h"
@@ -64,6 +69,37 @@ int64_t min_kv() {
         return env != nullptr ? static_cast<int64_t>(std::atoll(env)) : static_cast<int64_t>(1024);
     }();
     return v;
+}
+
+bool launch_fa_gqa(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    if (!launch_fa(parameters, geometry)) {
+        return false;
+    }
+    geometry.workgroup_size = { 128, 1, 1 };
+    return true;
+}
+
+// GGML_HRX_HIP_FA_GQA: unset or 1 = G = 8 -> fa_decode_gqa_g8_u2; 0 = previous routing; 2 = G = 8 -> fa_decode_d128_v2u4
+// (the f32 reference kernel, for A/B accuracy checks).
+int gqa_mode() {
+    static const int v = [] {
+        const char * env  = std::getenv("GGML_HRX_HIP_FA_GQA");
+        const int    mode = env != nullptr ? std::atoi(env) : 1;
+        return mode == 1 && !hip_code_object_embedded("fa_decode_gqa") ? 0 : mode;
+    }();
+    return v;
+}
+
+// fa-decode-bench, fa_decode_gqa_g8_u2, Hq 32 Hkv 4: n_kv 1024 C 64 18.2 us (128: 18.8); 4096 C 128 45.1 (64: 47.1, 256: 47.1);
+// 16384 C 256 162.7 (512: 160.2); 30720 C 256 299.3 (512: 297.3, 128: 307.9). Scores tile [C][8] f32 must fit 16 KB: C <= 512.
+int64_t gqa_chunk_for(int64_t n_kv) {
+    if (const char * env = std::getenv("GGML_HRX_HIP_FA_CHUNK")) {
+        const int64_t c = std::atoi(env);
+        if (c == 64 || c == 128 || c == 256 || c == 512) {
+            return c;
+        }
+    }
+    return n_kv <= 1024 ? 64 : n_kv <= 4096 ? 128 : 256;
 }
 
 int64_t chunk_for(int64_t n_kv, int64_t hkv) {
@@ -120,12 +156,14 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     if (n_kv < min_kv()) {
         return false;
     }
+    const int  mode = Hq / Hkv == 8 ? gqa_mode() : 0;
+    const bool gqa8 = mode == 1;
     // <= 4 KV heads (ZAYA1: 8 query / 2 KV heads): the Loom decode split measured faster above 1024
     // cells (ZAYA1-8B tg64 -d 2048: 138 vs 132 t/s; -d 4096: 123 vs 116), so leave those to it.
-    if (Hkv <= 4) {
+    if (Hkv <= 4 && mode == 0) {
         return false;
     }
-    const int64_t C = chunk_for(n_kv, Hkv);
+    const int64_t C = gqa8 ? gqa_chunk_for(n_kv) : chunk_for(n_kv, Hkv);
     const int64_t S = (n_kv + C - 1) / C;
 
     const auto next_value = [&]() {
@@ -160,7 +198,7 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     uint32_t scale_bits;
     std::memcpy(&scale_bits, &fp->scale, 4);
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(hip_kernel_ref("fa_decode_d128_v2u4"));
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(gqa8 ? "fa_decode_gqa_g8_u2" : "fa_decode_d128_v2u4"));
     auto & ip       = dispatch.kernel.integer_parameters;
     ip.emplace("n_kv", n_kv);
     ip.emplace("Hq", Hq);
@@ -205,6 +243,24 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
         { "Hkv", "S" },
         launch_fa,
     });
+    if (hip_code_object_embedded("fa_decode_gqa")) {
+        register_hip_kernel({
+            "fa_decode_gqa_g8_u2",
+            "fa_decode_gqa",
+            { { "q", ResourceAccess::Read },
+              { "k", ResourceAccess::Read },
+              { "v", ResourceAccess::Read },
+              { "mask", ResourceAccess::Read },
+              { "out", ResourceAccess::Write },
+              { "q8_output", ResourceAccess::Write },
+              { "partial_ml", ResourceAccess::ReadWrite },
+              { "partial_o", ResourceAccess::ReadWrite },
+              { "counters", ResourceAccess::ReadWrite } },
+            { "n_kv", "Hq", "Hkv", "scale_bits", "k_row_stride", "v_row_stride", "C", "S" },
+            { "Hkv", "S" },
+            launch_fa_gqa,
+        });
+    }
     registry.add({ "hip.fa_decode", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 90, DispatchSource::Common,
                    match_fa_decode });
 }

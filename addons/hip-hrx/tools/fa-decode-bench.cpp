@@ -17,6 +17,7 @@
 // attention, head size 128) dispatched through HRX (no HIP runtime).
 //
 //   ggml-hrx-fa-decode-bench Hq Hkv n_kv [chunk=64] [iters=2000] [masked_tail=7] [seed=1] [symbol=fa_decode_d128]
+//   env FA_BENCH_CO=<code object, default fa_decode> FA_BENCH_WG=<workgroup size, default 256>
 //
 // Random q and f16 K/V caches (n_kv tokens, the last `masked_tail` cells masked with -inf as in a
 // padded KV cache). Checks out against a double-precision reference and the q8_1_x4 copy against
@@ -109,7 +110,8 @@ int main(int argc, char ** argv) {
     char gpu[64] = {};
     CHECK(hrx_device_get_property(device, HRX_DEVICE_PROPERTY_ARCHITECTURE, gpu, sizeof(gpu)));
     size_t co_size = 0;
-    const void * co = ggml::hrx::hip_code_object_data("fa_decode", gpu, &co_size);
+    const char * co_name = std::getenv("FA_BENCH_CO") ? std::getenv("FA_BENCH_CO") : "fa_decode";
+    const void * co = ggml::hrx::hip_code_object_data(co_name, gpu, &co_size);
     if (co == nullptr) { std::fprintf(stderr, "no fa_decode code object\n"); return 1; }
     hrx_executable_t exe = nullptr;
     CHECK(hrx_executable_load_data(device, co, co_size, "amdgpu", gpu, &exe));
@@ -138,7 +140,7 @@ int main(int argc, char ** argv) {
     CHECK(hrx_synchronous_h2d(device, mask.data(), mb, 0, n_kv * 2));
     struct { uint32_t n_kv, Hq, Hkv, scale_bits, krs, vrs, C, S; } c = { n_kv, Hq, Hkv, 0, (uint32_t) row, (uint32_t) row, C, S };
     std::memcpy(&c.scale_bits, &scale, 4);
-    const hrx_dispatch_config_t config = { { Hkv * S, 1, 1 }, { 256, 1, 1 }, 32 };
+    const hrx_dispatch_config_t config = { { Hkv * S, 1, 1 }, { (uint32_t) (std::getenv("FA_BENCH_WG") ? std::atoi(std::getenv("FA_BENCH_WG")) : 256), 1, 1 }, 32 };
     auto dispatch = [&](int j, int slot) {
         hrx_buffer_ref_t refs[9] = {
             { qb, 0, q.size() * 4 }, { kb[j], 0, cbytes }, { vb[j], 0, cbytes }, { mb, 0, n_kv * 2 },
