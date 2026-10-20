@@ -1,17 +1,6 @@
-// Copyright 2026 bong-water-water-bong
-// SPDX-License-Identifier: Apache-2.0
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2026 bong-water-water-bong. All rights reserved.
+// Proprietary and confidential. Distributed only as compiled binaries under the
+// 1bit Binary License (LICENSE-BINARY).
 
 // Prompt-batch dense matmuls on K-quant (Q3_K..Q6_K) / IQ4 / Q8_0 weights for any token count
 // (kernels/hrx_dense_prefill.hip):
@@ -354,13 +343,24 @@ bool node_uncovered(const DispatchMatchContext & context, const GraphNode * node
 }
 
 // out = W x with W [K, N] (unmodified GGUF rows, supported format), x [K, T] f32 and out [N, T] f32, all
-// packed 2-D.
+// packed 2-D. Also takes a multi-sequence batch [K, T, S] (S > 1, ne[3] == 1) whose S matrices are a
+// contiguous stack of T rows: element (i, j, k) sits at i*4 + j*nb[1] + k*nb[2] and nb[2] == nb[1] * T, so
+// the whole batch is layout-identical to [K, T*S] and the kernel's T becomes T*S rows. No matcher has a
+// dispatch for that 3-D shape (LFM2's conv in/out projections under --parallel, census gap 5), so it is
+// taken even below kMinTokens, where the tile is slower than Loom on 2-D shapes.
 struct DenseMatMul {
     const Value * input  = nullptr;
     const Value * weight = nullptr;
     const Value * output = nullptr;
     int64_t       K = 0, N = 0, T = 0;
+    bool          batched = false;   // x and out are a flattened multi-sequence batch
 };
+
+bool flat_batch_3d(const Value & value) {
+    return value.ne[2] > 1 && value.ne[3] == 1 && value.ne[1] >= 1 &&
+           value.nb[1] == static_cast<size_t>(value.ne[0]) * sizeof(float) &&
+           value.nb[2] == value.nb[1] * static_cast<size_t>(value.ne[1]);
+}
 
 bool match_dense(const Graph & graph, const GraphNode * node, DenseMatMul & m) {
     if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2) {
@@ -370,24 +370,33 @@ bool match_dense(const Graph & graph, const GraphNode * node, DenseMatMul & m) {
     const Value * x   = common_graph_value(graph, node->inputs[1]);
     const Value * out = common_graph_value(graph, node->output);
     if (w == nullptr || x == nullptr || out == nullptr || format_name(w->type) == nullptr ||
-        x->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 || !common_is_2d(*w) || !common_is_2d(*x) ||
-        !common_is_2d(*out) || !w->contiguous || !x->contiguous || !out->contiguous) {
+        x->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 || !common_is_2d(*w) ||
+        !(common_is_2d(*x) || flat_batch_3d(*x)) || !(common_is_2d(*out) || flat_batch_3d(*out)) ||
+        !w->contiguous || !x->contiguous || !out->contiguous) {
         return false;
     }
-    const int64_t K = w->ne[0], N = w->ne[1], T = x->ne[1];
-    if (!k_supported(w->type, K) || x->ne[0] != K || out->ne[0] != N || out->ne[1] != T || N < 16 || N % 16 != 0 ||
+    const bool    batched = flat_batch_3d(*x);
+    const int64_t K       = w->ne[0], N = w->ne[1], T = x->ne[1] * x->ne[2];
+    if (!k_supported(w->type, K) || x->ne[0] != K || out->ne[0] != N ||
+        // N need not be a multiple of the 16-column tile: the kernel clamps its weight reads to N-1 and
+        // guards every store with n < p.N, so a ragged last tile computes and is discarded. ZAYA's lm_head
+        // has 262147 outputs, three past the 262144 the q6_K matchers bound themselves to (census gap 6).
+        out->ne[1] != x->ne[1] || out->ne[2] != x->ne[2] || N < 16 ||
         w->nb[1] != ggml_row_size(w->type, K) || w->alias_source.value >= 0 || w->storage_offset % 16 != 0 ||
         x->storage == out->storage || w->storage == out->storage) {
         return false;
     }
-    m = { x, w, out, K, N, T };
+    m = { x, w, out, K, N, T, batched };
     return true;
 }
 
 bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
     const Graph & graph = context.graph;
     DenseMatMul   root;
-    if (!graph.has_index() || !match_dense(graph, context.root_node, root) || !take(root.weight->type, root.T, true)) {
+    if (!graph.has_index() || !match_dense(graph, context.root_node, root) || root.batched ||
+        !take(root.weight->type, root.T, true)) {
+        // a flattened multi-sequence batch stays on the mm path: the gate/up pair's own 3-D case is not
+        // measured, and widening it would put an untested shape on the fused SwiGLU dispatch
         return false;
     }
     const std::vector<const GraphNode *> & consumers = graph.index().consumers(context.root_node->output);
@@ -485,7 +494,15 @@ bool is_bias_of(const Value & v, int64_t n) {
 bool match_mm(const DispatchMatchContext & context, DispatchMatch & match) {
     const Graph & graph = context.graph;
     DenseMatMul   m;
-    if (!graph.has_index() || !match_dense(graph, context.root_node, m) || !take(m.weight->type, m.T, false)) {
+    if (!graph.has_index() || !match_dense(graph, context.root_node, m)) {
+        return false;
+    }
+    // A ragged output (N not a multiple of 16) is outside every Loom matcher's contract, so this tile takes
+    // it at any token count: ZAYA's lm_head has 262147 outputs at 2-4 tokens, where hundreds of nodes would
+    // otherwise run on the CPU for a matvec the 16-column tile runs in the ordinary way (census gap 6).
+    const bool ragged_output = m.N % 16 != 0;
+    if (!(take(m.weight->type, m.T, false) || (m.batched && policy() != 0) ||
+          (ragged_output && policy() != 0))) {
         return false;
     }
     // up to two single-consumer ADDs: a bias row and / or a residual of the output's shape
