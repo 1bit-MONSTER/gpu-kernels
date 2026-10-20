@@ -378,7 +378,10 @@ bool match_dense(const Graph & graph, const GraphNode * node, DenseMatMul & m) {
     const bool    batched = flat_batch_3d(*x);
     const int64_t K       = w->ne[0], N = w->ne[1], T = x->ne[1] * x->ne[2];
     if (!k_supported(w->type, K) || x->ne[0] != K || out->ne[0] != N ||
-        out->ne[1] != x->ne[1] || out->ne[2] != x->ne[2] || N < 16 || N % 16 != 0 ||
+        // N need not be a multiple of the 16-column tile: the kernel clamps its weight reads to N-1 and
+        // guards every store with n < p.N, so a ragged last tile computes and is discarded. ZAYA's lm_head
+        // has 262147 outputs, three past the 262144 the q6_K matchers bound themselves to (census gap 6).
+        out->ne[1] != x->ne[1] || out->ne[2] != x->ne[2] || N < 16 ||
         w->nb[1] != ggml_row_size(w->type, K) || w->alias_source.value >= 0 || w->storage_offset % 16 != 0 ||
         x->storage == out->storage || w->storage == out->storage) {
         return false;
@@ -491,8 +494,15 @@ bool is_bias_of(const Value & v, int64_t n) {
 bool match_mm(const DispatchMatchContext & context, DispatchMatch & match) {
     const Graph & graph = context.graph;
     DenseMatMul   m;
-    if (!graph.has_index() || !match_dense(graph, context.root_node, m) ||
-        !(take(m.weight->type, m.T, false) || (m.batched && policy() != 0))) {
+    if (!graph.has_index() || !match_dense(graph, context.root_node, m)) {
+        return false;
+    }
+    // A ragged output (N not a multiple of 16) is outside every Loom matcher's contract, so this tile takes
+    // it at any token count: ZAYA's lm_head has 262147 outputs at 2-4 tokens, where hundreds of nodes would
+    // otherwise run on the CPU for a matvec the 16-column tile runs in the ordinary way (census gap 6).
+    const bool ragged_output = m.N % 16 != 0;
+    if (!(take(m.weight->type, m.T, false) || (m.batched && policy() != 0) ||
+          (ragged_output && policy() != 0))) {
         return false;
     }
     // up to two single-consumer ADDs: a bias row and / or a residual of the output's shape
