@@ -54,14 +54,16 @@ bool hip_set_rows_q8(const HipSetRowsArgs & a, Dispatch & dispatch) {
     }
     if (a.rows == nullptr || a.indices == nullptr || a.cache == nullptr || a.output == nullptr ||
         a.rows->type != GGML_TYPE_F32 || a.output->type != GGML_TYPE_Q8_0 || a.hidden_size % 32 != 0 ||
-        a.hidden_size > (1 << 20) || a.token_count < 1 || a.token_count > (1 << 20) || a.rows_stride < a.hidden_size ||
-        a.rows_stride > (1 << 26)) {
+        (a.indices->type != GGML_TYPE_I64 && a.indices->type != GGML_TYPE_I32) || a.hidden_size > (1 << 20) ||
+        a.token_count < 1 || a.token_count > (1 << 20) || a.rows_stride < a.hidden_size || a.rows_stride > (1 << 26)) {
         return false;
     }
     dispatch.kernel = make_kernel_specialization(hip_kernel_ref("set_rows_q8"));
     dispatch.kernel.integer_parameters.emplace("hidden", a.hidden_size);
     dispatch.kernel.integer_parameters.emplace("n_rows", a.token_count);
     dispatch.kernel.integer_parameters.emplace("rows_stride", a.rows_stride);
+    // llama.cpp's KV cache writes use I64 row indices; test-backend-ops' q8_0 SET_ROWS case uses I32
+    dispatch.kernel.integer_parameters.emplace("idx_bytes", a.indices->type == GGML_TYPE_I64 ? 8 : 4);
     dispatch.bindings.push_back({ a.rows->storage_root, a.rows->storage_offset, a.rows_span_bytes });
     dispatch.bindings.push_back({ a.indices->id, 0, a.indices->byte_count });
     dispatch.bindings.push_back({ a.output->id, 0, a.output->byte_count });
@@ -80,7 +82,7 @@ void register_hip_set_rows_q8_dispatch(DispatchRegistryBuilder &) {
         { { "rows", ResourceAccess::Read },
           { "indices", ResourceAccess::Read },
           { "cache", ResourceAccess::ReadWrite } },
-        { "hidden", "n_rows", "rows_stride" },
+        { "hidden", "n_rows", "rows_stride", "idx_bytes" },
         { "hidden", "n_rows" },
         launch_set_rows_q8,
     });

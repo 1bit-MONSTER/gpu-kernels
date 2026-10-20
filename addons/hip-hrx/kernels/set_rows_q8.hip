@@ -23,9 +23,10 @@
 // (half scale, then 32 int8). A KV write is memory-bound, so no reduction or staging is needed. Block layout
 // and rounding match ggml_quantize_row_q8_0, so the cache reads back exactly as the CPU reference writes it.
 //
-// Bindings: rows (f32, row r at r * rows_stride elements), indices (i64 [n_rows]), cache (q8_0 blocks, 34
-// bytes per 32 elements, written in place).
-// Parameters: hidden (elements per row, a multiple of 32), n_rows, rows_stride (elements between rows).
+// Bindings: rows (f32, row r at r * rows_stride elements), indices (I64 or I32 [n_rows]), cache (q8_0 blocks,
+// 34 bytes per 32 elements, written in place).
+// Parameters: hidden (elements per row, a multiple of 32), n_rows, rows_stride (elements between rows),
+// idx_bytes (8 for the I64 row indices llama.cpp's KV cache uses, 4 for the I32 ones test-backend-ops uses).
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -37,14 +38,15 @@ constexpr uint32_t kBlockBytes = 34u;  // half scale + 32 int8
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(kThreads)
-set_rows_q8(const float * __restrict__ rows, const int64_t * __restrict__ indices, uint8_t * __restrict__ cache,
-            uint32_t hidden, uint32_t n_rows, uint32_t rows_stride) {
+set_rows_q8(const float * __restrict__ rows, const void * __restrict__ indices, uint8_t * __restrict__ cache,
+            uint32_t hidden, uint32_t n_rows, uint32_t rows_stride, uint32_t idx_bytes) {
     const uint32_t blocks = hidden / kBlockElems;
     const uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x; gid < n_rows * blocks; gid += stride) {
         const uint32_t r   = gid / blocks;
         const uint32_t b   = gid % blocks;
         const float *  src = rows + (size_t) r * rows_stride + (size_t) b * kBlockElems;
+        const int64_t  row = idx_bytes == 8u ? ((const int64_t *) indices)[r] : (int64_t) ((const int32_t *) indices)[r];
 
         float amax = 0.0f;
 #pragma unroll
@@ -54,7 +56,7 @@ set_rows_q8(const float * __restrict__ rows, const int64_t * __restrict__ indice
         const float d   = amax / 127.0f;
         const float inv = d > 0.0f ? 1.0f / d : 0.0f;
 
-        uint8_t * dst = cache + ((size_t) indices[r] * blocks + b) * kBlockBytes;
+        uint8_t * dst = cache + ((size_t) row * blocks + b) * kBlockBytes;
         *reinterpret_cast<uint16_t *>(dst) = __half_as_ushort(__float2half_rn(d));
         int8_t * qs = reinterpret_cast<int8_t *>(dst + 2);
 #pragma unroll
