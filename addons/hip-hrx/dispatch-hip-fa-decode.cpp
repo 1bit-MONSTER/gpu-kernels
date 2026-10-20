@@ -61,6 +61,22 @@ const Value * value_of(const Graph & graph, ValueId id) {
     return graph.values().find(id);
 }
 
+// Which of nb[1] and nb[2] strides over KV tokens: llama.cpp's cache view is built [head, n_kv, Hkv] by a
+// permute (nb[1] over tokens) while test-backend-ops' tensors are [head, n_kv, Hkv] laid out token-major
+// inside a head (nb[2] over tokens). Match by dimension size rather than assuming an order: reading the
+// strides swapped gives attention over the wrong cache cells and a garbage answer.
+bool kv_token_axis(const Value & kv, int64_t n_kv, int64_t kv_heads, bool & tokens_are_dim1) {
+    if (kv.ne[1] == n_kv && kv.ne[2] == kv_heads) {
+        tokens_are_dim1 = true;
+        return true;
+    }
+    if (kv.ne[2] == n_kv && kv.ne[1] == kv_heads) {
+        tokens_are_dim1 = false;
+        return true;
+    }
+    return false;
+}
+
 // Below this KV length the Loom decode-split kernel is as fast or faster (in-model profile, Qwen3-0.6B,
 // n_kv 256: Loom 12.2 us, fa_decode_d128 12.5 us); from it the HIP kernel takes over.
 int64_t min_kv() {
@@ -232,8 +248,14 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
     ip.emplace("Hq", Hq);
     ip.emplace("Hkv", Hkv);
     ip.emplace("scale_bits", static_cast<int64_t>(scale_bits));
-    ip.emplace("k_row_stride", static_cast<int64_t>(kv_q8 ? k->nb[1] / 34 * 32 : k->nb[1] / 2));
-    ip.emplace("v_row_stride", static_cast<int64_t>(kv_q8 ? v->nb[1] / 34 * 32 : v->nb[1] / 2));
+    bool k_tokens_dim1 = true, v_tokens_dim1 = true;
+    if (!kv_token_axis(*k, n_kv, Hkv, k_tokens_dim1) || !kv_token_axis(*v, n_kv, Hkv, v_tokens_dim1)) {
+        return false;
+    }
+    const size_t k_tok = k_tokens_dim1 ? k->nb[1] : k->nb[2];
+    const size_t v_tok = v_tokens_dim1 ? v->nb[1] : v->nb[2];
+    ip.emplace("k_row_stride", static_cast<int64_t>(kv_q8 ? k_tok / 34 * 32 : k_tok / 2));
+    ip.emplace("v_row_stride", static_cast<int64_t>(kv_q8 ? v_tok / 34 * 32 : v_tok / 2));
     ip.emplace("C", C);
     ip.emplace("S", S);
     dispatch.bindings.push_back(view(q));
@@ -299,10 +321,14 @@ bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & ma
     ip.emplace("Hkv", Hkv);
     ip.emplace("scale_bits", static_cast<int64_t>(scale_bits));
     ip.emplace("q_row_stride", static_cast<int64_t>(q->nb[1] / sizeof(float)));
-    ip.emplace("k_row_blocks", static_cast<int64_t>(k->nb[1] / 34));
-    ip.emplace("k_head_blocks", static_cast<int64_t>(k->nb[2] / 34));
-    ip.emplace("v_row_blocks", static_cast<int64_t>(v->nb[1] / 34));
-    ip.emplace("v_head_blocks", static_cast<int64_t>(v->nb[2] / 34));
+    bool k_tokens_dim1 = true, v_tokens_dim1 = true;
+    if (!kv_token_axis(*k, n_kv, Hkv, k_tokens_dim1) || !kv_token_axis(*v, n_kv, Hkv, v_tokens_dim1)) {
+        return false;
+    }
+    ip.emplace("k_row_blocks", static_cast<int64_t>((k_tokens_dim1 ? k->nb[1] : k->nb[2]) / 34));
+    ip.emplace("k_head_blocks", static_cast<int64_t>((k_tokens_dim1 ? k->nb[2] : k->nb[1]) / 34));
+    ip.emplace("v_row_blocks", static_cast<int64_t>((v_tokens_dim1 ? v->nb[1] : v->nb[2]) / 34));
+    ip.emplace("v_head_blocks", static_cast<int64_t>((v_tokens_dim1 ? v->nb[2] : v->nb[1]) / 34));
     ip.emplace("mask_row_stride", static_cast<int64_t>(mask->nb[1] / sizeof(uint16_t)));
     dispatch.bindings.push_back(view(q));
     dispatch.bindings.push_back(view(k));
