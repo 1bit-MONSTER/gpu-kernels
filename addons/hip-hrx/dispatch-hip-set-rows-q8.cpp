@@ -47,26 +47,52 @@ bool launch_set_rows_q8(const std::map<std::string, int64_t> & p, HipLaunchGeome
     return true;
 }
 
-bool hip_set_rows_q8(const HipSetRowsArgs & a, Dispatch & dispatch) {
+bool hip_set_rows_q8(const HipSetRowsArgs & a, DispatchMatch & match) {
     const char * env = std::getenv("GGML_HRX_HIP_SET_ROWS");
     if (!g_registered || (env != nullptr && std::atoi(env) == 0)) {
         return false;
     }
     if (a.rows == nullptr || a.indices == nullptr || a.cache == nullptr || a.output == nullptr ||
-        a.rows->type != GGML_TYPE_F32 || a.output->type != GGML_TYPE_Q8_0 || a.hidden_size % 32 != 0 ||
-        (a.indices->type != GGML_TYPE_I64 && a.indices->type != GGML_TYPE_I32) || a.hidden_size > (1 << 20) ||
-        a.token_count < 1 || a.token_count > (1 << 20) || a.rows_stride < a.hidden_size || a.rows_stride > (1 << 26)) {
+        a.rows->type != GGML_TYPE_F32 || a.output->type != GGML_TYPE_Q8_0 ||
+        (a.indices->type != GGML_TYPE_I64 && a.indices->type != GGML_TYPE_I32) || a.hidden_size % 32 != 0 ||
+        a.hidden_size > (1 << 20) || a.token_count < 1 || a.token_count > (1 << 20) || a.rows_stride < a.hidden_size ||
+        a.rows_stride > (1 << 26)) {
         return false;
     }
-    dispatch.kernel = make_kernel_specialization(hip_kernel_ref("set_rows_q8"));
-    dispatch.kernel.integer_parameters.emplace("hidden", a.hidden_size);
-    dispatch.kernel.integer_parameters.emplace("n_rows", a.token_count);
-    dispatch.kernel.integer_parameters.emplace("rows_stride", a.rows_stride);
-    // llama.cpp's KV cache writes use I64 row indices; test-backend-ops' q8_0 SET_ROWS case uses I32
-    dispatch.kernel.integer_parameters.emplace("idx_bytes", a.indices->type == GGML_TYPE_I64 ? 8 : 4);
-    dispatch.bindings.push_back({ a.rows->storage_root, a.rows->storage_offset, a.rows_span_bytes });
-    dispatch.bindings.push_back({ a.indices->id, 0, a.indices->byte_count });
-    dispatch.bindings.push_back({ a.output->id, 0, a.output->byte_count });
+    const Value & rows     = *a.rows;
+    const Value & indices  = *a.indices;
+    const Value & output   = *a.output;
+    const int64_t idx_size = indices.type == GGML_TYPE_I64 ? 8 : 4;
+    const size_t  row_bytes   = static_cast<size_t>(a.hidden_size) / 32u * 34u;   // one q8_0 cache row
+    const size_t  slice_rows  = static_cast<size_t>(a.token_count) * static_cast<size_t>(a.rows_stride) * sizeof(float);
+    const size_t  slice_idx   = static_cast<size_t>(a.token_count) * static_cast<size_t>(idx_size);
+    const size_t  slice_cache = static_cast<size_t>(a.cache_row_count) * row_bytes;
+    // One dispatch per (dim 2, dim 3) slice: llama.cpp writes a 2-D KV cache (one slice), test-backend-ops'
+    // cases are 4-D. A slice's rows start at its own base and its indices index its own cache slice.
+    const int64_t slices = rows.ne[2] * rows.ne[3];
+    if (slices < 1 || slices > 64 || indices.ne[2] != rows.ne[2] || indices.ne[3] != rows.ne[3] ||
+        output.ne[2] != rows.ne[2] || output.ne[3] != rows.ne[3] || output.ne[1] != a.cache_row_count) {
+        return false;
+    }
+    for (int64_t i2 = 0; i2 < rows.ne[2]; ++i2) {
+        for (int64_t i3 = 0; i3 < rows.ne[3]; ++i3) {
+            const size_t off = static_cast<size_t>(i2) * rows.nb[2] + static_cast<size_t>(i3) * rows.nb[3];
+            const size_t off_idx =
+                static_cast<size_t>(i2) * indices.nb[2] + static_cast<size_t>(i3) * indices.nb[3];
+            const size_t off_out =
+                static_cast<size_t>(i2) * output.nb[2] + static_cast<size_t>(i3) * output.nb[3];
+            Dispatch dispatch;
+            dispatch.kernel = make_kernel_specialization(hip_kernel_ref("set_rows_q8"));
+            dispatch.kernel.integer_parameters.emplace("hidden", a.hidden_size);
+            dispatch.kernel.integer_parameters.emplace("n_rows", a.token_count);
+            dispatch.kernel.integer_parameters.emplace("rows_stride", a.rows_stride);
+            dispatch.kernel.integer_parameters.emplace("idx_bytes", idx_size);
+            dispatch.bindings.push_back({ rows.storage_root, rows.storage_offset + off, slice_rows });
+            dispatch.bindings.push_back({ indices.id, off_idx, slice_idx });
+            dispatch.bindings.push_back({ output.id, off_out, slice_cache });
+            match.dispatches.push_back(std::move(dispatch));
+        }
+    }
     return true;
 }
 
