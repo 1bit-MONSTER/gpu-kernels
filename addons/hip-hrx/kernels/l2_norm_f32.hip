@@ -15,8 +15,15 @@
 // wave reduction of the sum of squares, then a second pass that scales and stores. Rows longer than 128
 // elements loop; nothing is staged in LDS.
 //
+// The rows are the (ne1, ne2, ne3) grid of a possibly strided tensor: row index r is (i1, i2, i3) and its
+// first element sits at i1*nb1 + i2*nb2 + i3*nb3 elements into the side's binding. That is what a
+// ggml_view_4d gives the model - Qwen3.8-27B --mtp --spec-draft-n-max 7 normalizes the q/k views
+// [128, 16, 2, 1] of one conv output, where the token step (nb2) is the whole conv width, not nb1*ne1
+// (2026-10-21) - and it is also what test-backend-ops' offset-view cases build.
+//
 // Bindings: x (f32 rows of `hidden`), y (f32 rows of `hidden`).
-// Parameters: hidden, rows, x_row_stride and y_row_stride (elements per row), eps (f32 bits).
+// Parameters: hidden, rows, ne1, ne2, x_nb1..3 and y_nb1..3 (element strides, each a multiple of 4 so a row
+// starts 16-byte aligned), eps (f32 bits).
 // Grid: ceil(rows / 8) workgroups of 256 threads (8 waves).
 
 #include <hip/hip_runtime.h>
@@ -28,17 +35,28 @@ constexpr uint32_t kUnroll  = 4;   // floats per lane per pass
 constexpr uint32_t kPass    = 32 * kUnroll;
 }  // namespace
 
+// First element of row `row`, walking the (ne1, ne2, ne3) grid with the side's own strides.
+__device__ __forceinline__ size_t row_offset(uint32_t row, uint32_t ne1, uint32_t ne2, uint32_t s1, uint32_t s2,
+                                            uint32_t s3) {
+    const uint32_t i1 = row % ne1;
+    const uint32_t r  = row / ne1;
+    const uint32_t i2 = r % ne2;
+    const uint32_t i3 = r / ne2;
+    return (size_t) i1 * s1 + (size_t) i2 * s2 + (size_t) i3 * s3;
+}
+
 extern "C" __global__ void __launch_bounds__(kThreads)
-l2_norm_f32(const float * __restrict__ x, float * __restrict__ y, uint32_t hidden, uint32_t rows,
-            uint32_t x_row_stride, uint32_t y_row_stride, uint32_t eps_bits) {
+l2_norm_f32(const float * __restrict__ x, float * __restrict__ y, uint32_t hidden, uint32_t rows, uint32_t ne1,
+            uint32_t ne2, uint32_t x_nb1, uint32_t x_nb2, uint32_t x_nb3, uint32_t y_nb1, uint32_t y_nb2,
+            uint32_t y_nb3, uint32_t eps_bits) {
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row  = blockIdx.x * kWaves + wave;
     if (row >= rows) {
         return;
     }
-    const float * px = x + (size_t) row * x_row_stride;
-    float *       py = y + (size_t) row * y_row_stride;
+    const float * px = x + row_offset(row, ne1, ne2, x_nb1, x_nb2, x_nb3);
+    float *       py = y + row_offset(row, ne1, ne2, y_nb1, y_nb2, y_nb3);
 
     float sum = 0.0f;
     for (uint32_t c = lane * kUnroll; c < hidden; c += kPass) {
