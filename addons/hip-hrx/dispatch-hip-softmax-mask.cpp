@@ -13,8 +13,13 @@
 // input, this one needs two), but the order keeps the masked form ahead of any future single-input match.
 // GGML_HRX_DISABLE_DISPATCH=hip.softmax_mask_f32 turns it off.
 //
-// Admitted: x/out f32 and the same shape, mask f32 broadcastable on dims 2 and 3 (extent 1 => zero stride),
-// every row packed in whole floats, scale finite, max_bias 0 (ALiBi is a different op form), ne0 <= 8192.
+// Admitted: x/out f32 and the same shape with rows packed across dims 1-3 (the kernel flattens them), a mask
+// (src[1]) f32 with x's ne0 and ne1 and broadcastable on dims 2 and 3 (extent 1 => zero stride), every row in
+// whole floats, scale finite and nonzero, max_bias >= 0 (the kernel applies the ALiBi slopes), ne0 <= 8192.
+//
+// Declined: attention sinks (src[2]); the kernel has no sink term. The graph drops null sources from
+// node->inputs, so a softmax with sinks and no mask also has two inputs, the second being the sinks vector:
+// claiming it computed a wrong softmax (engine #481 hw-gate, SOFT_MAX mask=0 sinks=1, 17 cases).
 
 #include "hip-hrx-addon.h"
 
@@ -65,6 +70,21 @@ bool match_softmax_mask(const DispatchMatchContext & context, DispatchMatch & ma
         x->nb[0] != sizeof(float) || out->nb[0] != sizeof(float) || mask->nb[0] != sizeof(float) ||
         x->storage == out->storage) {
         return false;
+    }
+    // inputs[1] must be the mask (src[1]), and there must be no sinks (src[2]): see the header
+    const ggml_tensor * t = out->tensor;
+    if (t == nullptr || t->src[1] == nullptr || t->src[2] != nullptr || mask->ne[0] != x->ne[0] ||
+        mask->ne[1] != x->ne[1]) {
+        return false;
+    }
+    // the kernel addresses x and y as row * row_stride over the flattened (i1, i2, i3)
+    size_t x_packed = x->nb[1], y_packed = out->nb[1];
+    for (int dim = 2; dim < GGML_MAX_DIMS; ++dim) {
+        x_packed *= static_cast<size_t>(x->ne[dim - 1]);
+        y_packed *= static_cast<size_t>(out->ne[dim - 1]);
+        if ((x->ne[dim] > 1 && x->nb[dim] != x_packed) || (out->ne[dim] > 1 && out->nb[dim] != y_packed)) {
+            return false;
+        }
     }
     for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
         if (x->ne[dim] != out->ne[dim] || (mask->ne[dim] != 1 && mask->ne[dim] != x->ne[dim]) ||
