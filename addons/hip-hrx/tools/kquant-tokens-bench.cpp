@@ -1,0 +1,430 @@
+// Copyright 2026 bong-water-water-bong. All rights reserved.
+// Proprietary and confidential. Distributed only as compiled binaries under the
+// 1bit Binary License (LICENSE-BINARY).
+
+// ggml-hrx-kquant-tokens-bench: standalone check + timing of kernels/kquant_tokens_q8.hip on real GGUF
+// tensors, dispatched through HRX (no HIP runtime).
+//
+//   ggml-hrx-kquant-tokens-bench MODEL.gguf mm ROLE TYPE|- T [layers=4] [iters=200] [symbol|-] [add=1]
+//   ggml-hrx-kquant-tokens-bench MODEL.gguf swiglu GATE_TYPE,UP_TYPE|- T [layers=4] [iters=200] [symbol|-]
+//
+// mm: the first `layers` blocks whose blk.N.ROLE.weight has type TYPE (or block 0's type); swiglu: blocks
+// whose ffn_gate/ffn_up pair has those types. Checks layer 0 for every token against a CPU reference
+// (ggml's dequantizer x the dequantized q8_1 activation, in double, with the q8_1 s term the kernel uses
+// for the Q4_K/Q5_K mins) and against the f32 activation, then times `iters` back-to-back dispatches
+// cycling over the layers. Run with HRX_PROFILE_MODE=dispatch HRX_PROFILE_FILE=x.prof for device times.
+
+#include "ggml.h"
+#include "gguf.h"
+#include "hip/hip-code-objects.h"
+#include "hrx_runtime.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#define CHECK(expr)                                                                 \
+    do {                                                                            \
+        hrx_status_t _s = (expr);                                                   \
+        if (!hrx_status_is_ok(_s)) {                                                \
+            char * _m = nullptr;                                                    \
+            size_t _n = 0;                                                          \
+            hrx_status_to_string(_s, &_m, &_n);                                     \
+            std::fprintf(stderr, "FAIL %s: %.*s\n", #expr, (int) _n, _m ? _m : ""); \
+            std::exit(1);                                                           \
+        }                                                                           \
+    } while (0)
+
+namespace {
+
+struct Tensor {
+    std::string          name;
+    ggml_type            type = GGML_TYPE_COUNT;
+    int64_t              ne0 = 0, ne1 = 0;
+    std::vector<uint8_t> bytes;
+};
+
+bool read_tensor(gguf_context * g, ggml_context * meta, FILE * f, const std::string & name, Tensor & t) {
+    const int64_t id = gguf_find_tensor(g, name.c_str());
+    if (id < 0) {
+        return false;
+    }
+    const ggml_tensor * mt = ggml_get_tensor(meta, name.c_str());
+    t.name = name;
+    t.type = gguf_get_tensor_type(g, id);
+    t.ne0  = mt->ne[0];
+    t.ne1  = mt->ne[1];
+    t.bytes.resize(gguf_get_tensor_size(g, id));
+    const size_t off = gguf_get_data_offset(g) + gguf_get_tensor_offset(g, id);
+    return std::fseek(f, (long) off, SEEK_SET) == 0 && std::fread(t.bytes.data(), 1, t.bytes.size(), f) == t.bytes.size();
+}
+
+// block_q8_1_x4: per 128 values, halves d0 s0 d1 s1 d2 s2 d3 s3, then 128 int8.
+std::vector<uint8_t> quantize_q8_1_x4(const float * x, size_t k, std::vector<float> & dequant, std::vector<double> & sdelta) {
+    std::vector<uint8_t> q((k / 128) * 144);
+    dequant.resize(k);
+    sdelta.resize(k / 32);
+    for (size_t blk = 0; blk < k / 32; ++blk) {
+        float amax = 0;
+        for (int i = 0; i < 32; ++i) {
+            amax = std::fmax(amax, std::fabs(x[blk * 32 + i]));
+        }
+        const float d   = amax / 127.0f;
+        const float inv = d != 0 ? 1.0f / d : 0.0f;
+        uint8_t *   grp = q.data() + (blk / 4) * 144;
+        float       sum = 0;
+        for (int i = 0; i < 32; ++i) {
+            const float v                = std::round(x[blk * 32 + i] * inv);
+            grp[16 + 32 * (blk % 4) + i] = (uint8_t) (int8_t) v;
+            sum                         += v;
+        }
+        const ggml_fp16_t dh = ggml_fp32_to_fp16(d);
+        const ggml_fp16_t sh = ggml_fp32_to_fp16(sum * d);
+        std::memcpy(grp + 4 * (blk % 4), &dh, 2);
+        std::memcpy(grp + 4 * (blk % 4) + 2, &sh, 2);
+        const float dd = ggml_fp16_to_fp32(dh);
+        double      sx = 0;
+        for (int i = 0; i < 32; ++i) {
+            dequant[blk * 32 + i] = dd * (float) (int8_t) grp[16 + 32 * (blk % 4) + i];
+            sx                   += dequant[blk * 32 + i];
+        }
+        sdelta[blk] = ggml_fp16_to_fp32(sh) - sx;
+    }
+    return q;
+}
+
+hrx_buffer_t device_buffer(hrx_device_t device, size_t size) {
+    hrx_buffer_params_t params = { HRX_MEMORY_TYPE_DEVICE_LOCAL, HRX_MEMORY_ACCESS_ALL, HRX_BUFFER_USAGE_DEFAULT, 0 };
+    hrx_buffer_t        b      = nullptr;
+    CHECK(hrx_allocator_allocate_buffer(hrx_device_allocator(device), params, size, &b));
+    return b;
+}
+
+const char * fmt_name(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_Q4_K: return "q4k";
+        case GGML_TYPE_Q5_K: return "q5k";
+        case GGML_TYPE_Q6_K: return "q6k";
+        case GGML_TYPE_IQ4_XS: return "iq4xs";
+        case GGML_TYPE_IQ4_NL: return "iq4nl";
+        case GGML_TYPE_Q3_K: return "q3k";
+        default: return nullptr;
+    }
+}
+
+// One row dotted with the dequantized q8 activation, plus the Q4_K/Q5_K min term taken from the q8_1 s
+// value the way the kernel does: sum(w * xq) + sum_blocks(minval * (s - sum(xq))), where minval is the
+// dequantizer's value for a code of zero.
+struct RowRef {
+    const ggml_type_traits * tr;
+    ggml_type                type;
+    int64_t                  k;
+    std::vector<float>       w, wz;
+    std::vector<uint8_t>     zrow;
+    void dot(const uint8_t * row, size_t row_bytes, const std::vector<std::vector<float>> & xq,
+             const std::vector<std::vector<double>> & sd, const std::vector<std::vector<float>> & x,
+             std::vector<double> & out_q, std::vector<double> & out_f) {
+        w.resize(k);
+        tr->to_float(row, w.data(), k);
+        const bool asym = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K;
+        if (asym) {
+            const size_t block = ggml_type_size(type);
+            zrow.assign(row, row + row_bytes);
+            for (int64_t b = 0; b < k / 256; ++b) {
+                std::memset(zrow.data() + b * block + 16, 0, block - 16);
+            }
+            wz.resize(k);
+            tr->to_float(zrow.data(), wz.data(), k);
+        }
+        for (size_t t = 0; t < xq.size(); ++t) {
+            double q = 0, f = 0;
+            for (int64_t i = 0; i < k; ++i) {
+                q += (double) w[i] * xq[t][i];
+                f += (double) w[i] * x[t][i];
+            }
+            if (asym) {
+                for (int64_t blk = 0; blk < k / 32; ++blk) {
+                    q += (double) wz[blk * 32] * sd[t][blk];
+                }
+            }
+            out_q[t] = q;
+            out_f[t] = f;
+        }
+    }
+};
+
+}  // namespace
+
+int main(int argc, char ** argv) {
+    if (argc < 5) {
+        std::fprintf(stderr,
+                     "usage: %s MODEL.gguf mm ROLE TYPE|- T [layers] [iters] [symbol|-] [add]\n"
+                     "       %s MODEL.gguf swiglu GATE,UP|- T [layers] [iters] [symbol|-]\n",
+                     argv[0], argv[0]);
+        return 2;
+    }
+    const std::string mode = argv[2];
+    const bool        mm   = mode == "mm";
+    int               a    = 3;
+    const std::string role = mm ? argv[a++] : "";
+    const std::string want_arg = argv[a++];
+    const uint32_t    T        = (uint32_t) std::atoi(argv[a++]);
+    const int         layers   = argc > a ? std::atoi(argv[a]) : 4;
+    const int         iters    = argc > a + 1 ? std::atoi(argv[a + 1]) : 200;
+    const char *      sym_arg  = argc > a + 2 && std::strcmp(argv[a + 2], "-") != 0 ? argv[a + 2] : nullptr;
+    const bool        add      = mm && (argc > a + 3 ? std::atoi(argv[a + 3]) != 0 : true);
+    if (T < 1 || T > 8) {
+        std::fprintf(stderr, "T must be 1..8\n");
+        return 2;
+    }
+
+    ggml_context *   meta = nullptr;
+    gguf_init_params gp   = { true, &meta };
+    gguf_context *   g    = gguf_init_from_file(argv[1], gp);
+    FILE *           f    = std::fopen(argv[1], "rb");
+    if (g == nullptr || f == nullptr) {
+        std::fprintf(stderr, "cannot open %s\n", argv[1]);
+        return 1;
+    }
+    // ggml type names are lower case ("q5_K" keeps its capital K): compare case-insensitively
+    auto lower = [](std::string v) {
+        for (char & c : v) {
+            c = (char) std::tolower((unsigned char) c);
+        }
+        return v;
+    };
+    std::string         want = want_arg == "-" ? "" : lower(want_arg);
+    std::vector<Tensor> w0, w1;
+    for (int l = 0; l < 256 && (int) w0.size() < layers; ++l) {
+        Tensor t0, t1;
+        const std::string blk = "blk." + std::to_string(l) + ".";
+        if (mm) {
+            if (!read_tensor(g, meta, f, blk + role + ".weight", t0)) {
+                continue;
+            }
+            const std::string ty = lower(ggml_type_name(t0.type));
+            if (want.empty() && fmt_name(t0.type)) {
+                want = ty;
+            }
+            if (ty != want) {
+                continue;
+            }
+            w0.push_back(std::move(t0));
+        } else {
+            if (!read_tensor(g, meta, f, blk + "ffn_gate.weight", t0) || !read_tensor(g, meta, f, blk + "ffn_up.weight", t1)) {
+                continue;
+            }
+            const std::string pair = lower(std::string(ggml_type_name(t0.type)) + "," + ggml_type_name(t1.type));
+            if (want.empty() && fmt_name(t0.type) && fmt_name(t1.type)) {
+                want = pair;
+            }
+            if (pair != want) {
+                continue;
+            }
+            w0.push_back(std::move(t0));
+            w1.push_back(std::move(t1));
+        }
+    }
+    std::fclose(f);
+    if (w0.empty() || !fmt_name(w0[0].type) || (!mm && !fmt_name(w1[0].type))) {
+        std::fprintf(stderr, "no %s tensors of type %s\n", mm ? role.c_str() : "gate/up", want.c_str());
+        return 1;
+    }
+    const int     layer_count = (int) w0.size();
+    const int64_t K = w0[0].ne0, N = w0[0].ne1;
+    std::string   symbol = sym_arg ? sym_arg :
+                           mm ? std::string("kqt_mm_") + fmt_name(w0[0].type) :
+                                std::string("kqt_swiglu_") + fmt_name(w0[0].type) + "_" + fmt_name(w1[0].type);
+    // rows per workgroup from a sweep variant's name (_r<RPW>w<WAVES>u<U>), else the production geometry
+    uint32_t rpw = 2, waves = 8;
+    if (!mm) {
+        rpw = 1;
+    }
+    if (const char * r = std::strstr(symbol.c_str(), "_r")) {
+        if (std::sscanf(r, "_r%uw%u", &rpw, &waves) != 2) {
+            rpw = 2, waves = 8;
+        }
+    }
+    const uint32_t rows_wg = rpw * waves;
+    std::printf("%s %s K=%lld N=%lld T=%u layers=%d %s, %u rows x %u waves, weight MB/layer %.2f\n", mm ? role.c_str() : "ffn_gate/up",
+                want.c_str(), (long long) K, (long long) N, T, layer_count, symbol.c_str(), rpw, waves,
+                (w0[0].bytes.size() + (mm ? 0 : w1[0].bytes.size())) / 1e6);
+    if (K % 256 != 0 || N % rows_wg != 0) {
+        std::fprintf(stderr, "shape not supported (K %% 256, N %% %u)\n", rows_wg);
+        return 1;
+    }
+
+    std::mt19937                    rng(1);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<std::vector<float>>  x(T), xq(T);
+    std::vector<std::vector<double>> sd(T);
+    std::vector<uint8_t>             act;
+    for (uint32_t t = 0; t < T; ++t) {
+        x[t].resize(K);
+        for (auto & v : x[t]) {
+            v = nd(rng);
+        }
+        for (int i = 0; i < 8; ++i) {
+            x[t][rng() % K] *= 12.0f;
+        }
+        std::vector<uint8_t> q = quantize_q8_1_x4(x[t].data(), K, xq[t], sd[t]);
+        act.insert(act.end(), q.begin(), q.end());
+    }
+    std::vector<float> addend((size_t) T * N);
+    for (auto & v : addend) {
+        v = nd(rng);
+    }
+
+    CHECK(hrx_gpu_initialize(0));
+    hrx_device_t device = nullptr;
+    CHECK(hrx_gpu_device_get(0, &device));
+    char arch[64] = {};
+    CHECK(hrx_device_get_property(device, HRX_DEVICE_PROPERTY_ARCHITECTURE, arch, sizeof(arch)));
+    size_t       co_size = 0;
+    const char * co_name = std::getenv("KQT_CODE_OBJECT");
+    const void * co      = nullptr;
+    std::vector<char> co_file;
+    if (co_name != nullptr) {  // a code object built by hand (geometry sweeps)
+        FILE * cf = std::fopen(co_name, "rb");
+        if (cf == nullptr) {
+            std::fprintf(stderr, "cannot open %s\n", co_name);
+            return 1;
+        }
+        std::fseek(cf, 0, SEEK_END);
+        co_file.resize(std::ftell(cf));
+        std::fseek(cf, 0, SEEK_SET);
+        if (std::fread(co_file.data(), 1, co_file.size(), cf) != co_file.size()) {
+            return 1;
+        }
+        std::fclose(cf);
+        co      = co_file.data();
+        co_size = co_file.size();
+    } else {
+        co = ggml::hrx::hip_code_object_data("kquant_tokens_q8", arch, &co_size);
+    }
+    if (co == nullptr) {
+        std::fprintf(stderr, "no kquant_tokens_q8 code object for %s\n", arch);
+        return 1;
+    }
+    hrx_executable_t exe = nullptr;
+    CHECK(hrx_executable_load_data(device, co, co_size, "amdgpu", arch, &exe));
+    uint32_t fn = 0;
+    CHECK(hrx_executable_lookup_export_by_name(exe, symbol.c_str(), &fn));
+    hrx_stream_t stream = nullptr;
+    CHECK(hrx_stream_create(device, 0, &stream));
+
+    std::vector<hrx_buffer_t> b0(layer_count), b1(layer_count);
+    for (int l = 0; l < layer_count; ++l) {
+        b0[l] = device_buffer(device, w0[l].bytes.size());
+        CHECK(hrx_synchronous_h2d(device, w0[l].bytes.data(), b0[l], 0, w0[l].bytes.size()));
+        if (!mm) {
+            b1[l] = device_buffer(device, w1[l].bytes.size());
+            CHECK(hrx_synchronous_h2d(device, w1[l].bytes.data(), b1[l], 0, w1[l].bytes.size()));
+        }
+    }
+    hrx_buffer_t ab = device_buffer(device, act.size());
+    CHECK(hrx_synchronous_h2d(device, act.data(), ab, 0, act.size()));
+    const size_t out_bytes = (size_t) T * N * sizeof(float);
+    hrx_buffer_t eb        = device_buffer(device, out_bytes);
+    CHECK(hrx_synchronous_h2d(device, addend.data(), eb, 0, out_bytes));
+    hrx_buffer_t ob = device_buffer(device, out_bytes);
+
+    struct {
+        uint32_t k, n, t, has_add;
+    } constants = { (uint32_t) K, (uint32_t) N, T, add ? 1u : 0u };
+    const hrx_dispatch_config_t config = { { (uint32_t) (N / rows_wg), 1, 1 }, { 32u * waves, 1, 1 }, 32 };
+    auto dispatch = [&](int l) {
+        if (mm) {
+            hrx_buffer_ref_t refs[4] = {
+                { ab, 0, act.size() }, { b0[l], 0, w0[l].bytes.size() }, { eb, 0, out_bytes }, { ob, 0, out_bytes },
+            };
+            CHECK(hrx_stream_dispatch(stream, exe, fn, &config, &constants, sizeof(constants), refs, 4, 0));
+        } else {
+            hrx_buffer_ref_t refs[4] = {
+                { ab, 0, act.size() }, { b0[l], 0, w0[l].bytes.size() }, { b1[l], 0, w1[l].bytes.size() }, { ob, 0, out_bytes },
+            };
+            CHECK(hrx_stream_dispatch(stream, exe, fn, &config, &constants, 3 * sizeof(uint32_t), refs, 4, 0));
+        }
+    };
+
+    dispatch(0);
+    CHECK(hrx_stream_synchronize(stream));
+    std::vector<float> y((size_t) T * N);
+    CHECK(hrx_synchronous_d2h(device, ob, 0, y.data(), out_bytes));
+
+    RowRef r0{ ggml_get_type_traits(w0[0].type), w0[0].type, K, {}, {}, {} };
+    RowRef r1{ mm ? nullptr : ggml_get_type_traits(w1[0].type), mm ? GGML_TYPE_COUNT : w1[0].type, K, {}, {}, {} };
+    const size_t rb0 = w0[0].bytes.size() / N, rb1 = mm ? 0 : w1[0].bytes.size() / N;
+    std::vector<double> gq(T), gf(T), uq(T), uf(T);
+    double err2 = 0, ref2 = 0, err2_f = 0, ref2_f = 0, ref_max = 0, max_abs = 0;
+    std::vector<double> ref((size_t) T * N), ref32((size_t) T * N);
+    for (int64_t r = 0; r < N; ++r) {
+        r0.dot(w0[0].bytes.data() + r * rb0, rb0, xq, sd, x, gq, gf);
+        if (!mm) {
+            r1.dot(w1[0].bytes.data() + r * rb1, rb1, xq, sd, x, uq, uf);
+        }
+        for (uint32_t t = 0; t < T; ++t) {
+            const size_t i = (size_t) t * N + r;
+            if (mm) {
+                ref[i]   = gq[t] + (add ? addend[i] : 0.0);
+                ref32[i] = gf[t] + (add ? addend[i] : 0.0);
+            } else {
+                ref[i]   = gq[t] / (1.0 + std::exp(-gq[t])) * uq[t];
+                ref32[i] = gf[t] / (1.0 + std::exp(-gf[t])) * uf[t];
+            }
+            ref_max = std::fmax(ref_max, std::fabs(ref[i]));
+        }
+    }
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double e = y[i] - ref[i];
+        err2          += e * e;
+        ref2          += ref[i] * ref[i];
+        err2_f        += (y[i] - ref32[i]) * (y[i] - ref32[i]);
+        ref2_f        += ref32[i] * ref32[i];
+        max_abs        = std::fmax(max_abs, std::fabs(e));
+    }
+    const double nmse = err2 / ref2, nmse_f = err2_f / ref2_f, max_rel = max_abs / ref_max;
+    std::printf("check layer0 (%u tokens): NMSE vs q8-activation reference %.3g (max |err|/max|ref| %.3g), NMSE vs f32 "
+                "activation %.3g\n",
+                T, nmse, max_rel, nmse_f);
+    const bool pass = nmse < 1e-10 && max_rel < 2e-5 && nmse_f < 5e-4;
+
+    for (int i = 0; i < 20; ++i) {
+        dispatch(i % layer_count);
+    }
+    CHECK(hrx_stream_synchronize(stream));
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) {
+        dispatch(i % layer_count);
+    }
+    CHECK(hrx_stream_synchronize(stream));
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
+    const double mb = w0[0].bytes.size() + (mm ? 0 : w1[0].bytes.size());
+    std::printf("timing: %.2f us/dispatch wall (back-to-back, %d iters over %d layers), %.1f GB/s of weights\n", us,
+                iters, layer_count, mb / (us * 1e3));
+
+    for (int l = 0; l < layer_count; ++l) {
+        hrx_buffer_release(b0[l]);
+        if (!mm) {
+            hrx_buffer_release(b1[l]);
+        }
+    }
+    hrx_buffer_release(ab);
+    hrx_buffer_release(eb);
+    hrx_buffer_release(ob);
+    hrx_stream_release(stream);
+    hrx_executable_release(exe);
+    CHECK(hrx_gpu_shutdown());
+    gguf_free(g);
+    ggml_free(meta);
+    std::printf("%s\n", pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
