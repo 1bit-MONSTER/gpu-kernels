@@ -13,6 +13,12 @@ Third-party-derived code in this directory
   MIT License, Copyright (c) 2023-2026 The ggml authors. The table is part of the GGUF IQ3_S
   format definition; the kernel code around it is our own.
 
+- kernels/moe_decode_mmid.hip, table md_iq3s_grid: the same 512-entry IQ3_S grid, copied from
+  kernels/hrx_dense_prefill.hip (dp_iq3s_grid, above). Same source, license and copyright line.
+
+- kernels/hrx_prefill_gemm.hip, table pg_iq3s_grid: the same 512-entry IQ3_S grid, copied from
+  kernels/hrx_dense_prefill.hip (dp_iq3s_grid, above). Same source, license and copyright line.
+
 Every other kernel, matcher and tool here is our own work.
 
 When code derived from a third-party project is added (for example MIT-licensed GSQHalo

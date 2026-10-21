@@ -3,7 +3,7 @@
 // 1bit Binary License (LICENSE-BINARY).
 
 // Decode MUL_MAT_ID (1..4 tokens) on HIP kernels (kernels/moe_decode_mmid.hip), native GGUF
-// Q4_K / Q6_K / Q8_0 / MXFP4 expert weights:
+// Q4_K / Q5_K / Q5_1 / Q6_K / Q8_0 / MXFP4 / IQ4_NL / IQ3_S expert weights:
 //   hip.moe_decode.swiglu  gate MUL_MAT_ID + up MUL_MAT_ID + GLU(swiglu) -> one dispatch
 //   hip.moe_decode.mmid    a single MUL_MAT_ID
 // Both read the route ids directly (no routing tables). Priorities sit above the Loom decode /
@@ -43,6 +43,8 @@ constexpr FormatKernels kFormats[] = {
     { CommonMulMatWeightFormat::MXFP4, "moe_decode_mmid_mxfp4", "moe_decode_swiglu_mxfp4", 4, 32 },
     { CommonMulMatWeightFormat::Q5_1, "moe_decode_mmid_q5_1", "moe_decode_swiglu_q5_1", 4, 32 },
     { CommonMulMatWeightFormat::Q5K, "moe_decode_mmid_q5_k", "moe_decode_swiglu_q5_k", 2, 256 },
+    { CommonMulMatWeightFormat::IQ4_NL, "moe_decode_mmid_iq4_nl", "moe_decode_swiglu_iq4_nl", 4, 32 },
+    { CommonMulMatWeightFormat::IQ3_S, "moe_decode_mmid_iq3_s", "moe_decode_swiglu_iq3_s", 2, 256 },
 };
 
 const FormatKernels * find_format(CommonMulMatWeightFormat format) {

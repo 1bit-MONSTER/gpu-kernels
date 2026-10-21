@@ -4,8 +4,10 @@
 
 // Matchers for the prompt-batch GEMMs in kernels/hrx_prefill_gemm.hip:
 //
-//   hip.mul_mat_id_prefill          MUL_MAT_ID, Q4_K / Q6_K / MXFP4 / Q8_0 experts, >= 32 tokens
-//   hip.mul_mat_id_swiglu_prefill   MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU swiglu, Q4_K, >= 32 tokens
+//   hip.mul_mat_id_prefill          MUL_MAT_ID, Q4_K / Q5_K / Q5_1 / Q6_K / MXFP4 / Q8_0 experts, >= 32 tokens;
+//                                   IQ4_NL / IQ3_S experts, >= 5 tokens
+//   hip.mul_mat_id_swiglu_prefill   MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU swiglu, Q4_K / Q5_K (>= 32 tokens),
+//                                   IQ3_S (>= 5 tokens)
 //   hip.mul_mat_batched_q8_0        MUL_MAT with 3-D Q8_0 weights (MLA k_b / v_b), strided f32 input
 //   hip.mul_mat_q8_0_prefill        MUL_MAT with 2-D Q8_0 weights, >= 32 tokens, plus up to two following ADDs
 //                                   (a [N] bias and / or a residual shaped like the output)
@@ -35,6 +37,14 @@ constexpr const char * kCodeObject = "hrx_prefill_gemm";
 
 // Smallest prompt batch the MUL_MAT_ID matchers take; smaller batches stay on the decode paths.
 constexpr int64_t kMinPrefillTokens = 32;
+// IQ3_S / IQ4_NL experts have no other fast path above the decode kernels' 4 tokens: the Loom WMMA
+// MUL_MAT_ID took 5.4 ms per IQ3_S gate/up dispatch on Qwen3.8-Flash-Next (HRX profile, 2026-10-21),
+// so these take every batch from 5 tokens.
+constexpr int64_t kMinPrefillTokensIQ = 5;
+
+int64_t min_prefill_tokens(ggml_type type) {
+    return type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL ? kMinPrefillTokensIQ : kMinPrefillTokens;
+}
 
 const std::vector<const char *> & launch_parameter_names() {
     static const std::vector<const char *> names = { "K",        "N",        "T",        "R",        "in_route_count",
@@ -77,6 +87,9 @@ const PrefillKernel kSwigluQ4K  = { "hrx_prefill_mmid_swiglu_q4_k_m64_w4", launc
 const PrefillKernel kMmidQ5_1   = { "hrx_prefill_mmid_q5_1_m64_w4", launch_prefill<128, 0, 128>, false, true };
 const PrefillKernel kMmidQ5K    = { "hrx_prefill_mmid_q5_k_m64_w4", launch_prefill<128, 0, 128>, false, true };
 const PrefillKernel kSwigluQ5K  = { "hrx_prefill_mmid_swiglu_q5_k_m64_w4", launch_prefill<64, 0, 128>, true, true };
+const PrefillKernel kMmidIQ4NL  = { "hrx_prefill_mmid_iq4_nl_m64_w4", launch_prefill<128, 0, 128>, false, true };
+const PrefillKernel kMmidIQ3S   = { "hrx_prefill_mmid_iq3_s_m64_w4", launch_prefill<128, 0, 128>, false, true };
+const PrefillKernel kSwigluIQ3S = { "hrx_prefill_mmid_swiglu_iq3_s_m64_w4", launch_prefill<64, 0, 128>, true, true };
 const PrefillKernel kBmmQ8_0    = { "hrx_prefill_bmm_q8_0_m64_w4", launch_prefill<128, 64, 128>, false, false };
 const char * const  kMmQ8_0     = "hrx_prefill_mm_q8_0_m64_w4";
 
@@ -102,12 +115,14 @@ const PrefillKernel * mmid_kernel_for(ggml_type type) {
         case GGML_TYPE_Q8_0: return &kMmidQ8_0;
         case GGML_TYPE_Q5_1: return &kMmidQ5_1;
         case GGML_TYPE_Q5_K: return &kMmidQ5K;
+        case GGML_TYPE_IQ4_NL: return &kMmidIQ4NL;
+        case GGML_TYPE_IQ3_S: return &kMmidIQ3S;
         default: return nullptr;
     }
 }
 
 bool k_supported(ggml_type type, int64_t k) {
-    if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+    if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ3_S) {
         return k % 256 == 0;
     }
     return k % 32 == 0;
@@ -142,7 +157,7 @@ bool put_shape(Dispatch & dispatch, const GemmShape & s) {
 
 bool mmid_shape(const CommonMulMatIdMatch & m, GemmShape & s) {
     const Value & w = *m.weight;
-    if (!k_supported(w.type, m.input_size) || m.token_count < kMinPrefillTokens || !aligned16(*m.input) ||
+    if (!k_supported(w.type, m.input_size) || m.token_count < min_prefill_tokens(w.type) || !aligned16(*m.input) ||
         !aligned16(w) || w.nb[0] != ggml_type_size(w.type) || w.nb[1] != ggml_row_size(w.type, m.input_size)) {
         return false;
     }
@@ -202,7 +217,8 @@ bool match_mmid_swiglu_prefill(const DispatchMatchContext & context, DispatchMat
         return false;
     }
     const CommonMulMatIdMatch root = common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan);
-    if (!root.matched() || (root.weight->type != GGML_TYPE_Q4_K && root.weight->type != GGML_TYPE_Q5_K)) {
+    if (!root.matched() || (root.weight->type != GGML_TYPE_Q4_K && root.weight->type != GGML_TYPE_Q5_K &&
+                            root.weight->type != GGML_TYPE_IQ3_S)) {
         return false;
     }
     const auto & consumers = context.graph.index().consumers(context.root_node->output);
@@ -254,8 +270,10 @@ bool match_mmid_swiglu_prefill(const DispatchMatchContext & context, DispatchMat
         return false;
     }
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(
-        hip_kernel_ref(root.weight->type == GGML_TYPE_Q5_K ? kSwigluQ5K.symbol : kSwigluQ4K.symbol));
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(
+        root.weight->type == GGML_TYPE_Q5_K  ? kSwigluQ5K.symbol :
+        root.weight->type == GGML_TYPE_IQ3_S ? kSwigluIQ3S.symbol :
+                                               kSwigluQ4K.symbol));
     if (!put_shape(dispatch, shape)) {
         return false;
     }
@@ -442,7 +460,7 @@ void register_hip_prefill_gemm_dispatch(DispatchRegistryBuilder & registry) {
         return;
     }
     for (const PrefillKernel * k : { &kMmidQ4K, &kMmidQ6K, &kMmidMxfp4, &kMmidQ8_0, &kSwigluQ4K, &kBmmQ8_0, &kMmidQ5_1, &kMmidQ5K,
-                                     &kSwigluQ5K }) {
+                                     &kSwigluQ5K, &kMmidIQ4NL, &kMmidIQ3S, &kSwigluIQ3S }) {
         register_prefill_kernel(*k);
     }
     std::vector<const char *> mm_parameters = launch_parameter_names();

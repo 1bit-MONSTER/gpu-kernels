@@ -3,7 +3,7 @@
 // 1bit Binary License (LICENSE-BINARY).
 
 // Routed-expert matrix-vector product (GGML_OP_MUL_MAT_ID) for decode: a few tokens, each routed to
-// route_count experts, native GGUF expert weights (Q4_K, Q5_K, Q5_1, Q6_K, Q8_0, MXFP4), f32 activations and
+// route_count experts, native GGUF expert weights (Q4_K, Q5_K, Q5_1, Q6_K, Q8_0, MXFP4, IQ4_NL, IQ3_S), f32 activations and
 // output. Also a fused gate/up + SwiGLU variant: out = silu(gate . x) * (up . x).
 //
 // Layouts (ggml):
@@ -319,6 +319,174 @@ struct Q5_K {
     }
 };
 
+// IQ4_NL (Qwen3.8-Flash-Next routed ffn_down): 32 values per 18-byte block, f16 d then 16 bytes of
+// nibble pairs (value j low nibble, value 16 + j high nibble), each nibble an index into the ggml
+// IQ4_NL code book. Blocks are 2-byte aligned: the codes are read from the dword-aligned address below
+// them and realigned, as in Q8_0.
+struct IQ4_NL {
+    static constexpr uint32_t kBlockElems = 32;
+    static constexpr uint32_t kBlockBytes = 18;
+
+    // code book (ggml kvalues_iq4nl) as signed bytes, four per word
+    static constexpr uint32_t kT0 = 0xBFAD9881u;  // -127 -104  -83  -65
+    static constexpr uint32_t kT1 = 0xF6EADDCFu;  //  -49  -35  -22  -10
+    static constexpr uint32_t kT2 = 0x26190D01u;  //    1   13   25   38
+    static constexpr uint32_t kT3 = 0x71594535u;  //   53   69   89  113
+
+    // four 4-bit indices (one per byte) -> four code-book bytes; bit 3 picks the half of the table
+    __device__ __forceinline__ static uint32_t lookup(uint32_t idx) {
+        const uint32_t sel  = idx & 0x07070707u;
+        const uint32_t lo   = __builtin_amdgcn_perm(kT1, kT0, sel);
+        const uint32_t hi   = __builtin_amdgcn_perm(kT3, kT2, sel);
+        const uint32_t mask = ((idx >> 3) & 0x01010101u) * 0xFFu;
+        return (hi & mask) | (lo & ~mask);
+    }
+
+    __device__ __forceinline__ static float unit(const uint8_t * row, uint32_t u, const uint32_t * s_q,
+                                                 const float * s_d) {
+        const uint8_t * blk   = row + u * kBlockBytes;
+        const uint8_t * qs    = blk + 2;
+        const uint32_t  shift = (uint32_t) (uintptr_t) qs & 3u;
+        const uint8_t * a     = qs - shift;
+        const u32x4     w0    = ld128(a);
+        const uint32_t  w4    = shift ? ld32(a + 16) : 0u;  // the dword holding the block's last code byte
+        const uint32_t  dw[5] = { w0.x, w0.y, w0.z, w0.w, w4 };
+        const uint32_t * aq   = s_q + u * 8;
+        int acc = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t q = realign(dw[i], dw[i + 1], shift);
+            acc = dot_ss(lookup(q & 0x0F0F0F0Fu), aq[i], acc);              // values 4i .. 4i + 3
+            acc = dot_ss(lookup((q >> 4) & 0x0F0F0F0Fu), aq[4 + i], acc);   // values 16 + 4i ..
+        }
+        return f16_to_f32(ld16(blk)) * s_d[u] * (float) acc;
+    }
+};
+
+// IQ3_S grid (512 entries of four odd magnitudes 1..15, one per byte). These values are part of the GGUF
+// IQ3_S format definition and are taken from ggml's ggml-common.h (iq3s_grid).
+// Copyright (c) 2023-2026 The ggml authors. MIT License (see ../NOTICE).
+__constant__ uint32_t md_iq3s_grid[512] = {
+    0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
+    0x01010309, 0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905,
+    0x0101090b, 0x0101090f, 0x01010b03, 0x01010b07, 0x01010d01, 0x01010d05, 0x01010f03, 0x01010f09,
+    0x01010f0f, 0x01030101, 0x01030103, 0x01030105, 0x01030109, 0x01030301, 0x01030303, 0x0103030b,
+    0x01030501, 0x01030507, 0x0103050f, 0x01030703, 0x0103070b, 0x01030909, 0x01030d03, 0x01030d0b,
+    0x01030f05, 0x01050101, 0x01050103, 0x0105010b, 0x0105010f, 0x01050301, 0x01050307, 0x0105030d,
+    0x01050503, 0x0105050b, 0x01050701, 0x01050709, 0x01050905, 0x0105090b, 0x0105090f, 0x01050b03,
+    0x01050b07, 0x01050f01, 0x01050f07, 0x01070107, 0x01070303, 0x0107030b, 0x01070501, 0x01070505,
+    0x01070703, 0x01070707, 0x0107070d, 0x01070909, 0x01070b01, 0x01070b05, 0x01070d0f, 0x01070f03,
+    0x01070f0b, 0x01090101, 0x01090307, 0x0109030f, 0x01090503, 0x01090509, 0x01090705, 0x01090901,
+    0x01090907, 0x01090b03, 0x01090f01, 0x010b0105, 0x010b0109, 0x010b0501, 0x010b0505, 0x010b050d,
+    0x010b0707, 0x010b0903, 0x010b090b, 0x010b090f, 0x010b0d0d, 0x010b0f07, 0x010d010d, 0x010d0303,
+    0x010d0307, 0x010d0703, 0x010d0b05, 0x010d0f03, 0x010f0101, 0x010f0105, 0x010f0109, 0x010f0501,
+    0x010f0505, 0x010f050d, 0x010f0707, 0x010f0b01, 0x010f0b09, 0x03010101, 0x03010103, 0x03010105,
+    0x03010109, 0x03010301, 0x03010303, 0x03010307, 0x0301030b, 0x0301030f, 0x03010501, 0x03010505,
+    0x03010703, 0x03010709, 0x0301070d, 0x03010b09, 0x03010b0d, 0x03010d03, 0x03010f05, 0x03030101,
+    0x03030103, 0x03030107, 0x0303010d, 0x03030301, 0x03030309, 0x03030503, 0x03030701, 0x03030707,
+    0x03030903, 0x03030b01, 0x03030b05, 0x03030f01, 0x03030f0d, 0x03050101, 0x03050305, 0x0305030b,
+    0x0305030f, 0x03050501, 0x03050509, 0x03050705, 0x03050901, 0x03050907, 0x03050b0b, 0x03050d01,
+    0x03050f05, 0x03070103, 0x03070109, 0x0307010f, 0x03070301, 0x03070307, 0x03070503, 0x0307050f,
+    0x03070701, 0x03070709, 0x03070903, 0x03070d05, 0x03070f01, 0x03090107, 0x0309010b, 0x03090305,
+    0x03090309, 0x03090703, 0x03090707, 0x03090905, 0x0309090d, 0x03090b01, 0x03090b09, 0x030b0103,
+    0x030b0301, 0x030b0307, 0x030b0503, 0x030b0701, 0x030b0705, 0x030b0b03, 0x030d0501, 0x030d0509,
+    0x030d050f, 0x030d0909, 0x030d090d, 0x030f0103, 0x030f0107, 0x030f0301, 0x030f0305, 0x030f0503,
+    0x030f070b, 0x030f0903, 0x030f0d05, 0x030f0f01, 0x05010101, 0x05010103, 0x05010107, 0x0501010b,
+    0x0501010f, 0x05010301, 0x05010305, 0x05010309, 0x0501030d, 0x05010503, 0x05010507, 0x0501050f,
+    0x05010701, 0x05010705, 0x05010903, 0x05010907, 0x0501090b, 0x05010b01, 0x05010b05, 0x05010d0f,
+    0x05010f01, 0x05010f07, 0x05010f0b, 0x05030101, 0x05030105, 0x05030301, 0x05030307, 0x0503030f,
+    0x05030505, 0x0503050b, 0x05030703, 0x05030709, 0x05030905, 0x05030b03, 0x05050103, 0x05050109,
+    0x0505010f, 0x05050503, 0x05050507, 0x05050701, 0x0505070f, 0x05050903, 0x05050b07, 0x05050b0f,
+    0x05050f03, 0x05050f09, 0x05070101, 0x05070105, 0x0507010b, 0x05070303, 0x05070505, 0x05070509,
+    0x05070703, 0x05070707, 0x05070905, 0x05070b01, 0x05070d0d, 0x05090103, 0x0509010f, 0x05090501,
+    0x05090507, 0x05090705, 0x0509070b, 0x05090903, 0x05090f05, 0x05090f0b, 0x050b0109, 0x050b0303,
+    0x050b0505, 0x050b070f, 0x050b0901, 0x050b0b07, 0x050b0f01, 0x050d0101, 0x050d0105, 0x050d010f,
+    0x050d0503, 0x050d0b0b, 0x050d0d03, 0x050f010b, 0x050f0303, 0x050f050d, 0x050f0701, 0x050f0907,
+    0x050f0b01, 0x07010105, 0x07010303, 0x07010307, 0x0701030b, 0x0701030f, 0x07010505, 0x07010703,
+    0x07010707, 0x0701070b, 0x07010905, 0x07010909, 0x0701090f, 0x07010b03, 0x07010d07, 0x07010f03,
+    0x07030103, 0x07030107, 0x0703010b, 0x07030309, 0x07030503, 0x07030507, 0x07030901, 0x07030d01,
+    0x07030f05, 0x07030f0d, 0x07050101, 0x07050305, 0x07050501, 0x07050705, 0x07050709, 0x07050b01,
+    0x07070103, 0x07070301, 0x07070309, 0x07070503, 0x07070507, 0x0707050f, 0x07070701, 0x07070903,
+    0x07070907, 0x0707090f, 0x07070b0b, 0x07070f07, 0x07090107, 0x07090303, 0x0709030d, 0x07090505,
+    0x07090703, 0x07090b05, 0x07090d01, 0x07090d09, 0x070b0103, 0x070b0301, 0x070b0305, 0x070b050b,
+    0x070b0705, 0x070b0909, 0x070b0b0d, 0x070b0f07, 0x070d030d, 0x070d0903, 0x070f0103, 0x070f0107,
+    0x070f0501, 0x070f0505, 0x070f070b, 0x09010101, 0x09010109, 0x09010305, 0x09010501, 0x09010509,
+    0x0901050f, 0x09010705, 0x09010903, 0x09010b01, 0x09010f01, 0x09030105, 0x0903010f, 0x09030303,
+    0x09030307, 0x09030505, 0x09030701, 0x0903070b, 0x09030907, 0x09030b03, 0x09030b0b, 0x09050103,
+    0x09050107, 0x09050301, 0x0905030b, 0x09050503, 0x09050707, 0x09050901, 0x09050b0f, 0x09050d05,
+    0x09050f01, 0x09070109, 0x09070303, 0x09070307, 0x09070501, 0x09070505, 0x09070703, 0x0907070b,
+    0x09090101, 0x09090105, 0x09090509, 0x0909070f, 0x09090901, 0x09090f03, 0x090b010b, 0x090b010f,
+    0x090b0503, 0x090b0d05, 0x090d0307, 0x090d0709, 0x090d0d01, 0x090f0301, 0x090f030b, 0x090f0701,
+    0x090f0907, 0x090f0b03, 0x0b010105, 0x0b010301, 0x0b010309, 0x0b010505, 0x0b010901, 0x0b010909,
+    0x0b01090f, 0x0b010b05, 0x0b010d0d, 0x0b010f09, 0x0b030103, 0x0b030107, 0x0b03010b, 0x0b030305,
+    0x0b030503, 0x0b030705, 0x0b030f05, 0x0b050101, 0x0b050303, 0x0b050507, 0x0b050701, 0x0b05070d,
+    0x0b050b07, 0x0b070105, 0x0b07010f, 0x0b070301, 0x0b07050f, 0x0b070909, 0x0b070b03, 0x0b070d0b,
+    0x0b070f07, 0x0b090103, 0x0b090109, 0x0b090501, 0x0b090705, 0x0b09090d, 0x0b0b0305, 0x0b0b050d,
+    0x0b0b0b03, 0x0b0b0b07, 0x0b0d0905, 0x0b0f0105, 0x0b0f0109, 0x0b0f0505, 0x0d010303, 0x0d010307,
+    0x0d01030b, 0x0d010703, 0x0d010707, 0x0d010d01, 0x0d030101, 0x0d030501, 0x0d03050f, 0x0d030d09,
+    0x0d050305, 0x0d050709, 0x0d050905, 0x0d050b0b, 0x0d050d05, 0x0d050f01, 0x0d070101, 0x0d070309,
+    0x0d070503, 0x0d070901, 0x0d09050b, 0x0d090907, 0x0d090d05, 0x0d0b0101, 0x0d0b0107, 0x0d0b0709,
+    0x0d0b0d01, 0x0d0d010b, 0x0d0d0901, 0x0d0f0303, 0x0d0f0307, 0x0f010101, 0x0f010109, 0x0f01010f,
+    0x0f010501, 0x0f010505, 0x0f01070d, 0x0f010901, 0x0f010b09, 0x0f010d05, 0x0f030105, 0x0f030303,
+    0x0f030509, 0x0f030907, 0x0f03090b, 0x0f050103, 0x0f050109, 0x0f050301, 0x0f05030d, 0x0f050503,
+    0x0f050701, 0x0f050b03, 0x0f070105, 0x0f070705, 0x0f07070b, 0x0f070b07, 0x0f090103, 0x0f09010b,
+    0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
+};
+
+// IQ3_S (Qwen3.8-Flash-Next routed ffn_gate / ffn_up): 256 values per 110-byte block, 2-byte aligned:
+//   d f16 [0, 2) | qs[64] [2, 66) | qh[8] [66, 74) | signs[32] [74, 106) | scales[4] [106, 110)
+// Unit u covers sub-block ib = u & 7 (32 values): grid indices qs[8 ib + m] | bit m of qh[ib] << 8
+// (m = 0..7, four values each), the sign of value v is bit v of the 32-bit word signs[4 ib .. 4 ib + 3],
+// and the scale is d * (1 + 2 * nibble ib & 1 of scales[ib / 2]). The grid is staged in LDS (s_grid).
+struct IQ3_S {
+    static constexpr uint32_t kBlockElems = 256;
+    static constexpr uint32_t kBlockBytes = 110;
+    static constexpr bool     kGrid       = true;
+
+    // per-byte two's-complement negate where the matching bit of the 4-bit sign nibble is set;
+    // grid bytes are 1..15, so ~g + 1 never carries into the next byte
+    __device__ __forceinline__ static uint32_t apply_signs(uint32_t g, uint32_t s4) {
+        const uint32_t ones = (s4 * 0x00204081u) & 0x01010101u;  // bit j -> bit 0 of byte j
+        return (g ^ (ones * 0xFFu)) + ones;
+    }
+
+    __device__ __forceinline__ static float unit(const uint8_t * row, uint32_t u, const uint32_t * s_q,
+                                                 const float * s_d, const uint32_t * s_grid) {
+        const uint8_t * blk = row + (u >> 3) * kBlockBytes;
+        const uint32_t  ib  = u & 7;
+        // 2-byte aligned 8- and 4-byte reads: gfx1151 under KFD runs with unaligned access enabled
+        // (kquant_tokens_q8.hip reads Q6_K / IQ4_NL the same way)
+        const u32x2    qs    = *(const u32x2 *) (blk + 2 + 8 * ib);
+        const uint32_t qh    = blk[66 + ib];
+        const uint32_t signs = (uint32_t) ld16(blk + 74 + 4 * ib) | ((uint32_t) ld16(blk + 76 + 4 * ib) << 16);
+        const uint32_t sc    = (blk[106 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu;
+        const uint32_t qw[2] = { qs.x, qs.y };
+        const uint32_t * aq  = s_q + u * 8;
+        int acc = 0;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const uint32_t idx = ((qw[m >> 2] >> (8 * (m & 3))) & 0xFFu) | (((qh >> m) & 1u) << 8);
+            const uint32_t g   = s_grid[idx];
+            acc = dot_ss(apply_signs(g, (signs >> (4 * m)) & 0xFu), aq[m], acc);
+        }
+        return f16_to_f32(ld16(blk)) * (float) (1 + 2 * sc) * s_d[u] * (float) acc;
+    }
+};
+
+template <class F> struct UsesGrid { static constexpr bool value = false; };
+template <> struct UsesGrid<IQ3_S> { static constexpr bool value = true; };
+
+// unit() for every format: the grid formats also take the LDS grid
+template <class F>
+__device__ __forceinline__ float unit_of(const uint8_t * row, uint32_t u, const uint32_t * s_q, const float * s_d,
+                                         const uint32_t * s_grid) {
+    if constexpr (UsesGrid<F>::value) {
+        return F::unit(row, u, s_q, s_d, s_grid);
+    } else {
+        return F::unit(row, u, s_q, s_d);
+    }
+}
+
 __device__ __forceinline__ void stage_activation(const float * __restrict__ x, uint32_t k, uint32_t * s_q,
                                                  float * s_d) {
     const uint32_t lane = threadIdx.x & 31;
@@ -349,12 +517,19 @@ __device__ __forceinline__ void mmid_decode(const uint8_t * __restrict__ w, cons
                                             uint32_t lanes_per_row_log2) {
     __shared__ uint32_t s_q[kMaxK / 4];
     __shared__ float    s_d[kMaxK / 32];
+    __shared__ uint32_t s_grid[UsesGrid<F>::value ? 512 : 1];
 
     const uint32_t route = blockIdx.y;
     const uint32_t token = blockIdx.z;
     int32_t        e     = ids[token * route_stride + route];
     e                    = e < 0 ? 0 : (e >= (int32_t) expert_count ? (int32_t) expert_count - 1 : e);
 
+    if constexpr (UsesGrid<F>::value) {
+        for (uint32_t i = threadIdx.x; i < 512; i += kThreads) {
+            s_grid[i] = md_iq3s_grid[i];
+        }
+    }
+    // stage_activation ends with __syncthreads(), which also publishes s_grid
     stage_activation(x + ((size_t) token * input_rows + (input_rows == 1 ? 0 : route)) * k, k, s_q, s_d);
 
     const uint32_t lane   = threadIdx.x & 31;
@@ -386,9 +561,9 @@ __device__ __forceinline__ void mmid_decode(const uint8_t * __restrict__ w, cons
     for (uint32_t u = sub; u < units; u += lpr) {
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            acc[r] += F::unit(rows[r], u, s_q, s_d);
+            acc[r] += unit_of<F>(rows[r], u, s_q, s_d, s_grid);
             if constexpr (kSwiGLU) {
-                acc_up[r] += F::unit(rows_up[r], u, s_q, s_d);
+                acc_up[r] += unit_of<F>(rows_up[r], u, s_q, s_d, s_grid);
             }
         }
     }
@@ -444,3 +619,5 @@ MOE_DECODE_ENTRIES(q8_0, Q8_0, 4)
 MOE_DECODE_ENTRIES(mxfp4, MXFP4, 4)
 MOE_DECODE_ENTRIES(q5_1, Q5_1, 4)
 MOE_DECODE_ENTRIES(q5_k, Q5_K, 2)
+MOE_DECODE_ENTRIES(iq4_nl, IQ4_NL, 4)
+MOE_DECODE_ENTRIES(iq3_s, IQ3_S, 2)
