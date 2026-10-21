@@ -18,6 +18,7 @@
 #include "gguf.h"
 #include "hip/hip-code-objects.h"
 #include "hrx_runtime.h"
+#include "../kernels/kqt_geometry.h"
 
 #include <algorithm>
 #include <cctype>
@@ -243,20 +244,30 @@ int main(int argc, char ** argv) {
     std::string   symbol = sym_arg ? sym_arg :
                            mm ? std::string("kqt_mm_") + fmt_name(w0[0].type) :
                                 std::string("kqt_swiglu_") + fmt_name(w0[0].type) + "_" + fmt_name(w1[0].type);
-    // rows per workgroup from a sweep variant's name (_r<RPW>w<WAVES>u<U>), else the production geometry
-    uint32_t rpw = 2, waves = 8;
-    if (!mm) {
-        rpw = 1;
-    }
-    if (const char * r = std::strstr(symbol.c_str(), "_r")) {
-        if (std::sscanf(r, "_r%uw%u", &rpw, &waves) != 2) {
-            rpw = 2, waves = 8;
+    // Rows per workgroup from a sweep variant's name (_r<RPW>w<WAVES>u<U>), else the production geometry from
+    // kernels/kqt_geometry.h. A code object built by hand must name its geometry: launching a kernel that was
+    // compiled for another workgroup shape reads and writes rows outside the tensor (it faulted the device on
+    // 2026-10-21), so a symbol without a readable triple is refused rather than guessed.
+    uint32_t rpw    = mm ? KQT_MM_RPW : KQT_SW_RPW;
+    uint32_t waves  = mm ? KQT_MM_WAVES : KQT_SW_WAVES;
+    uint32_t blocks = mm ? KQT_MM_BLOCKS : KQT_SW_BLOCKS;
+    const bool swept = std::strstr(symbol.c_str(), "_r") != nullptr;
+    if (swept) {
+        const char * r = std::strstr(symbol.c_str(), "_r");
+        if (std::sscanf(r, "_r%uw%uu%u", &rpw, &waves, &blocks) != 3) {
+            std::fprintf(stderr, "%s: cannot read the geometry of a sweep symbol (expected _r<RPW>w<WAVES>u<U>)\n",
+                         symbol.c_str());
+            return 1;
         }
+    } else if (std::getenv("KQT_CODE_OBJECT") != nullptr) {
+        std::fprintf(stderr, "%s: a hand-built code object must name its geometry (_r<RPW>w<WAVES>u<U>): the grid\n"
+                             "would otherwise not match the geometry the kernel was compiled with\n", symbol.c_str());
+        return 1;
     }
     const uint32_t rows_wg = rpw * waves;
-    std::printf("%s %s K=%lld N=%lld T=%u layers=%d %s, %u rows x %u waves, weight MB/layer %.2f\n", mm ? role.c_str() : "ffn_gate/up",
-                want.c_str(), (long long) K, (long long) N, T, layer_count, symbol.c_str(), rpw, waves,
-                (w0[0].bytes.size() + (mm ? 0 : w1[0].bytes.size())) / 1e6);
+    std::printf("%s %s K=%lld N=%lld T=%u layers=%d %s, %u rows x %u waves x %u blocks, weight MB/layer %.2f\n",
+                mm ? role.c_str() : "ffn_gate/up", want.c_str(), (long long) K, (long long) N, T, layer_count,
+                symbol.c_str(), rpw, waves, blocks, (w0[0].bytes.size() + (mm ? 0 : w1[0].bytes.size())) / 1e6);
     if (K % 256 != 0 || N % rows_wg != 0) {
         std::fprintf(stderr, "shape not supported (K %% 256, N %% %u)\n", rows_wg);
         return 1;

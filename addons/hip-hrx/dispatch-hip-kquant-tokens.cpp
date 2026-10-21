@@ -38,15 +38,17 @@
 #include <utility>
 #include <vector>
 
+#include "kernels/kqt_geometry.h"
+
 namespace ggml::hrx {
 namespace {
 
 constexpr const char * kCodeObject = "kquant_tokens_q8";
-// Rows per workgroup and threads, matching KQT_MM_GEOMETRY / KQT_SW_GEOMETRY in the kernel file.
-constexpr uint32_t     kMmRows      = 2 * 8;
-constexpr uint32_t     kMmThreads   = 32 * 8;
-constexpr uint32_t     kSwRows      = 1 * 8;
-constexpr uint32_t     kSwThreads   = 32 * 8;
+// Rows per workgroup and threads, from the geometry the kernels are compiled with (kernels/kqt_geometry.h).
+constexpr uint32_t     kMmRows      = KQT_MM_RPW * KQT_MM_WAVES;
+constexpr uint32_t     kMmThreads   = 32 * KQT_MM_WAVES;
+constexpr uint32_t     kSwRows      = KQT_SW_RPW * KQT_SW_WAVES;
+constexpr uint32_t     kSwThreads   = 32 * KQT_SW_WAVES;
 constexpr int64_t      kMinTokens   = 2;
 constexpr int64_t      kMaxTokens   = 8;
 constexpr int64_t      kMaxInput    = 1 << 20;

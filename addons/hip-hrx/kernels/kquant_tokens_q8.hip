@@ -33,6 +33,8 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+#include "kqt_geometry.h"
+
 namespace {
 
 constexpr int      kQ4K       = 0;
@@ -438,10 +440,32 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
         kq_tokens<GF, UF, 2, RPW, WAVES, U>(act, gate, up, nullptr, out, K, N, T, 0u);                          \
     }
 
-// Production geometry (rows per wave, waves per workgroup, blocks per lane per step); the matcher
-// (dispatch-hip-kquant-tokens.cpp) sizes the grid from the same numbers.
-#define KQT_MM_GEOMETRY 2, 8, 1
-#define KQT_SW_GEOMETRY 1, 8, 1
+// Production geometry (rows per wave, waves per workgroup, blocks per lane per step) lives in
+// kqt_geometry.h so that this file, the matcher (dispatch-hip-kquant-tokens.cpp) and the bench
+// (tools/kquant-tokens-bench.cpp) cannot disagree about the grid a launch has to use.
+//
+// Swept on Qwen3.8-27B at T=4 with tools/kquant-tokens-bench.cpp, three interleaved rounds per variant, the
+// weight stream read once per dispatch (2026-10-21):
+//   mm ffn_down Q5_K, 61.3 MB per layer: 211.1 GB/s at 2,8,1 (290.13/290.32/291.19 us), 218.0 GB/s at
+//   1,32,1 (280.97/281.10/282.71 us); 2,8,3 291, 2,16,2 304, 1,8,2 316, 4,8,2 320, 1,8,3 336, 1,32,2 360 us.
+//   The small-N shape (attn_k Q6_K, N=1024) does not regress at 1,32,1.
+//   swiglu iq4xs/iq4xs, 94.7 MB per layer: 203.6 GB/s at 1,8,1 (465.09/465.16/468.03 us), 210.9 GB/s at
+//   1,8,2 (447.53/449.08/449.14 us); 1,8,3 463, 2,8,2 470, 2,8,3 471, 1,32,1 479, 2,16,2 490, 1,32,2 501,
+//   4,8,2 538 us.
+// The two faster variants were then served: llama-server --spec-type draft-mtp, Qwen3.8-27B 4-token verify,
+// 3 interleaved rounds of 256-token greedy chats, medians of 3 requests per cell. Both are SLOWER inside the
+// real graph, so production stays 2,8,1 / 1,8,1 and the bench numbers above are not a speed-up:
+//   mm 1,32,1 + swiglu 1,8,2   code 34.74 -> 33.88, prose 26.86 -> 26.27, short 29.63 -> 28.85 tok/s
+//   swiglu 1,8,2 alone         code 34.74 -> 33.98, prose 26.86 -> 26.36, short 29.64 -> 28.96 tok/s
+// (output identical to the 2,8,1 / 1,8,1 build in every cell). A back-to-back bench of one kernel does not
+// predict these kernels inside a ~1045-dispatch verify graph: 32 rows per workgroup halve the workgroups per
+// dispatch and two blocks per lane double the per-lane register arrays, and both cost more when the kernel is
+// one of a thousand queued dispatches than the steady-state bandwidth they buy. Sweep in the server, not only
+// in the bench.
+// The sweep moves only the workgroup shape and the blocks a lane reads per step; the lane-to-weight mapping
+// inside a block is unchanged.
+#define KQT_MM_GEOMETRY KQT_MM_RPW, KQT_MM_WAVES, KQT_MM_BLOCKS
+#define KQT_SW_GEOMETRY KQT_SW_RPW, KQT_SW_WAVES, KQT_SW_BLOCKS
 #define KQT_MM_(NAME, F, G) KQT_MM(NAME, F, G)
 #define KQT_SWIGLU_(NAME, GF, UF, G) KQT_SWIGLU(NAME, GF, UF, G)
 
