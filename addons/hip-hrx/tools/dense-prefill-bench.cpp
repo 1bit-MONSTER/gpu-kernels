@@ -11,7 +11,9 @@
 // swiglu: <tensor> is the gate weight; the up weight is the same name with "gate" -> "up".
 // Environment: R64=1 (Q4_K in the resident q4k-packed-k256-row64 layout), BIAS=1 / RESID=1 (mm epilogue),
 // KERNEL (export name; default hrx_dp_<mode>_<fmt>[_r64]_m<m_tile>_w<waves>_f<fragments>), SEED, TOL (default 3e-3 of the
-// row's largest reference magnitude). Exit 0 when every token count matches.
+// row's largest reference magnitude), GROUP (comma list of group_m values = row tiles per raster group, timed interleaved; default 0 = plain order),
+// REFSTRIDE (check every REFSTRIDE-th token plus the last 2 * m_tile tokens against the CPU reference; default 1 =
+// all; the reference is O(T N K) on the CPU). Exit 0 when every token count matches.
 
 #include "ggml.h"
 #include "gguf.h"
@@ -117,6 +119,12 @@ int main(int argc, char ** argv) {
     const bool     use_bias  = getenv("BIAS") && atoi(getenv("BIAS"));
     const bool     use_resid = getenv("RESID") && atoi(getenv("RESID"));
     const double   tol   = getenv("TOL") ? atof(getenv("TOL")) : 3e-3;
+    std::vector<uint32_t> groups;  // GROUP=a,b,...: group_m values, timed interleaved
+    for (const char * g = getenv("GROUP") ? getenv("GROUP") : "0"; *g;) {
+        groups.push_back((uint32_t) strtoul(g, (char **) &g, 10));
+        if (*g == ',') ++g; else if (*g) break;
+    }
+    const uint32_t refstride = getenv("REFSTRIDE") ? std::max(1, atoi(getenv("REFSTRIDE"))) : 1;
 
     ggml_context *   meta = nullptr;
     gguf_init_params gp   = { true, &meta };
@@ -211,7 +219,9 @@ int main(int argc, char ** argv) {
             xr[i] = ggml_fp16_to_fp32(xh[i]);
         }
         std::vector<float> ref((size_t) T * N);
+        auto checked = [&](uint32_t t) { return t % refstride == 0 || t + 2 * MT >= T; };
         parallel_for(T, [&](size_t t) {
+            if (!checked((uint32_t) t)) return;
             const float * xx = xr.data() + t * K;
             for (uint32_t n = 0; n < N; ++n) {
                 const float * wr = wf.data() + (size_t) n * K;
@@ -231,63 +241,77 @@ int main(int argc, char ** argv) {
         });
         CHECK(hrx_synchronous_h2d(dev, xh.data(), bx, 0, (size_t) T * K * 2));
         CHECK(hrx_synchronous_h2d(dev, resid.data(), br, 0, (size_t) T * N * 4));
-        std::vector<float> nanfill((size_t) T * N, NAN);
-        CHECK(hrx_synchronous_h2d(dev, nanfill.data(), bo, 0, (size_t) T * N * 4));
-
         hrx_dispatch_config_t cfg = { { (T + MT - 1) / MT, (N + COLS - 1) / COLS, 1 }, { 32 * NW, 1, 1 }, 32 };
         std::vector<hrx_buffer_ref_t> refs;
-        std::vector<uint32_t>         c = { K, N, T, K, N, w_nb_n };
+        std::vector<uint32_t>         c0 = { K, N, T, K, N, w_nb_n };
         if (swiglu) {
             refs = { { bx, 0, (size_t) T * K * 2 }, { bw, 0, wbytes }, { bu, 0, wbytes }, { bo, 0, (size_t) T * N * 4 },
                      { bo16, 0, (size_t) T * N * 2 } };
         } else {
             refs = { { bx, 0, (size_t) T * K * 2 }, { bw, 0, wbytes }, { bb, 0, (size_t) N * 4 }, { br, 0, (size_t) T * N * 4 },
                      { bo, 0, (size_t) T * N * 4 } };
-            c.push_back(use_bias ? 1 : 0);
-            c.push_back(use_resid ? 1 : 0);
+            c0.push_back(use_bias ? 1 : 0);
+            c0.push_back(use_resid ? 1 : 0);
         }
-        auto run = [&] {
+        auto run = [&](uint32_t group_m) {
+            std::vector<uint32_t> c = c0;
+            c.push_back(group_m);
             CHECK(hrx_stream_dispatch(st, exe, ord, &cfg, c.data(), c.size() * 4, refs.data(), refs.size(), 0));
         };
-        run();
-        CHECK(hrx_stream_synchronize(st));
-        std::vector<float> out((size_t) T * N);
-        CHECK(hrx_synchronous_d2h(dev, bo, 0, out.data(), out.size() * 4));
-        std::vector<ggml_fp16_t> out16;
-        if (swiglu) {
-            out16.resize((size_t) T * N);
-            CHECK(hrx_synchronous_d2h(dev, bo16, 0, out16.data(), out16.size() * 2));
-        }
-        double max_err = 0;
-        size_t bad = 0, bad16 = 0;
-        for (uint32_t t = 0; t < T; ++t) {
-            double scale = 1e-30;
-            for (uint32_t n = 0; n < N; ++n) scale = std::max(scale, (double) std::fabs(ref[(size_t) t * N + n]));
-            for (uint32_t n = 0; n < N; ++n) {
-                const size_t i = (size_t) t * N + n;
-                const double e = std::fabs((double) out[i] - ref[i]) / scale;
-                if (!(e <= tol)) ++bad;
-                max_err = std::max(max_err, std::isnan(e) ? 1e30 : e);
-                if (swiglu && !(std::fabs(ggml_fp16_to_fp32(out16[i]) - out[i]) <= std::fabs(out[i]) * 1e-3f + 1e-7f)) {
-                    if (bad16++ == 0) std::printf("  f16 copy mismatch t=%u n=%u: %g vs %g\n", t, n, ggml_fp16_to_fp32(out16[i]), out[i]);
+        std::vector<double> errs(groups.size());
+        std::vector<size_t> bads(groups.size()), bad16s(groups.size());
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            std::vector<float> nanfill((size_t) T * N, NAN);
+            CHECK(hrx_synchronous_h2d(dev, nanfill.data(), bo, 0, (size_t) T * N * 4));
+            run(groups[gi]);
+            CHECK(hrx_stream_synchronize(st));
+            std::vector<float> out((size_t) T * N);
+            CHECK(hrx_synchronous_d2h(dev, bo, 0, out.data(), out.size() * 4));
+            std::vector<ggml_fp16_t> out16;
+            if (swiglu) {
+                out16.resize((size_t) T * N);
+                CHECK(hrx_synchronous_d2h(dev, bo16, 0, out16.data(), out16.size() * 2));
+            }
+            double max_err = 0;
+            size_t bad = 0, bad16 = 0;
+            for (uint32_t t = 0; t < T; ++t) {
+                if (!checked(t)) continue;
+                double scale = 1e-30;
+                for (uint32_t n = 0; n < N; ++n) scale = std::max(scale, (double) std::fabs(ref[(size_t) t * N + n]));
+                for (uint32_t n = 0; n < N; ++n) {
+                    const size_t i = (size_t) t * N + n;
+                    const double e = std::fabs((double) out[i] - ref[i]) / scale;
+                    if (!(e <= tol)) ++bad;
+                    max_err = std::max(max_err, std::isnan(e) ? 1e30 : e);
+                    if (swiglu && !(std::fabs(ggml_fp16_to_fp32(out16[i]) - out[i]) <= std::fabs(out[i]) * 1e-3f + 1e-7f)) {
+                        if (bad16++ == 0) std::printf("  f16 copy mismatch t=%u n=%u: %g vs %g\n", t, n, ggml_fp16_to_fp32(out16[i]), out[i]);
+                    }
                 }
             }
+            errs[gi] = max_err;
+            bads[gi] = bad;
+            bad16s[gi] = bad16;
         }
-        std::vector<float> per;
+        // timing: the groups interleaved per repetition, median of 5
+        std::vector<std::vector<float>> per(groups.size());
         for (int rep = 0; rep < 5; ++rep) {
-            CHECK(hrx_stream_synchronize(st));
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < iters; ++i) run();
-            CHECK(hrx_stream_synchronize(st));
-            const auto t1 = std::chrono::steady_clock::now();
-            per.push_back((float) (std::chrono::duration<double, std::milli>(t1 - t0).count() / iters));
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                CHECK(hrx_stream_synchronize(st));
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) run(groups[gi]);
+                CHECK(hrx_stream_synchronize(st));
+                const auto t1 = std::chrono::steady_clock::now();
+                per[gi].push_back((float) (std::chrono::duration<double, std::milli>(t1 - t0).count() / iters));
+            }
         }
-        std::sort(per.begin(), per.end());
-        const double ms   = per[per.size() / 2];
-        const double flop = (swiglu ? 4.0 : 2.0) * T * (double) N * K;
-        std::printf("%s %s K=%u N=%u T=%u: max_err=%.2e bad=%zu%s | %.3f ms %.2f TFLOPS\n", kname, argv[3], K, N, T,
-                    max_err, bad, swiglu ? (bad16 ? " BAD_F16_COPY" : " f16ok") : "", ms, flop / ms / 1e9);
-        if (bad || bad16) ++fails;
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            std::sort(per[gi].begin(), per[gi].end());
+            const double ms   = per[gi][per[gi].size() / 2];
+            const double flop = (swiglu ? 4.0 : 2.0) * T * (double) N * K;
+            std::printf("%s G%u %s K=%u N=%u T=%u: max_err=%.2e bad=%zu%s | %.3f ms %.2f TFLOPS\n", kname, groups[gi], argv[3], K,
+                        N, T, errs[gi], bads[gi], swiglu ? (bad16s[gi] ? " BAD_F16_COPY" : " f16ok") : "", ms, flop / ms / 1e9);
+            if (bads[gi] || bad16s[gi]) ++fails;
+        }
     }
     return fails == 0 ? 0 : 3;
 }

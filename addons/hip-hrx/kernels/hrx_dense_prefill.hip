@@ -21,7 +21,8 @@
 // Tile: a workgroup of NW waves covers MT token rows x 16 * NF * NW weight rows (swiglu: 16 * NW output
 // columns, each wave one gate and one up fragment). x is staged through LDS in K steps of 64 (double
 // buffered, one barrier per step); weights go straight from global memory into registers, one K step
-// ahead. Grid: x = row tiles (consecutive workgroups share weight columns), y = column tiles.
+// ahead. Grid: x = row tiles (consecutive workgroups share weight columns), y = column tiles; group_m re-maps
+// the order into groups of row tiles for large batches (see dense_gemm).
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -48,6 +49,7 @@ typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 
 struct DpParams {
     uint32_t K, N, T, in_nb_t, out_nb_t, w_nb_n;
+    uint32_t group_m;  // row tiles per raster group (0: one group, the plain x = row tile order)
 };
 
 static __device__ __forceinline__ float f16_lo(uint32_t bits) {
@@ -573,8 +575,28 @@ static __device__ __forceinline__ void dense_gemm(const _Float16 * __restrict__ 
     const uint32_t lane  = tid & 31;
     const uint32_t wave  = tid >> 5;
     const bool     lower = lane < 16;
-    const uint32_t m0    = blockIdx.x * MT;
-    const uint32_t n0    = blockIdx.y * NT;
+    // Raster order (engine #390, large ubatches). Workgroups start in linear order x + gx * y. With
+    // group_m = G < gx the linear id is re-mapped so that the workgroups running together cover G row tiles
+    // by consecutive column tiles (row tile fastest inside a group): each weight fragment is read from
+    // memory about once per G row tiles, and the G * MT token rows of x stay cached while the group walks
+    // the columns. With group_m = 0 (or >= gx) the order is the plain one: row tile = x, column tile = y.
+    uint32_t       tile_m = blockIdx.x, tile_n = blockIdx.y;
+    {
+        const uint32_t gx = (p.T + MT - 1) / MT;
+        const uint32_t G  = p.group_m;
+        if (G != 0 && G < gx) {
+            const uint32_t gy  = (p.N + NT - 1) / NT;
+            const uint32_t lin = tile_n * gx + tile_m;
+            const uint32_t per = G * gy;
+            const uint32_t g   = lin / per;
+            const uint32_t r   = lin - g * per;
+            const uint32_t gm  = gx - g * G < G ? gx - g * G : G;
+            tile_m             = g * G + r % gm;
+            tile_n             = r / gm;
+        }
+    }
+    const uint32_t m0    = tile_m * MT;
+    const uint32_t n0    = tile_n * NT;
     const uint32_t steps = p.K / KS;
     const uint32_t col0  = n0 + wave * 16 * NF + (lane & 15);
 
@@ -714,8 +736,9 @@ static __device__ __forceinline__ void dense_gemm(const _Float16 * __restrict__ 
 #define DP_MM_RF(NAME, FMT, MT, NW, NF, SB, RF)                                                                  \
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                    \
     NAME(const _Float16 * __restrict__ x, const uint8_t * __restrict__ w, const float * bias,                \
-         const float * residual, float * out, DP_ARGS, uint32_t has_bias, uint32_t has_residual) {          \
-        const DpParams p = { K, N, T, in_nb_t, out_nb_t, w_nb_n };                                           \
+         const float * residual, float * out, DP_ARGS, uint32_t has_bias, uint32_t has_residual,            \
+         uint32_t group_m) {                                                                                 \
+        const DpParams p = { K, N, T, in_nb_t, out_nb_t, w_nb_n, group_m };                                  \
         dense_gemm<FMT, MT, NW, NF, false, SB, RF>(x, w, nullptr, has_bias ? bias : nullptr,                     \
                                                has_residual ? residual : nullptr, out, nullptr, p);         \
     }
@@ -728,11 +751,22 @@ static constexpr int dp_rf_m128(int fmt) {
     return fmt == DP_Q5_K ? 1 : fmt == DP_Q6_K ? 3 : fmt == DP_Q8_0 ? 2 : fmt == DP_IQ4_XS ? 1 : fmt == DP_Q3_K ? 1 : 0;
 }
 
+// Prefetch slot of the m128_w8_f2_sb tiles (B lane-half pairs: each lane decodes one fragment of the pair), chosen
+// the same way (2026-10-20): Q4_K 238 VGPRs, Q5_K 240, Q6_K 244, no scratch. dense-prefill-bench on Qwen3.8-27B
+// UD-Q4_K_XL tensors against m128_w8_f2 (gfx1151, performance mode): Q5_K K = 5120 N = 10240 1.516 -> 1.390 ms at
+// 512 tokens and 6.380 -> 5.591 ms at 2048, Q5_K K = 17408 N = 5120 2.535 -> 2.330 / 10.348 -> 10.015 ms, Q6_K
+// K = 6144 N = 5120 1.010 -> 0.860 / 3.999 -> 3.758 ms, Q4_K K = 5120 N = 10240 1.466 -> 1.277 / 5.812 -> 5.390 ms.
+// IQ4_XS measured no faster (2.982 -> 3.170 ms at 512 tokens), so it keeps m128_w8_f2.
+static constexpr int dp_rf_m128_sb(int fmt) {
+    return fmt == DP_Q4_K || fmt == DP_Q4_K_R64 ? 1 : fmt == DP_Q5_K ? 2 : 0;
+}
+
 #define DP_SWIGLU(NAME, FMT, MT, NW, NF, SB)                                                                        \
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                    \
     NAME(const _Float16 * __restrict__ x, const uint8_t * __restrict__ w_gate,                               \
-         const uint8_t * __restrict__ w_up, float * __restrict__ out, _Float16 * __restrict__ out16, DP_ARGS) { \
-        const DpParams p = { K, N, T, in_nb_t, out_nb_t, w_nb_n };                                           \
+         const uint8_t * __restrict__ w_up, float * __restrict__ out, _Float16 * __restrict__ out16, DP_ARGS, \
+         uint32_t group_m) {                                                                                 \
+        const DpParams p = { K, N, T, in_nb_t, out_nb_t, w_nb_n, group_m };                                  \
         dense_gemm<FMT, MT, NW, NF, true, SB>(x, w_gate, w_up, nullptr, nullptr, out, out16, p);                 \
     }
 
@@ -771,6 +805,14 @@ DP_INST_M128(q8_0, DP_Q8_0)
 DP_INST_M128(iq4_xs, DP_IQ4_XS)
 DP_INST_M128(iq4_nl, DP_IQ4_NL)
 DP_INST_M128(q3_k, DP_Q3_K)
+
+// m128_w8_f2_sb: Q4_K, Q5_K, Q6_K (see dp_rf_m128_sb)
+#define DP_INST_M128_SB(fname, FMT) \
+    DP_MM_RF(hrx_dp_mm_##fname##_m128_w8_f2_sb, FMT, 128, 8, 2, true, dp_rf_m128_sb(FMT))
+DP_INST_M128_SB(q4_k, DP_Q4_K)
+DP_INST_M128_SB(q4_k_r64, DP_Q4_K_R64)
+DP_INST_M128_SB(q5_k, DP_Q5_K)
+DP_INST_M128_SB(q6_k, DP_Q6_K)
 
 // x (f32, n elements) -> f16, for the matmuls' shared f16 activation copy. Four elements per thread; any n.
 extern "C" __global__ void __launch_bounds__(256) hrx_dp_f32_to_f16(const float * __restrict__ x, _Float16 * __restrict__ y,

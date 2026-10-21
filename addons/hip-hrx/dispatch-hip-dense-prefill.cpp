@@ -29,6 +29,9 @@
 // Measured 2026-10-19 on gfx1151: Qwen3.8-27B UD-Q4_K_XL pp512/2048/4096 +4.1/+4.7/+4.4%, Qwen3-4B IQ4_XS and
 // Q5_K_M +0.6..2.3%, outputs identical (KLD and greedy). =0 turns it off, =2 takes it for every such batch
 // (the unconditional rule, for A/B).
+// GGML_HRX_HIP_DENSE_PREFILL_GROUP: workgroup raster groups for large batches (see group_tokens).
+// GGML_HRX_HIP_DENSE_PREFILL_M128_SB (default 1): Q4_K / Q5_K / Q6_K take the m128_w8_f2_sb variant of that tile (see
+// m128_sb); 0 keeps m128_w8_f2.
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "dispatch_registration/common/dispatch-mul-mat-id-common.h"
@@ -150,9 +153,19 @@ bool m128_fits(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
     return m128_mode() == 1 && N >= 1024 && workgroups >= 16 && !(type == GGML_TYPE_IQ4_XS && K >= 8192);
 }
 
+// Formats with an m128_w8_f2_sb build (B lane-half pairs), measured faster than m128_w8_f2 (kernels/hrx_dense_prefill.hip,
+// dp_rf_m128_sb). GGML_HRX_HIP_DENSE_PREFILL_M128_SB=0 keeps m128_w8_f2 for them (A/B).
+bool m128_sb(ggml_type type) {
+    static const bool enabled = [] {
+        const char * env = std::getenv("GGML_HRX_HIP_DENSE_PREFILL_M128_SB");
+        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
+    }();
+    return enabled && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K);
+}
+
 Tile mm_tile(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
     if (m128_fits(type, K, N, tokens)) {
-        return { 128, 8, 2, false };
+        return { 128, 8, 2, m128_sb(type) };
     }
     if (type == GGML_TYPE_Q6_K && tokens >= 256) {
         return { 128, 4, 1, false };  // Q6_K decode is the expensive part: more row reuse per weight fragment
@@ -161,6 +174,38 @@ Tile mm_tile(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
         return { 64, 8, 2, true };
     }
     return { 64, 4, 2, false };
+}
+
+// Raster groups for large batches (engine #390, kernels/hrx_dense_prefill.hip dense_gemm): the workgroups of
+// one dispatch run in groups of group_m row tiles, row tile fastest, so a weight fragment is fetched about once
+// per group_m * MT tokens and the group's rows of x stay cached while it walks the columns.
+// GGML_HRX_HIP_DENSE_PREFILL_GROUP: unset = 256-token groups when the f16 x is larger than 32 MiB, 0 = the plain
+// order always, N > 0 = N-token groups (rounded down to whole tiles) for every batch.
+// dense-prefill-bench, Qwen3.8-27B UD-Q4_K_XL tensors, gfx1151 performance mode, 2026-10-20 (plain -> 256-token
+// groups): 4096 tokens Q5_K mm K = 5120 N = 10240 15.00 -> 12.48 ms, N = 17408 25.31 -> 21.32 ms, Q5_K swiglu
+// 46.68 -> 38.69 ms, Q6_K mm K = 6144 10.74 -> 7.94 ms; Q5_K mm K = 17408 at 1024 tokens 5.52 -> 5.01 ms; within
+// +-3% at up to 2048 tokens with x <= 32 MiB, where Q6_K K = 6144 at 1024 tokens measured 2.05 -> 2.27 ms
+// (so those keep the plain order).
+int64_t group_tokens(int64_t K, int64_t tokens) {
+    static const int64_t value = [] {
+        const char * env = std::getenv("GGML_HRX_HIP_DENSE_PREFILL_GROUP");
+        return env == nullptr || *env == '\0' ? int64_t{ -1 } : static_cast<int64_t>(std::atoll(env));
+    }();
+    if (value >= 0) {
+        return value;
+    }
+    constexpr int64_t kGroupedInputBytes = int64_t{ 32 } << 20;
+    return tokens * K * static_cast<int64_t>(sizeof(ggml_fp16_t)) > kGroupedInputBytes ? 256 : 0;
+}
+
+int64_t group_m(const Tile & t, int64_t K, int64_t tokens) {
+    const int64_t g = group_tokens(K, tokens);
+    if (g <= 0) {
+        return 0;
+    }
+    const int64_t row_tiles = (tokens + t.mt - 1) / t.mt;
+    const int64_t m         = g / t.mt > 0 ? g / t.mt : 1;
+    return m < row_tiles ? m : 0;  // one group = the plain order
 }
 
 Tile swiglu_tile(int64_t tokens) {
@@ -250,7 +295,8 @@ void register_kernels() {
                           { "n" },
                           { "n" },
                           launch_convert });
-    const Tile mm_tiles[]     = { { 64, 4, 2, false }, { 64, 8, 2, true }, { 128, 4, 1, false }, { 128, 8, 2, false } };
+    const Tile mm_tiles[]     = { { 64, 4, 2, false }, { 64, 8, 2, true }, { 128, 4, 1, false }, { 128, 8, 2, false },
+                                  { 128, 8, 2, true } };
     const Tile swiglu_tiles[] = { { 128, 8, 1, true }, { 64, 8, 1, true } };
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
                             GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S }) {
@@ -258,9 +304,14 @@ void register_kernels() {
             if (type == GGML_TYPE_IQ3_S && t.mt == 128 && t.nf == 2) {
                 continue;  // not built (see mm_tile)
             }
+            if (t.mt == 128 && t.nf == 2 && t.sb && type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
+                type != GGML_TYPE_Q6_K) {
+                continue;  // m128_w8_f2_sb is built for these three only
+            }
             std::vector<const char *> params = shape_parameter_names();
             params.push_back("has_bias");
             params.push_back("has_residual");
+            params.push_back("group_m");
             register_checked_hip_kernel({ intern(symbol(false, type, t)),
                                   kCodeObject,
                                   { { "input", ResourceAccess::Read },
@@ -273,6 +324,8 @@ void register_kernels() {
                                   launch_for(t) });
         }
         for (const Tile & t : swiglu_tiles) {
+            std::vector<const char *> params = shape_parameter_names();
+            params.push_back("group_m");
             register_checked_hip_kernel({ intern(symbol(true, type, t)),
                                   kCodeObject,
                                   { { "input", ResourceAccess::Read },
@@ -280,7 +333,7 @@ void register_kernels() {
                                     { "up_weight", ResourceAccess::Read },
                                     { "output", ResourceAccess::Write },
                                     { "f16_output", ResourceAccess::Write } },
-                                  shape_parameter_names(),
+                                  params,
                                   { "N", "T" },
                                   launch_for(t) });
         }
@@ -453,6 +506,7 @@ bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
     if (!put_shape(dispatch, root.K, root.N, root.T, *root.weight)) {
         return false;
     }
+    dispatch.kernel.integer_parameters.emplace("group_m", group_m(tile, root.K, root.T));
     dispatch.bindings.push_back(activation);
     dispatch.bindings.push_back({ gate.weight->id, 0, gate.weight->byte_count });
     dispatch.bindings.push_back({ up.weight->id, 0, up.weight->byte_count });
@@ -557,6 +611,7 @@ bool match_mm(const DispatchMatchContext & context, DispatchMatch & match) {
     }
     dispatch.kernel.integer_parameters.emplace("has_bias", bias != nullptr ? 1 : 0);
     dispatch.kernel.integer_parameters.emplace("has_residual", residual != nullptr ? 1 : 0);
+    dispatch.kernel.integer_parameters.emplace("group_m", group_m(tile, m.K, m.T));
     dispatch.bindings.push_back(activation);
     dispatch.bindings.push_back({ m.weight->id, 0, m.weight->byte_count });
     // an unused bias / residual slot binds the weight (read-only; the kernel does not read it)
