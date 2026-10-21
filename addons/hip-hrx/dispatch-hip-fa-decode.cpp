@@ -80,8 +80,18 @@ bool kv_token_axis(const Value & kv, int64_t n_kv, int64_t kv_heads, bool & toke
     return false;
 }
 
-// Below this KV length the Loom decode-split kernel is as fast or faster (in-model profile, Qwen3-0.6B,
-// n_kv 256: Loom 12.2 us, fa_decode_d128 12.5 us); from it the HIP kernel takes over.
+// Below this KV length the Loom decode-split kernel is as fast or faster for an f16 cache (in-model
+// profile, Qwen3-0.6B, n_kv 256: Loom 12.2 us, fa_decode_d128 12.5 us); from it the HIP kernel takes over.
+// A q8_0 cache has no such fallback: below the threshold the node went to the scalar prompt kernel, which
+// measured 27% slower at depth 512 (Qwen3-4B q8_0 54.9 vs 75.3 tok/s f16), so q8_0 uses its own floor.
+int64_t min_kv_q8() {
+    static const int64_t v = [] {
+        const char * env = std::getenv("GGML_HRX_HIP_FA_MIN_KV_Q8");
+        return env != nullptr ? static_cast<int64_t>(std::atoll(env)) : static_cast<int64_t>(1);
+    }();
+    return v;
+}
+
 int64_t min_kv() {
     static const int64_t v = [] {
         const char * env = std::getenv("GGML_HRX_HIP_FA_MIN_KV");
@@ -226,7 +236,7 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
                v->nb[0] != 2 || v->nb[2] != kD * 2 || v->nb[1] != static_cast<size_t>(Hkv * kD * 2)) {
         return false;
     }
-    if (n_kv < min_kv()) {
+    if (n_kv < (kv_q8 ? min_kv_q8() : min_kv())) {
         return false;
     }
     const int  mode = (!kv_q8 && Hq / Hkv == 8) ? gqa_mode() : 0;
