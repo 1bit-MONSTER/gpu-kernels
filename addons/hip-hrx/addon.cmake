@@ -106,3 +106,10 @@ endif()
 add_executable(ggml-hrx-attn-masked-kv-check "${CMAKE_CURRENT_LIST_DIR}/tools/attn-masked-kv-check.cpp")
 target_link_libraries(ggml-hrx-attn-masked-kv-check PRIVATE ggml ggml-base)
 target_compile_features(ggml-hrx-attn-masked-kv-check PRIVATE cxx_std_17)
+
+# ggml-hrx-fa-prompt-bench: standalone check + timing of kernels/fa_prompt_f16.hip.
+add_executable(ggml-hrx-fa-prompt-bench "${CMAKE_CURRENT_LIST_DIR}/tools/fa-prompt-bench.cpp" hip/hip-code-objects.cpp)
+target_link_libraries(ggml-hrx-fa-prompt-bench PRIVATE hrx::hrx ggml-base)
+target_include_directories(ggml-hrx-fa-prompt-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(ggml-hrx-fa-prompt-bench PRIVATE cxx_std_17)
+add_dependencies(ggml-hrx-fa-prompt-bench ggml-hrx-hip-code-objects)
