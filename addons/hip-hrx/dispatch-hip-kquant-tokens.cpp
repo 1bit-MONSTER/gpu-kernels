@@ -1,0 +1,370 @@
+// Copyright 2026 bong-water-water-bong. All rights reserved.
+// Proprietary and confidential. Distributed only as compiled binaries under the
+// 1bit Binary License (LICENSE-BINARY).
+
+// 2..8-token K-quant / IQ4 projections (speculative-verify batches: MTP, draft models) ->
+// kernels/kquant_tokens_q8.hip.
+//
+//   hip.kquant_tokens.swiglu   (Fused MUL_MAT, 335): gate = MUL_MAT(Wg, x), up = MUL_MAT(Wu, x),
+//                              out = SWIGLU(gate, up) -> kqt_swiglu_<gate>_<up>
+//   hip.kquant_tokens.mm_add   (Fused MUL_MAT, 190): MUL_MAT(W, x) + its only consumer, a residual ADD
+//                              -> kqt_mm_<fmt> with has_add = 1
+//   hip.kquant_tokens.mm       (Fused MUL_MAT, 86):  the plain projection -> kqt_mm_<fmt>
+//
+// Weights: unmodified GGUF Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS or IQ4_NL rows; gate and up may differ. x: f32
+// [K, T] with T = 2..8 tokens, K a multiple of 256. The kernels read x as block_q8_1_x4: the input's Q8_1
+// alternate when a producer published one, else one standalone quantize that every projection of the same
+// input then shares. They take over from the Loom kquant_*_decode_tokens_f32 matchers (swiglu 315,
+// mul_mat_add 185, mul_mat 85), which dequantize to f32 and take one FMA per weight and token: on
+// Qwen3.8-27B a 4-token verify step cost 1.46x a one-token step (HRX dispatch profile 2026-10-21).
+// One-token decode keeps its own kernels (token_count 1 is declined here). Routing it here as well
+// (measured 2026-10-21) left Qwen3.8-27B decode at the same speed (12.20 tok/s) and did not make --mtp
+// output equal to plain decode on every prompt (other one-token kernels still differ in rounding), so it
+// was left out rather than change every model's one-token numerics.
+// Also used without a drafter: llama-server runs the last 4 prompt tokens of a recurrent (gated delta net)
+// or SWA model as their own batch, to checkpoint before them.
+// GGML_HRX_DISABLE_DISPATCH=hip.kquant_tokens turns all three off.
+
+#include "dispatch_registration/common/dispatch-mul-mat-common.h"
+#include "graph/graph-matcher.h"
+#include "hip-hrx-addon.h"
+#include "hip/hip-kernel-registry.h"
+
+#include "ggml.h"
+
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ggml::hrx {
+namespace {
+
+constexpr const char * kCodeObject = "kquant_tokens_q8";
+// Rows per workgroup and threads, matching KQT_MM_GEOMETRY / KQT_SW_GEOMETRY in the kernel file.
+constexpr uint32_t     kMmRows      = 2 * 8;
+constexpr uint32_t     kMmThreads   = 32 * 8;
+constexpr uint32_t     kSwRows      = 1 * 8;
+constexpr uint32_t     kSwThreads   = 32 * 8;
+constexpr int64_t      kMinTokens   = 2;
+constexpr int64_t      kMaxTokens   = 8;
+constexpr int64_t      kMaxInput    = 1 << 20;
+// Only fills CommonMulMatMatch::kernel; the match itself does not depend on it.
+constexpr KernelCatalogRef kAnyKernel = hip_kernel_ref("kqt_mm_q4k");
+
+const char * format_name(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_K: return "q4k";
+        case GGML_TYPE_Q5_K: return "q5k";
+        case GGML_TYPE_Q6_K: return "q6k";
+        case GGML_TYPE_IQ4_XS: return "iq4xs";
+        case GGML_TYPE_IQ4_NL: return "iq4nl";
+        case GGML_TYPE_Q3_K: return "q3k";
+        default: return nullptr;
+    }
+}
+
+constexpr const char * kFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k" };
+
+// Kernel names live for the process (catalog refs keep the pointer).
+const std::vector<std::string> & mm_names() {
+    static const std::vector<std::string> names = [] {
+        std::vector<std::string> v;
+        for (const char * f : kFormats) {
+            v.push_back(std::string("kqt_mm_") + f);
+        }
+        return v;
+    }();
+    return names;
+}
+
+const std::vector<std::string> & swiglu_names() {
+    static const std::vector<std::string> names = [] {
+        std::vector<std::string> v;
+        for (const char * g : kFormats) {
+            for (const char * u : kFormats) {
+                v.push_back(std::string("kqt_swiglu_") + g + "_" + u);
+            }
+        }
+        return v;
+    }();
+    return names;
+}
+
+const char * mm_symbol(ggml_type type) {
+    const char * f = format_name(type);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    for (const std::string & n : mm_names()) {
+        if (n == std::string("kqt_mm_") + f) {
+            return n.c_str();
+        }
+    }
+    return nullptr;
+}
+
+const char * swiglu_symbol(ggml_type gate, ggml_type up) {
+    const char * g = format_name(gate);
+    const char * u = format_name(up);
+    if (g == nullptr || u == nullptr) {
+        return nullptr;
+    }
+    const std::string want = std::string("kqt_swiglu_") + g + "_" + u;
+    for (const std::string & n : swiglu_names()) {
+        if (n == want) {
+            return n.c_str();
+        }
+    }
+    return nullptr;
+}
+
+bool launch_rows(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry, uint32_t rows,
+                 uint32_t threads) {
+    const auto n = parameters.find("output_size");
+    if (n == parameters.end() || n->second <= 0 || n->second % rows != 0 ||
+        n->second / rows > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    geometry.workgroup_count = { static_cast<uint32_t>(n->second / rows), 1, 1 };
+    geometry.workgroup_size  = { threads, 1, 1 };
+    return true;
+}
+
+bool launch_mm(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    return launch_rows(parameters, geometry, kMmRows, kMmThreads);
+}
+
+bool launch_swiglu(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    return launch_rows(parameters, geometry, kSwRows, kSwThreads);
+}
+
+bool distinct(const Value & a, const Value & b) {
+    return a.id != b.id && a.storage != b.storage;
+}
+
+bool uncovered(const DispatchMatchContext & context, const GraphNode * node) {
+    size_t index = 0;
+    return context.graph.index().node_index(node, index) && index < context.covered_nodes.size() &&
+           !context.covered_nodes[index];
+}
+
+// A value is ready at this root when its producer (looking through layout aliases) is a graph input or an
+// already-claimed node: a dispatch is emitted at its root's position.
+bool value_ready(const DispatchMatchContext & context, ValueId id) {
+    const Graph & graph = context.graph;
+    for (int depth = 0; depth < 16; ++depth) {
+        const GraphNode * producer = graph.index().producer(id);
+        if (producer == nullptr) {
+            return true;
+        }
+        size_t index = 0;
+        if (!graph.index().node_index(producer, index) || index >= context.covered_nodes.size()) {
+            return false;
+        }
+        if (context.covered_nodes[index]) {
+            return true;
+        }
+        if (!is_layout_alias_node(graph, *producer) || producer->inputs.empty()) {
+            return false;
+        }
+        id = producer->inputs[0];
+    }
+    return false;
+}
+
+// A 2..8-token MUL_MAT of a supported format.
+CommonMulMatMatch match_tokens_mul_mat(const DispatchMatchContext & context, const GraphNode * node) {
+    const CommonMulMatMatch m = common_match_mul_mat_any_format(context.graph, node, kAnyKernel, false);
+    if (!m.matched() || m.token_count < kMinTokens || m.token_count > kMaxTokens || format_name(m.weight->type) == nullptr ||
+        m.input_size % 256 != 0 || m.input_size > kMaxInput || m.output_size > std::numeric_limits<int32_t>::max() ||
+        m.weight->alias_source.value >= 0 || m.output->alias_source.value >= 0 || !distinct(*m.input, *m.weight) ||
+        !distinct(*m.output, *m.weight) || !distinct(*m.input, *m.output) || !value_ready(context, m.input->id)) {
+        return {};
+    }
+    return m;
+}
+
+bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
+    const Graph & graph = context.graph;
+    if (!graph.has_index()) {
+        return false;
+    }
+    const CommonMulMatMatch root = match_tokens_mul_mat(context, context.root_node);
+    if (!root.matched() || root.output_size % kSwRows != 0) {
+        return false;
+    }
+    const std::vector<const GraphNode *> & consumers = graph.index().consumers(context.root_node->output);
+    const GraphNode * glu = consumers.size() == 1 ? consumers.front() : nullptr;
+    BinaryKind        op;
+    if (glu == nullptr || glu->inputs.size() != 2 || !common_fused_binary_kind_from_params(glu->params, op) ||
+        op != BinaryKind::SwiGLU || !uncovered(context, glu)) {
+        return false;
+    }
+    const bool root_is_gate = glu->inputs[0] == context.root_node->output;
+    if (!root_is_gate && glu->inputs[1] != context.root_node->output) {
+        return false;
+    }
+    const ValueId     peer_id = root_is_gate ? glu->inputs[1] : glu->inputs[0];
+    const GraphNode * peer    = graph.index().producer(peer_id);
+    if (peer == nullptr || peer == context.root_node || !uncovered(context, peer) ||
+        graph.index().consumers(peer_id).size() != 1) {
+        return false;
+    }
+    const CommonMulMatMatch other = match_tokens_mul_mat(context, peer);
+    if (!other.matched() || other.input->id != root.input->id || other.input_size != root.input_size ||
+        other.output_size != root.output_size || other.token_count != root.token_count) {
+        return false;
+    }
+    const Value * output = common_graph_value(graph, glu->output);
+    if (output == nullptr || output->type != GGML_TYPE_F32 || !output->contiguous ||
+        !common_same_shape(*output, *root.output) || output->alias_source.value >= 0 ||
+        !distinct(*output, *root.input) || !distinct(*output, *root.weight) || !distinct(*output, *other.weight)) {
+        return false;
+    }
+    const CommonMulMatMatch & gate   = root_is_gate ? root : other;
+    const CommonMulMatMatch & up     = root_is_gate ? other : root;
+    const char *              symbol = swiglu_symbol(gate.weight->type, up.weight->type);
+    if (symbol == nullptr) {
+        return false;
+    }
+
+    DispatchBinding activation;
+    if (!common_prepare_q8_1_x4_input(context, *root.input, root.input_size, root.token_count, match, activation,
+                                      CommonQ8ActivationPolicy::AllowStandaloneQuantize)) {
+        return false;
+    }
+    for (const GraphNode * node : { context.root_node, peer, glu }) {
+        if (!append_covered_node_index_once(graph, context.covered_nodes, node, match.covered_nodes)) {
+            return false;
+        }
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(symbol));
+    dispatch.kernel.integer_parameters.emplace("input_size", root.input_size);
+    dispatch.kernel.integer_parameters.emplace("output_size", root.output_size);
+    dispatch.kernel.integer_parameters.emplace("token_count", root.token_count);
+    dispatch.bindings.push_back(activation);
+    dispatch.bindings.push_back({ gate.weight->id, 0, gate.weight->byte_count });
+    dispatch.bindings.push_back({ up.weight->id, 0, up.weight->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+bool match_mm_impl(const DispatchMatchContext & context, DispatchMatch & match, bool require_add) {
+    const Graph & graph = context.graph;
+    if (!graph.has_index()) {
+        return false;
+    }
+    const CommonMulMatMatch root = match_tokens_mul_mat(context, context.root_node);
+    if (!root.matched() || root.output_size % kMmRows != 0) {
+        return false;
+    }
+    const char * symbol = mm_symbol(root.weight->type);
+    if (symbol == nullptr) {
+        return false;
+    }
+    // Fold a following residual ADD (the projection's only consumer) into the store.
+    const Value *     addend = nullptr;
+    const Value *     output = root.output;
+    const GraphNode * add    = common_find_only_consumer_with_op(graph, root.output->id, GGML_OP_ADD);
+    if (add != nullptr && common_binary_node_is_add(*add) && uncovered(context, add)) {
+        const bool    root_is_lhs = add->inputs[0] == root.output->id;
+        const Value * other       = common_graph_value(graph, root_is_lhs ? add->inputs[1] : add->inputs[0]);
+        const Value * sum         = common_graph_value(graph, add->output);
+        if ((root_is_lhs || add->inputs[1] == root.output->id) && other != nullptr && sum != nullptr &&
+            other->type == GGML_TYPE_F32 && sum->type == GGML_TYPE_F32 && other->contiguous && sum->contiguous &&
+            common_same_shape(*root.output, *other) && common_same_shape(*root.output, *sum) &&
+            sum->alias_source.value < 0 && distinct(*sum, *root.weight) && distinct(*sum, *root.input) &&
+            value_ready(context, other->id)) {
+            addend = other;
+            output = sum;
+        } else {
+            add = nullptr;
+        }
+    } else {
+        add = nullptr;
+    }
+    if (require_add != (add != nullptr)) {
+        return false;
+    }
+
+    DispatchBinding activation;
+    if (!common_prepare_q8_1_x4_input(context, *root.input, root.input_size, root.token_count, match, activation,
+                                      CommonQ8ActivationPolicy::AllowStandaloneQuantize)) {
+        return false;
+    }
+    if (!append_covered_node_index_once(graph, context.covered_nodes, context.root_node, match.covered_nodes) ||
+        (add != nullptr && !append_covered_node_index_once(graph, context.covered_nodes, add, match.covered_nodes))) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(symbol));
+    dispatch.kernel.integer_parameters.emplace("input_size", root.input_size);
+    dispatch.kernel.integer_parameters.emplace("output_size", root.output_size);
+    dispatch.kernel.integer_parameters.emplace("token_count", root.token_count);
+    dispatch.kernel.integer_parameters.emplace("has_add", addend != nullptr ? 1 : 0);
+    dispatch.bindings.push_back(activation);
+    dispatch.bindings.push_back({ root.weight->id, 0, root.weight->byte_count });
+    // Without an ADD the kernel never reads the addend; the weight (read-only) stands in.
+    const Value * addend_binding = addend != nullptr ? addend : root.weight;
+    dispatch.bindings.push_back({ addend_binding->id, 0, addend_binding->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+bool match_mm(const DispatchMatchContext & context, DispatchMatch & match) {
+    return match_mm_impl(context, match, false);
+}
+
+bool match_mm_add(const DispatchMatchContext & context, DispatchMatch & match) {
+    return match_mm_impl(context, match, true);
+}
+
+}  // namespace
+
+void register_hip_kquant_tokens_dispatch(DispatchRegistryBuilder & registry) {
+    if (!hip_code_object_embedded(kCodeObject)) {
+        return;
+    }
+    for (const std::string & name : mm_names()) {
+        register_checked_hip_kernel({
+            name.c_str(),
+            kCodeObject,
+            { { "activation", ResourceAccess::Read },
+              { "weight", ResourceAccess::Read },
+              { "addend", ResourceAccess::Read },
+              { "output", ResourceAccess::Write } },
+            { "input_size", "output_size", "token_count", "has_add" },
+            { "output_size" },
+            launch_mm,
+        });
+    }
+    for (const std::string & name : swiglu_names()) {
+        register_checked_hip_kernel({
+            name.c_str(),
+            kCodeObject,
+            { { "activation", ResourceAccess::Read },
+              { "gate_weight", ResourceAccess::Read },
+              { "up_weight", ResourceAccess::Read },
+              { "output", ResourceAccess::Write } },
+            { "input_size", "output_size", "token_count" },
+            { "output_size" },
+            launch_swiglu,
+        });
+    }
+    // Above kquant.swiglu.decode_f32 (315) and the one-token hip.dense_kquant_swiglu (330, token_count 1 only).
+    registry.add({ "hip.kquant_tokens.swiglu", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 335, DispatchSource::Common,
+                   match_swiglu });
+    // Above kquant.mul_mat_add.decode_f32 (185) and common.mul_mat_postops.f32_f32_wmma (180).
+    registry.add({ "hip.kquant_tokens.mm_add", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 190, DispatchSource::Common,
+                   match_mm_add });
+    // Above kquant.mul_mat.decode_f32 (85), below every specialized projection matcher.
+    registry.add({ "hip.kquant_tokens.mm", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 86, DispatchSource::Common,
+                   match_mm });
+}
+
+}  // namespace ggml::hrx

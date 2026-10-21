@@ -30,15 +30,17 @@ constexpr const char * kCodeObject = "pad_f32";
 bool                   g_registered = false;
 
 bool launch_pad(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
-    const auto ne1 = parameters.find("ne1"), ne2 = parameters.find("ne2"), ne3 = parameters.find("ne3");
-    if (ne1 == parameters.end() || ne2 == parameters.end() || ne3 == parameters.end()) {
+    const auto ne0 = parameters.find("ne0"), ne1 = parameters.find("ne1"), ne2 = parameters.find("ne2"),
+               ne3 = parameters.find("ne3");
+    if (ne0 == parameters.end() || ne1 == parameters.end() || ne2 == parameters.end() || ne3 == parameters.end()) {
         return false;
     }
     const int64_t rows = ne1->second * ne2->second * ne3->second;
-    if (rows <= 0 || rows > (1 << 30)) {
+    if (rows <= 0 || rows > (1 << 24) || ne0->second <= 0 || ne0->second > (1 << 20)) {
         return false;
     }
-    geometry.workgroup_count = { static_cast<uint32_t>((rows + 7) / 8), 1, 1 };
+    // kernels/pad_f32.hip: one workgroup per 1024 columns of one output row
+    geometry.workgroup_count = { static_cast<uint32_t>((ne0->second + 1023) / 1024), static_cast<uint32_t>(rows), 1 };
     geometry.workgroup_size  = { 256, 1, 1 };
     return true;
 }
@@ -117,7 +119,7 @@ void register_hip_pad_dispatch(DispatchRegistryBuilder & registry) {
         kCodeObject,
         { { "x", ResourceAccess::Read }, { "y", ResourceAccess::Write } },
         { "ne0", "ne1", "ne2", "ne3", "lp0", "lp1", "lp2", "lp3", "rp0", "rp1", "rp2", "rp3" },
-        { "ne1", "ne2", "ne3" },
+        { "ne0", "ne1", "ne2", "ne3" },
         launch_pad,
     });
     g_registered = true;

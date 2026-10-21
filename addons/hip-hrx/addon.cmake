@@ -58,6 +58,13 @@ target_include_directories(ggml-hrx-zaya-dense-bench PRIVATE . "${CMAKE_CURRENT_
 target_compile_features(ggml-hrx-zaya-dense-bench PRIVATE cxx_std_17)
 add_dependencies(ggml-hrx-zaya-dense-bench ggml-hrx-hip-code-objects)
 
+# ggml-hrx-kquant-tokens-bench: standalone check + timing of kernels/kquant_tokens_q8.hip on real GGUF tensors.
+add_executable(ggml-hrx-kquant-tokens-bench "${CMAKE_CURRENT_LIST_DIR}/tools/kquant-tokens-bench.cpp" hip/hip-code-objects.cpp)
+target_link_libraries(ggml-hrx-kquant-tokens-bench PRIVATE hrx::hrx ggml-base)
+target_include_directories(ggml-hrx-kquant-tokens-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(ggml-hrx-kquant-tokens-bench PRIVATE cxx_std_17)
+add_dependencies(ggml-hrx-kquant-tokens-bench ggml-hrx-hip-code-objects)
+
 # ggml-hrx-dense-prefill-bench: standalone check + timing of kernels/hrx_dense_prefill.hip on real GGUF tensors.
 add_executable(ggml-hrx-dense-prefill-bench "${CMAKE_CURRENT_LIST_DIR}/tools/dense-prefill-bench.cpp")
 target_link_libraries(ggml-hrx-dense-prefill-bench PRIVATE hrx::hrx ggml-base)
