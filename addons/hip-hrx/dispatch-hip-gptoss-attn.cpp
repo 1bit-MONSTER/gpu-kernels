@@ -17,6 +17,7 @@
 // GGML_HRX_DISABLE_DISPATCH=hip.gptoss turns them off (with hip.gptoss_moe).
 
 #include "hip-hrx-addon.h"
+#include "hip-node-sources.h"
 #include "hip/hip-kernel-registry.h"
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
@@ -511,15 +512,17 @@ bool launch_attn_sink(const std::map<std::string, int64_t> & parameters, HipLaun
 bool match_attn_sink(const DispatchMatchContext & context, DispatchMatch & match) {
     const Graph &     graph = context.graph;
     const GraphNode * fa    = context.root_node;
-    if (!graph.has_index() || fa == nullptr || fa->op != GGML_OP_FLASH_ATTN_EXT || fa->inputs.size() != 5) {
+    // q, k, v, mask and sinks in src[0..4] (hip-node-sources.h)
+    if (!graph.has_index() || fa == nullptr || fa->op != GGML_OP_FLASH_ATTN_EXT ||
+        !node_sources_end_at(graph, *fa, 5)) {
         return false;
     }
     const FlashAttnExtParams * params = op_params_as<FlashAttnExtParams>(fa->params);
-    const Value *              q      = common_graph_value(graph, fa->inputs[0]);
-    const Value *              k      = common_graph_value(graph, fa->inputs[1]);
-    const Value *              v      = common_graph_value(graph, fa->inputs[2]);
-    const Value *              mask   = common_graph_value(graph, fa->inputs[3]);
-    const Value *              sinks  = common_graph_value(graph, fa->inputs[4]);
+    const Value *              q      = node_source(graph, *fa, 0);
+    const Value *              k      = node_source(graph, *fa, 1);
+    const Value *              v      = node_source(graph, *fa, 2);
+    const Value *              mask   = node_source(graph, *fa, 3);
+    const Value *              sinks  = node_source(graph, *fa, 4);
     const Value *              out    = common_graph_value(graph, fa->output);
     if (params == nullptr || q == nullptr || k == nullptr || v == nullptr || mask == nullptr || sinks == nullptr ||
         out == nullptr || params->max_bias != 0.0f || params->logit_softcap != 0.0f) {
@@ -630,7 +633,7 @@ bool match_attn_sink(const DispatchMatchContext & context, DispatchMatch & match
 
 void register_hip_gptoss_attn_dispatch(DispatchRegistryBuilder & registry) {
     if (hip_code_object_embedded("gptoss_qkv_decode")) {
-        register_hip_kernel({ "gptoss_qkv_q8_0_f32",
+        register_checked_hip_kernel({ "gptoss_qkv_q8_0_f32",
                               "gptoss_qkv_decode",
                               { { "wq", ResourceAccess::Read },
                                 { "wk", ResourceAccess::Read },
@@ -650,7 +653,7 @@ void register_hip_gptoss_attn_dispatch(DispatchRegistryBuilder & registry) {
                        match_qkv });
     }
     if (hip_code_object_embedded("gptoss_router_decode")) {
-        register_hip_kernel({ "gptoss_router_f32",
+        register_checked_hip_kernel({ "gptoss_router_f32",
                               "gptoss_router_decode",
                               { { "a", ResourceAccess::Read },
                                 { "b", ResourceAccess::Read },
@@ -670,7 +673,7 @@ void register_hip_gptoss_attn_dispatch(DispatchRegistryBuilder & registry) {
                        DispatchSource::Common, match_router });
     }
     if (hip_code_object_embedded("gptoss_attn_sink_decode")) {
-        register_hip_kernel({ "gptoss_attn_sink_decode_d64",
+        register_checked_hip_kernel({ "gptoss_attn_sink_decode_d64",
                               "gptoss_attn_sink_decode",
                               { { "q", ResourceAccess::Read },
                                 { "k", ResourceAccess::Read },

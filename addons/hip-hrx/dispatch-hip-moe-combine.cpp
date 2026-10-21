@@ -244,13 +244,13 @@ void register_hip_moe_combine_dispatch(DispatchRegistryBuilder & registry) {
         return;
     }
     static const std::vector<const char *> kWorkload = { "n_size", "n_tokens" };
-    register_hip_kernel({ "hrx_moe_weighted_sum",
+    register_checked_hip_kernel({ "hrx_moe_weighted_sum",
                           "hrx_moe_combine",
                           { { "experts", ResourceAccess::Read }, { "weights", ResourceAccess::Read }, { "output", ResourceAccess::Write } },
                           { "n_size", "routes", "y_s1", "y_s2", "w_s1", "w_s2", "out_s1" },
                           kWorkload,
                           launch_rows_tokens });
-    register_hip_kernel({ "hrx_shexp_gate_add",
+    register_checked_hip_kernel({ "hrx_shexp_gate_add",
                           "hrx_moe_combine",
                           { { "moe", ResourceAccess::Read },
                             { "shexp", ResourceAccess::Read },

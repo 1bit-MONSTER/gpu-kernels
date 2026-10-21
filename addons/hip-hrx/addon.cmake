@@ -5,6 +5,10 @@
 # Included at the end of ggml-hrx's hip/ggml-hrx-hip.cmake when GGML_HRX_HIP_ADDON_DIR points here.
 # Relative source paths resolve against ggml/src/ggml-hrx; add-on files use CMAKE_CURRENT_LIST_DIR.
 
+# hip-abi-check.cpp checks every registration against the code object of each embedded target.
+string(REPLACE ";" "," _ggml_hrx_hip_addon_targets "${GGML_HRX_HIP_TARGETS}")
+target_compile_definitions(ggml-hrx PRIVATE GGML_HRX_HIP_ADDON_TARGETS="${_ggml_hrx_hip_addon_targets}")
+
 # Standalone check + timing of the dense decode HIP kernels on real GGUF tensors.
 add_executable(ggml-hrx-dense-decode-bench "${CMAKE_CURRENT_LIST_DIR}/tools/dense-decode-bench.cpp" hip/hip-code-objects.cpp)
 target_link_libraries(ggml-hrx-dense-decode-bench PRIVATE hrx::hrx ggml-base)

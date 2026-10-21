@@ -437,7 +437,7 @@ void register_hip_qkv_rope_dispatch(DispatchRegistryBuilder & registry) {
     }
     const HipLaunchFunction launches[] = { launch_w32r1, launch_w8r1, launch_w8r2, launch_w32r4, launch_w16r2 };
     for (size_t i = 0; i < sizeof(kVariants) / sizeof(kVariants[0]); ++i) {
-        register_hip_kernel({
+        register_checked_hip_kernel({
             kVariants[i].symbol,
             "qkv_rope_decode",
             { { "activation", ResourceAccess::Read },

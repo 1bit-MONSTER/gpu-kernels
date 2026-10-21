@@ -289,7 +289,7 @@ void register_hip_gemv_add_norm_dispatch(DispatchRegistryBuilder & registry) {
         return;
     }
     for (size_t i = 0; i < kVariantCount; ++i) {
-        register_hip_kernel({
+        register_checked_hip_kernel({
             kVariants[i].symbol,
             "gemv_add_norm_decode",
             { { "activation", ResourceAccess::Read },

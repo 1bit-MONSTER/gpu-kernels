@@ -145,7 +145,7 @@ void register_hip_softmax_mask_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded(kCodeObject)) {
         return;
     }
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "softmax_mask_f32",
         kCodeObject,
         { { "x", ResourceAccess::Read }, { "mask", ResourceAccess::Read }, { "y", ResourceAccess::Write } },

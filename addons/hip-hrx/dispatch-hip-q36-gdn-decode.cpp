@@ -316,7 +316,7 @@ void register_hip_q36_gdn_decode_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("q36_gdn_decode")) {
         return;
     }
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "q36_gdn_decode_f32",
         "q36_gdn_decode",
         { { "q", ResourceAccess::Read },

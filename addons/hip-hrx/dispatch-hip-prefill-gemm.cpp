@@ -91,7 +91,7 @@ void register_prefill_kernel(const PrefillKernel & k) {
         bindings.push_back({ "up_weight", ResourceAccess::Read });
     }
     bindings.push_back({ "output", ResourceAccess::Write });
-    register_hip_kernel({ k.symbol, kCodeObject, bindings, launch_parameter_names(), { "N", "E", "T" }, k.launch });
+    register_checked_hip_kernel({ k.symbol, kCodeObject, bindings, launch_parameter_names(), { "N", "E", "T" }, k.launch });
 }
 
 const PrefillKernel * mmid_kernel_for(ggml_type type) {
@@ -448,7 +448,7 @@ void register_hip_prefill_gemm_dispatch(DispatchRegistryBuilder & registry) {
     std::vector<const char *> mm_parameters = launch_parameter_names();
     mm_parameters.push_back("has_bias");
     mm_parameters.push_back("has_residual");
-    register_hip_kernel({ kMmQ8_0,
+    register_checked_hip_kernel({ kMmQ8_0,
                           kCodeObject,
                           { { "input", ResourceAccess::Read },
                             { "weight", ResourceAccess::Read },

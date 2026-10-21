@@ -475,7 +475,7 @@ void register_hip_zaya_router_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("zaya_router_decode")) {
         return;
     }
-    register_hip_kernel({ kRouterKernel,
+    register_checked_hip_kernel({ kRouterKernel,
                           "zaya_router_decode",
                           { { "down", ResourceAccess::Read },
                             { "eda", ResourceAccess::Read },

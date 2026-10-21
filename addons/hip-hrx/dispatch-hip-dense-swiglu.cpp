@@ -209,7 +209,7 @@ void register_hip_dense_kquant_swiglu_dispatch(DispatchRegistryBuilder & registr
         return;
     }
     for (const char * symbol : { kQ4Q4, kQ5Q5, kQ4Q5, kQ5Q4 }) {
-        register_hip_kernel({
+        register_checked_hip_kernel({
             symbol,
             "dense_decode_kquant",
             { { "activation", ResourceAccess::Read },

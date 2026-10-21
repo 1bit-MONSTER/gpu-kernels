@@ -86,7 +86,7 @@ void register_hip_mul_mat_rows_dispatch(DispatchRegistryBuilder & registry) {
         return;
     }
     for (const char * name : { "hip_mul_mat_rows_f32_f32", "hip_mul_mat_rows_f16_f32" }) {
-        register_hip_kernel({ name,
+        register_checked_hip_kernel({ name,
                               "hip_mul_mat_rows_f32",
                               { { "weight", ResourceAccess::Read },
                                 { "input", ResourceAccess::Read },

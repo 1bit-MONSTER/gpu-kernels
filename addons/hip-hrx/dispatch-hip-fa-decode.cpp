@@ -20,6 +20,7 @@
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "graph/graph-matcher.h"
 #include "hip-hrx-addon.h"
+#include "hip-node-sources.h"
 #include "hip/hip-kernel-registry.h"
 
 #include "ggml.h"
@@ -170,17 +171,19 @@ DispatchBinding view(const Value * v) {
 bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match) {
     const Graph &     graph = context.graph;
     const GraphNode * node  = context.root_node;
-    if (!graph.has_index() || node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || node->inputs.size() != 4) {
+    // q, k, v and the mask in src[0..3], no sinks (src[4]): node->inputs drops null sources (hip-node-sources.h)
+    if (!graph.has_index() || node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT ||
+        !node_sources_end_at(graph, *node, 4)) {
         return false;
     }
     const FlashAttnExtParams * fp = op_params_as<FlashAttnExtParams>(node->params);
     if (fp == nullptr || fp->max_bias != 0.0f || fp->logit_softcap != 0.0f || !std::isfinite(fp->scale)) {
         return false;
     }
-    const Value * q    = value_of(graph, node->inputs[0]);
-    const Value * k    = value_of(graph, node->inputs[1]);
-    const Value * v    = value_of(graph, node->inputs[2]);
-    const Value * mask = value_of(graph, node->inputs[3]);
+    const Value * q    = node_source(graph, *node, 0);
+    const Value * k    = node_source(graph, *node, 1);
+    const Value * v    = node_source(graph, *node, 2);
+    const Value * mask = node_source(graph, *node, 3);
     const Value * out  = value_of(graph, node->output);
     if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || out == nullptr || q->type != GGML_TYPE_F32 ||
         !((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
@@ -319,17 +322,18 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
 bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & match) {
     const Graph &     graph = context.graph;
     const GraphNode * node  = context.root_node;
-    if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || node->inputs.size() != 4) {
+    // q, k, v and the mask in src[0..3], no sinks (src[4]): node->inputs drops null sources (hip-node-sources.h)
+    if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !node_sources_end_at(graph, *node, 4)) {
         return false;
     }
     const FlashAttnExtParams * fp = op_params_as<FlashAttnExtParams>(node->params);
     if (fp == nullptr || fp->max_bias != 0.0f || fp->logit_softcap != 0.0f || !std::isfinite(fp->scale)) {
         return false;
     }
-    const Value * q    = value_of(graph, node->inputs[0]);
-    const Value * k    = value_of(graph, node->inputs[1]);
-    const Value * v    = value_of(graph, node->inputs[2]);
-    const Value * mask = value_of(graph, node->inputs[3]);
+    const Value * q    = node_source(graph, *node, 0);
+    const Value * k    = node_source(graph, *node, 1);
+    const Value * v    = node_source(graph, *node, 2);
+    const Value * mask = node_source(graph, *node, 3);
     const Value * out  = value_of(graph, node->output);
     if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || out == nullptr) { return false; }  // null
     if (q->type != GGML_TYPE_F32) { return false; }           // q-ne0
@@ -449,7 +453,7 @@ bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & ma
 void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
     const bool fa_decode = hip_code_object_embedded("fa_decode");
     if (fa_decode) {
-        register_hip_kernel({
+        register_checked_hip_kernel({
             "fa_decode_d128_v2u4",
         "fa_decode",
         { { "q", ResourceAccess::Read },
@@ -467,7 +471,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
         });
     }
     if (fa_decode && hip_code_object_embedded("fa_decode_gqa")) {
-        register_hip_kernel({
+        register_checked_hip_kernel({
             "fa_decode_gqa_g8_u2",
             "fa_decode_gqa",
             { { "q", ResourceAccess::Read },
@@ -485,7 +489,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
         });
     }
     if (hip_code_object_embedded("fa_decode_q8")) {
-        register_hip_kernel({
+        register_checked_hip_kernel({
             "fa_decode_q8_d128",   // block-wise q8_0 loads; fa_decode_q8_d128_v2u4 is the f16 v2 body
             "fa_decode_q8",
             { { "q", ResourceAccess::Read },
@@ -508,7 +512,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
     }
 
     if (hip_code_object_embedded("fa_prompt_q8")) {
-        register_hip_kernel({
+        register_checked_hip_kernel({
             "fa_prompt_q8_d64",
             "fa_prompt_q8",
             { { "q", ResourceAccess::Read },
@@ -521,7 +525,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
             { "n_q", "Hq" },
             launch_fa_prompt,
         });
-        register_hip_kernel({
+        register_checked_hip_kernel({
             "fa_prompt_q8_mla",
             "fa_prompt_q8",
             { { "q", ResourceAccess::Read },
@@ -534,7 +538,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
             { "n_q", "Hq" },
             launch_fa_prompt_mla,
         });
-        register_hip_kernel({
+        register_checked_hip_kernel({
             "fa_prompt_q8_d256",
             "fa_prompt_q8",
             { { "q", ResourceAccess::Read },
@@ -547,7 +551,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
             { "n_q", "Hq" },
             launch_fa_prompt_small,
         });
-        register_hip_kernel({
+        register_checked_hip_kernel({
             "fa_prompt_q8_d128",
             "fa_prompt_q8",
             { { "q", ResourceAccess::Read },

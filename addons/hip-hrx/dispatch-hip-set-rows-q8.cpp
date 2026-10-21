@@ -95,7 +95,7 @@ void register_hip_set_rows_q8_dispatch(DispatchRegistryBuilder &) {
     if (!hip_code_object_embedded(kCodeObject)) {
         return;
     }
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "set_rows_q8",
         kCodeObject,
         { { "rows", ResourceAccess::Read },

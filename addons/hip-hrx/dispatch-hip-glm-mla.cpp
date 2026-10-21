@@ -17,6 +17,7 @@
 // GGML_HRX_DISABLE_DISPATCH=hip.glm_mla turns both off.
 
 #include "hip-hrx-addon.h"
+#include "hip-node-sources.h"
 #include "hip/hip-kernel-registry.h"
 
 #include "dispatch_registration/common/dispatch-rope-utils.h"
@@ -599,17 +600,18 @@ bool launch_qkv_a(const std::map<std::string, int64_t> & parameters, HipLaunchGe
 bool match_attn(const DispatchMatchContext & context, DispatchMatch & match) {
     const Graph &     graph = context.graph;
     const GraphNode * root  = context.root_node;
-    if (root == nullptr || root->op != GGML_OP_FLASH_ATTN_EXT || root->inputs.size() != 4) {
+    // q, k, v and the mask in src[0..3], no sinks (src[4]): node->inputs drops null sources (hip-node-sources.h)
+    if (root == nullptr || root->op != GGML_OP_FLASH_ATTN_EXT || !node_sources_end_at(graph, *root, 4)) {
         return false;
     }
     const FlashAttnExtParams * params = op_params_as<FlashAttnExtParams>(root->params);
     if (params == nullptr || params->max_bias != 0.0f || params->logit_softcap != 0.0f) {
         return false;
     }
-    const Value * q    = value_of(graph, root->inputs[0]);
-    const Value * k    = value_of(graph, root->inputs[1]);
-    const Value * v    = value_of(graph, root->inputs[2]);
-    const Value * mask = value_of(graph, root->inputs[3]);
+    const Value * q    = node_source(graph, *root, 0);
+    const Value * k    = node_source(graph, *root, 1);
+    const Value * v    = node_source(graph, *root, 2);
+    const Value * mask = node_source(graph, *root, 3);
     const Value * out  = value_of(graph, root->output);
     if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || out == nullptr) {
         return false;
@@ -745,7 +747,7 @@ void register_hip_glm_mla_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("glm_mla_decode")) {
         return;
     }
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "glm_mla_prep_f32",
         "glm_mla_decode",
         { { "q", ResourceAccess::Read },
@@ -761,7 +763,7 @@ void register_hip_glm_mla_dispatch(DispatchRegistryBuilder & registry) {
         { "heads" },
         launch_prep,
     });
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "glm_mla_attn_partial_f32",
         "glm_mla_decode",
         { { "qcur", ResourceAccess::Read },
@@ -773,7 +775,7 @@ void register_hip_glm_mla_dispatch(DispatchRegistryBuilder & registry) {
         { "chunks" },
         launch_attn,
     });
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "glm_mla_vb_combine_f32",
         "glm_mla_decode",
         { { "part_o", ResourceAccess::Read },
@@ -784,7 +786,7 @@ void register_hip_glm_mla_dispatch(DispatchRegistryBuilder & registry) {
         { "heads", "flags" },
         launch_combine,
     });
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "glm_mla_qkv_a_q8",
         "glm_mla_decode",
         { { "act_q8", ResourceAccess::Read },

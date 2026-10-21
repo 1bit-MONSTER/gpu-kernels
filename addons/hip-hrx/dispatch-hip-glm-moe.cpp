@@ -693,7 +693,7 @@ void register_hip_glm_moe_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("glm_moe_decode")) {
         return;
     }
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "glm_moe_router_f32",
         "glm_moe_decode",
         { { "x", ResourceAccess::Read },
@@ -707,7 +707,7 @@ void register_hip_glm_moe_dispatch(DispatchRegistryBuilder & registry) {
         { "n_expert" },
         launch_router,
     });
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "glm_moe_tail_q6_k",
         "glm_moe_decode",
         { { "experts", ResourceAccess::Read },
@@ -725,7 +725,7 @@ void register_hip_glm_moe_dispatch(DispatchRegistryBuilder & registry) {
         launch_tail,
     });
     if (hip_code_object_embedded("glm_norm_q8")) {
-        register_hip_kernel({
+        register_checked_hip_kernel({
             "glm_norm_q8_f32",
             "glm_norm_q8",
             { { "x", ResourceAccess::Read },
@@ -741,7 +741,7 @@ void register_hip_glm_moe_dispatch(DispatchRegistryBuilder & registry) {
     }
     registry.add({ "hip.glm_moe.router", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 650, DispatchSource::Common,
                    match_router });
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "glm_moe_sum_f32",
         "glm_moe_decode",
         { { "experts", ResourceAccess::Read },

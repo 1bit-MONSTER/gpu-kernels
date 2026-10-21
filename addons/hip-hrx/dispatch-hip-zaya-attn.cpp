@@ -12,6 +12,7 @@
 #include "graph/graph-matcher.h"
 #include "graph/op-params.h"
 #include "hip-hrx-addon.h"
+#include "hip-node-sources.h"
 #include "hip/hip-kernel-registry.h"
 #include "zaya-decode-dispatches.h"
 
@@ -62,13 +63,15 @@ bool kv_view(const Value * v, int64_t cells, int64_t heads, size_t align, int64_
 bool match_attn(const DispatchMatchContext & context, DispatchMatch & match) {
     const Graph &     graph = context.graph;
     const GraphNode * fa    = context.root_node;
-    if (fa == nullptr || !graph.has_index() || fa->op != GGML_OP_FLASH_ATTN_EXT || fa->inputs.size() != 4) {
+    // q, k, v and the mask in src[0..3], no sinks (src[4]): node->inputs drops null sources (hip-node-sources.h)
+    if (fa == nullptr || !graph.has_index() || fa->op != GGML_OP_FLASH_ATTN_EXT ||
+        !node_sources_end_at(graph, *fa, 4)) {
         return false;
     }
-    const Value * q    = common_graph_value(graph, fa->inputs[0]);
-    const Value * k    = common_graph_value(graph, fa->inputs[1]);
-    const Value * v    = common_graph_value(graph, fa->inputs[2]);
-    const Value * mask = common_graph_value(graph, fa->inputs[3]);
+    const Value * q    = node_source(graph, *fa, 0);
+    const Value * k    = node_source(graph, *fa, 1);
+    const Value * v    = node_source(graph, *fa, 2);
+    const Value * mask = node_source(graph, *fa, 3);
     const Value * out  = common_graph_value(graph, fa->output);
     const FlashAttnExtParams * params = op_params_as<FlashAttnExtParams>(fa->params);
     if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || out == nullptr || params == nullptr ||
@@ -133,7 +136,7 @@ void register_hip_zaya_attn_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("zaya_attn_decode")) {
         return;
     }
-    register_hip_kernel({ kAttnKernel,
+    register_checked_hip_kernel({ kAttnKernel,
                           "zaya_attn_decode",
                           { { "q", ResourceAccess::Read },
                             { "k", ResourceAccess::Read },

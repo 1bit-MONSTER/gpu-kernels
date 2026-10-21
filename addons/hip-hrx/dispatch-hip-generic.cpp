@@ -174,7 +174,7 @@ bool match_hip_ssm_conv(const DispatchMatchContext & context, DispatchMatch & ma
 
 void register_hip_generic_dispatches(DispatchRegistryBuilder & registry) {
     if (hip_code_object_embedded("hip_concat_f32")) {
-        register_hip_kernel({
+        register_checked_hip_kernel({
             "hip_concat_f32",
             "hip_concat_f32",
             { { "a", ResourceAccess::Read }, { "b", ResourceAccess::Read }, { "dst", ResourceAccess::Write } },
@@ -188,7 +188,7 @@ void register_hip_generic_dispatches(DispatchRegistryBuilder & registry) {
                        match_hip_concat });
     }
     if (hip_code_object_embedded("hip_ssm_conv_f32")) {
-        register_hip_kernel({
+        register_checked_hip_kernel({
             "hip_ssm_conv_f32",
             "hip_ssm_conv_f32",
             { { "x", ResourceAccess::Read }, { "w", ResourceAccess::Read }, { "out", ResourceAccess::Write } },

@@ -455,7 +455,7 @@ void register_hip_zaya_cca_prefill_dispatch(DispatchRegistryBuilder & registry) 
     if (!hip_code_object_embedded("zaya_cca_prefill_qk_f32")) {
         return;
     }
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "zaya_cca_prefill_qk_f32",
         "zaya_cca_prefill_qk_f32",
         { { "qraw", ResourceAccess::Read },

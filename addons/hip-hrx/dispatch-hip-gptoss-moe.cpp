@@ -397,7 +397,7 @@ void register_hip_gptoss_moe_dispatch(DispatchRegistryBuilder & registry) {
         return;
     }
     for (int64_t k : kSupportedK) {
-        register_hip_kernel({ gate_up_kernel(k),
+        register_checked_hip_kernel({ gate_up_kernel(k),
                               "gptoss_moe_decode",
                               { { "gate_weight", ResourceAccess::Read },
                                 { "up_weight", ResourceAccess::Read },
@@ -409,7 +409,7 @@ void register_hip_gptoss_moe_dispatch(DispatchRegistryBuilder & registry) {
                               { "n", "expert_count", "chunks_per_group", "alpha_bits", "limit_bits" },
                               { "n", "route_count", "chunks_per_group" },
                               launch_gate_up });
-        register_hip_kernel({ down_kernel(k),
+        register_checked_hip_kernel({ down_kernel(k),
                               "gptoss_moe_decode",
                               { { "weight", ResourceAccess::Read },
                                 { "bias", ResourceAccess::Read },
