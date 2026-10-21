@@ -16,6 +16,7 @@
 #include "graph/graph-matcher.h"
 #include "graph/op-params.h"
 #include "hip-hrx-addon.h"
+#include "hip-node-sources.h"
 #include "hip/hip-kernel-registry.h"
 #include "zaya-decode-dispatches.h"
 
@@ -476,8 +477,8 @@ bool rope_ok(const Graph & graph, const GraphNode * rope, ValueId input, const V
     if (rope == nullptr || rope->op != GGML_OP_ROPE || rope->inputs.size() < 2 || rope->inputs[0] != input) {
         return false;
     }
-    if (rope->inputs.size() > 2 && rope->inputs[2].value >= 0 && common_graph_value(graph, rope->inputs[2]) != nullptr) {
-        return false;  // frequency factors
+    if (!node_sources_end_at(graph, *rope, 2)) {
+        return false;  // frequency factors (src[2])
     }
     pos    = common_graph_value(graph, rope->inputs[1]);
     params = op_params_as<RopeParams>(rope->params);
@@ -619,7 +620,7 @@ void register_hip_zaya_cca_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("zaya_cca_decode")) {
         return;
     }
-    register_hip_kernel({ kCcaKernel,
+    register_checked_hip_kernel({ kCcaKernel,
                           "zaya_cca_decode",
                           { { "qraw", ResourceAccess::Read },
                             { "kraw", ResourceAccess::Read },

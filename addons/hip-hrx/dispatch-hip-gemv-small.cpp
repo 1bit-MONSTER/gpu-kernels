@@ -237,7 +237,7 @@ void register_hip_gemv_small_dispatch(DispatchRegistryBuilder & registry) {
     static const std::vector<const char *> kLaunch   = { "k_size", "n_size", "t_count", "w_s1", "x_s1", "group_log2" };
     static const std::vector<const char *> kWorkload = { "n_size", "group_log2" };
     for (const Format & f : kFormats) {
-        register_hip_kernel({ f.plain,
+        register_checked_hip_kernel({ f.plain,
                               "hrx_gemv_small",
                               { { "weight", ResourceAccess::Read },
                                 { "input", ResourceAccess::Read },
@@ -245,7 +245,7 @@ void register_hip_gemv_small_dispatch(DispatchRegistryBuilder & registry) {
                               kLaunch,
                               kWorkload,
                               launch_gemv_small });
-        register_hip_kernel({ f.add,
+        register_checked_hip_kernel({ f.add,
                               "hrx_gemv_small",
                               { { "weight", ResourceAccess::Read },
                                 { "input", ResourceAccess::Read },

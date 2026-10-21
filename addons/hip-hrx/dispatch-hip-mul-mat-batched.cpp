@@ -104,7 +104,7 @@ void register_hip_mul_mat_batched_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded(kCodeObject)) {
         return;
     }
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "mul_mat_batched_f32",
         kCodeObject,
         { { "w", ResourceAccess::Read }, { "x", ResourceAccess::Read }, { "y", ResourceAccess::Write } },

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "hip-abi-check.h"
 #include "hip/hip-dispatches.h"
 
 #include <cstdint>

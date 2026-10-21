@@ -243,14 +243,14 @@ void register_hip_hyperconn_dispatch(DispatchRegistryBuilder & registry) {
     hip_declare_eager_op(GGML_OP_DSV4_HC_PRE);
     hip_declare_eager_op(GGML_OP_DSV4_HC_POST);
     static const std::vector<const char *> kWorkload = { "n_embd", "n_tokens" };
-    register_hip_kernel({ "hrx_hc_pre_gated",
+    register_checked_hip_kernel({ "hrx_hc_pre_gated",
                           "hrx_hyperconn",
                           { { "x", ResourceAccess::Read }, { "gate", ResourceAccess::Read }, { "output", ResourceAccess::Write } },
                           { "n_embd", "hc", "x_s1", "x_s2", "g_s1", "g_s2", "out_s1", "scale_bits" },
                           kWorkload,
                           launch_hc });
     const std::vector<const char *> post_launch = { "n_embd", "hc", "x_s1", "r_s1", "r_s2", "p_s1", "out_s1", "out_s2" };
-    register_hip_kernel({ "hrx_hc_post",
+    register_checked_hip_kernel({ "hrx_hc_post",
                           "hrx_hyperconn",
                           { { "x", ResourceAccess::Read },
                             { "residual", ResourceAccess::Read },
@@ -262,7 +262,7 @@ void register_hip_hyperconn_dispatch(DispatchRegistryBuilder & registry) {
     std::vector<const char *> inject_launch = post_launch;
     inject_launch.push_back("post_scale_bits");
     inject_launch.push_back("post_mul_bits");
-    register_hip_kernel({ "hrx_hc_post_inject",
+    register_checked_hip_kernel({ "hrx_hc_post_inject",
                           "hrx_hyperconn",
                           { { "x", ResourceAccess::Read },
                             { "residual", ResourceAccess::Read },

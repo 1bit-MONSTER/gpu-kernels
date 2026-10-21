@@ -272,7 +272,7 @@ void register_hip_zaya_qkv_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("zaya_qkv_decode")) {
         return;
     }
-    register_hip_kernel({ kQkvKernel,
+    register_checked_hip_kernel({ kQkvKernel,
                           "zaya_qkv_decode",
                           { { "h", ResourceAccess::Read },
                             { "norm_weight", ResourceAccess::Read },

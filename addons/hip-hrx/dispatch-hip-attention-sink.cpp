@@ -77,7 +77,7 @@ void register_hip_attention_sink_kernels(DispatchRegistryBuilder &) {
         return;
     }
     for (const char * symbol : { "hrx_attention_sink_d64", "hrx_attention_sink_d128" }) {
-        register_hip_kernel({
+        register_checked_hip_kernel({
             symbol,
             kCodeObject,
             { { "query", ResourceAccess::Read },

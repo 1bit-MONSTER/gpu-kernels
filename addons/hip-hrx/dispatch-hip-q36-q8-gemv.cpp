@@ -171,7 +171,7 @@ void register_hip_q36_q8_gemv_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("q36_q8_0_gemv")) {
         return;
     }
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "q36_q8_0_gemv_f32",
         "q36_q8_0_gemv",
         { { "weight", ResourceAccess::Read },

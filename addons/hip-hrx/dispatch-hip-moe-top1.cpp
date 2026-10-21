@@ -422,7 +422,7 @@ void register_hip_moe_top1_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("moe_top1_q8")) {
         return;
     }
-    register_hip_kernel({ kSwiGLUQ4K,
+    register_checked_hip_kernel({ kSwiGLUQ4K,
                           "moe_top1_q8",
                           { { "activation", ResourceAccess::Read },
                             { "weight", ResourceAccess::Read },
@@ -433,7 +433,7 @@ void register_hip_moe_top1_dispatch(DispatchRegistryBuilder & registry) {
                           { "output_size", "rows_per_workgroup", "threads" },
                           launch_top1 });
     for (const char * symbol : { kDownQ4K, kDownQ6K }) {
-        register_hip_kernel({ symbol,
+        register_checked_hip_kernel({ symbol,
                               "moe_top1_q8",
                               { { "activation", ResourceAccess::Read },
                                 { "weight", ResourceAccess::Read },
@@ -445,7 +445,7 @@ void register_hip_moe_top1_dispatch(DispatchRegistryBuilder & registry) {
                               launch_top1 });
     }
     for (const char * symbol : { kDownResQ4K, kDownResQ6K }) {
-        register_hip_kernel({ symbol,
+        register_checked_hip_kernel({ symbol,
                               "moe_top1_q8",
                               { { "activation", ResourceAccess::Read },
                                 { "weight", ResourceAccess::Read },

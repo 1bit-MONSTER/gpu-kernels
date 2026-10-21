@@ -281,7 +281,7 @@ void register_hip_gptoss_rope_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("gptoss_rope_kv_decode")) {
         return;
     }
-    register_hip_kernel({ "gptoss_rope_kv_decode_d64",
+    register_checked_hip_kernel({ "gptoss_rope_kv_decode_d64",
                           "gptoss_rope_kv_decode",
                           { { "pos", ResourceAccess::Read },
                             { "k_idx", ResourceAccess::Read },

@@ -244,7 +244,7 @@ void register_kernels() {
         return;
     }
     done = true;
-    register_hip_kernel({ kConvertKernel,
+    register_checked_hip_kernel({ kConvertKernel,
                           kCodeObject,
                           { { "input", ResourceAccess::Read }, { "output", ResourceAccess::Write } },
                           { "n" },
@@ -261,7 +261,7 @@ void register_kernels() {
             std::vector<const char *> params = shape_parameter_names();
             params.push_back("has_bias");
             params.push_back("has_residual");
-            register_hip_kernel({ intern(symbol(false, type, t)),
+            register_checked_hip_kernel({ intern(symbol(false, type, t)),
                                   kCodeObject,
                                   { { "input", ResourceAccess::Read },
                                     { "weight", ResourceAccess::Read },
@@ -273,7 +273,7 @@ void register_kernels() {
                                   launch_for(t) });
         }
         for (const Tile & t : swiglu_tiles) {
-            register_hip_kernel({ intern(symbol(true, type, t)),
+            register_checked_hip_kernel({ intern(symbol(true, type, t)),
                                   kCodeObject,
                                   { { "input", ResourceAccess::Read },
                                     { "gate_weight", ResourceAccess::Read },

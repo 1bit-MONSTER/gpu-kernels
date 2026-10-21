@@ -98,7 +98,7 @@ void register_hip_l2_norm_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded(kCodeObject)) {
         return;
     }
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "l2_norm_f32",
         kCodeObject,
         { { "x", ResourceAccess::Read }, { "y", ResourceAccess::Write } },

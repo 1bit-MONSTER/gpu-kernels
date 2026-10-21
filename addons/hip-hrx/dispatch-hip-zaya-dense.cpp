@@ -260,7 +260,7 @@ void register_hip_zaya_dense_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("zaya_decode_dense")) {
         return;
     }
-    register_hip_kernel({ kAttnOutKernel,
+    register_checked_hip_kernel({ kAttnOutKernel,
                           "zaya_decode_dense",
                           { { "x", ResourceAccess::Read },
                             { "weight", ResourceAccess::Read },
@@ -274,7 +274,7 @@ void register_hip_zaya_dense_dispatch(DispatchRegistryBuilder & registry) {
                           { "input_size", "output_size", "with_rr2" },
                           { "output_size", "rows_per_workgroup", "threads" },
                           launch_rows });
-    register_hip_kernel({ kNormGemvKernel,
+    register_checked_hip_kernel({ kNormGemvKernel,
                           "zaya_decode_dense",
                           { { "res", ResourceAccess::Read },
                             { "norm_weight", ResourceAccess::Read },

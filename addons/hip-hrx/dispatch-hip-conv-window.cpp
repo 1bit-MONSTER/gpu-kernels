@@ -187,7 +187,7 @@ void register_hip_conv_window_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("hrx_conv_window")) {
         return;
     }
-    register_hip_kernel({ "hrx_conv_window_silu",
+    register_checked_hip_kernel({ "hrx_conv_window_silu",
                           "hrx_conv_window",
                           { { "state", ResourceAccess::Read },
                             { "x", ResourceAccess::Read },

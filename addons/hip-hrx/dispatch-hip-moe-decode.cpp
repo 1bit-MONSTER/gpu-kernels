@@ -207,7 +207,7 @@ void register_hip_moe_decode_dispatch(DispatchRegistryBuilder & registry) {
     static const std::vector<const char *> kWorkload = { "output_size", "route_count", "token_count",
                                                          "rows_per_workgroup" };
     for (const FormatKernels & f : kFormats) {
-        register_hip_kernel({ f.mmid,
+        register_checked_hip_kernel({ f.mmid,
                               "moe_decode_mmid",
                               { { "weight", ResourceAccess::Read },
                                 { "input", ResourceAccess::Read },
@@ -216,7 +216,7 @@ void register_hip_moe_decode_dispatch(DispatchRegistryBuilder & registry) {
                               kLaunch,
                               kWorkload,
                               launch_moe_decode });
-        register_hip_kernel({ f.swiglu,
+        register_checked_hip_kernel({ f.swiglu,
                               "moe_decode_mmid",
                               { { "gate_weight", ResourceAccess::Read },
                                 { "up_weight", ResourceAccess::Read },

@@ -294,7 +294,7 @@ void register_hip_q36_moe_tail_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("q36_moe_tail")) {
         return;
     }
-    register_hip_kernel({
+    register_checked_hip_kernel({
         "q36_moe_tail_q8_0_f32",
         "q36_moe_tail",
         { { "experts", ResourceAccess::Read },
