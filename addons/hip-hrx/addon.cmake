@@ -44,6 +44,13 @@ target_include_directories(ggml-hrx-fa-decode-bench PRIVATE . "${CMAKE_CURRENT_B
 target_compile_features(ggml-hrx-fa-decode-bench PRIVATE cxx_std_17)
 add_dependencies(ggml-hrx-fa-decode-bench ggml-hrx-hip-code-objects)
 
+# ggml-hrx-fa-decode-d256-bench: standalone check + timing of kernels/fa_decode_d256.hip.
+add_executable(ggml-hrx-fa-decode-d256-bench "${CMAKE_CURRENT_LIST_DIR}/tools/fa-decode-d256-bench.cpp" hip/hip-code-objects.cpp)
+target_link_libraries(ggml-hrx-fa-decode-d256-bench PRIVATE hrx::hrx ggml-base)
+target_include_directories(ggml-hrx-fa-decode-d256-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(ggml-hrx-fa-decode-d256-bench PRIVATE cxx_std_17)
+add_dependencies(ggml-hrx-fa-decode-d256-bench ggml-hrx-hip-code-objects)
+
 # ggml-hrx-moe-top1-bench: standalone check + timing of kernels/moe_top1_q8.hip on real GGUF expert tensors.
 add_executable(ggml-hrx-moe-top1-bench "${CMAKE_CURRENT_LIST_DIR}/tools/moe-top1-bench.cpp" hip/hip-code-objects.cpp)
 target_link_libraries(ggml-hrx-moe-top1-bench PRIVATE hrx::hrx ggml-base)
