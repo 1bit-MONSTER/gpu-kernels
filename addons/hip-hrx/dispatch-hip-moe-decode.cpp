@@ -10,6 +10,14 @@
 // WMMA MUL_MAT_ID matchers (150 / 200) and below the model-specific qwen3_moe routed-FFN
 // kernels (900+), which already run at about the same speed on their shapes.
 // GGML_HRX_DISABLE_DISPATCH=hip.moe_decode turns both off.
+//
+// Batched decode (llama-server --parallel, 2..8 sequences in one step): the same kernels are also
+// registered as hip.moe_tokens.swiglu / hip.moe_tokens.mmid for token_count 2..8 only, above the
+// qwen3_moe routed-FFN WMMA matchers (gate_up 1000, down 900), which took those steps with
+// prompt-shaped f16 WMMA tiles. Qwen3-Coder-30B-A3B --parallel 4 (HRX dispatch profile 2026-10-22):
+// the two WMMA MUL_MAT_ID kernels were 18.5 of 26.8 ms per step. One-token decode keeps the
+// qwen3_moe decode kernels (1200 / 1150); prompts (> 8 tokens) keep the WMMA path.
+// GGML_HRX_DISABLE_DISPATCH=hip.moe_tokens turns the batched pair off.
 
 #include "dispatch_registration/common/dispatch-mul-mat-id-common.h"
 #include "hip-hrx-addon.h"
@@ -24,6 +32,8 @@ namespace ggml::hrx {
 namespace {
 
 constexpr int64_t kMaxTokens        = 4;
+constexpr int64_t kMinBatchedTokens = 2;     // hip.moe_tokens.*: batched decode steps only
+constexpr int64_t kMaxBatchedTokens = 8;     // grid z = token_count
 constexpr int64_t kMaxInputSize     = 8192;  // kMaxK of the kernel's LDS staging
 constexpr int64_t kLanesPerRowLog2  = 4;     // 16 lanes per row
 constexpr int64_t kThreadsPerGroup  = 128;
@@ -80,8 +90,12 @@ bool launch_moe_decode(const std::map<std::string, int64_t> & parameters, HipLau
 // (input_rows 1) or per route. One expert per token (ZAYA1-8B) stays on the Loom decode GEMV: it
 // already streams at ~186 GB/s there, and this kernel measured 28.3 vs 25.3 us per gate_up
 // dispatch (ZAYA tg128 93.0 -> 91.5 tok/s) from its per-workgroup activation staging.
-const FormatKernels * admit(const CommonMulMatIdMatch & m) {
-    if (!m.matched() || m.token_count < 1 || m.token_count > kMaxTokens || m.route_count < 2 || m.input_size > kMaxInputSize ||
+// Batched steps (min_tokens >= 2) also take one route per token (top-1: ZAYA1-8B, whose 2..8-token steps
+// otherwise ran the f32 WMMA MUL_MAT_ID, 9.7 of 33 ms per --parallel 4 step).
+const FormatKernels * admit(const CommonMulMatIdMatch & m, int64_t min_tokens = 1, int64_t max_tokens = kMaxTokens) {
+    const int64_t min_routes = min_tokens >= kMinBatchedTokens ? 1 : 2;
+    if (!m.matched() || m.token_count < min_tokens || m.token_count > max_tokens || m.route_count < min_routes ||
+        m.input_size > kMaxInputSize ||
         m.input_size % 32 != 0 || m.output_size < 1 || m.route_stride < m.route_count ||
         (m.input_route_count != 1 && m.input_route_count != m.route_count) ||
         m.route_ids->nb[0] != sizeof(int32_t)) {
@@ -89,6 +103,10 @@ const FormatKernels * admit(const CommonMulMatIdMatch & m) {
     }
     const FormatKernels * f = find_format(m.weight_format);
     if (f == nullptr || m.input_size % f->block_elems != 0) {
+        return nullptr;
+    }
+    // MXFP4 experts (gpt-oss) keep hip.gptoss_moe (240 / 239) on batched steps: not measured here
+    if (min_tokens >= kMinBatchedTokens && m.weight_format == CommonMulMatWeightFormat::MXFP4) {
         return nullptr;
     }
     return f;
@@ -111,9 +129,10 @@ size_t route_ids_bytes(const CommonMulMatIdMatch & m) {
     return static_cast<size_t>((m.token_count - 1) * m.route_stride + m.route_count) * sizeof(int32_t);
 }
 
-bool match_moe_decode_mmid(const DispatchMatchContext & context, DispatchMatch & match) {
+bool match_moe_mmid(const DispatchMatchContext & context, DispatchMatch & match, int64_t min_tokens,
+                    int64_t max_tokens) {
     const CommonMulMatIdMatch m = common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan);
-    const FormatKernels *     f = admit(m);
+    const FormatKernels *     f = admit(m, min_tokens, max_tokens);
     if (f == nullptr) {
         return false;
     }
@@ -137,10 +156,11 @@ bool glu_is_plain_swiglu(const GraphNode & glu) {
     return params == nullptr || !params->swapped;
 }
 
-bool match_moe_decode_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
+bool match_moe_swiglu(const DispatchMatchContext & context, DispatchMatch & match, int64_t min_tokens,
+                      int64_t max_tokens) {
     const Graph &             graph = context.graph;
     const CommonMulMatIdMatch root  = common_match_mul_mat_id_any_format(graph, context.root_node, context.plan);
-    const FormatKernels *     f     = admit(root);
+    const FormatKernels *     f     = admit(root, min_tokens, max_tokens);
     if (f == nullptr) {
         return false;
     }
@@ -197,6 +217,22 @@ bool match_moe_decode_swiglu(const DispatchMatchContext & context, DispatchMatch
     return true;
 }
 
+bool match_moe_decode_mmid(const DispatchMatchContext & context, DispatchMatch & match) {
+    return match_moe_mmid(context, match, 1, kMaxTokens);
+}
+
+bool match_moe_decode_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
+    return match_moe_swiglu(context, match, 1, kMaxTokens);
+}
+
+bool match_moe_tokens_mmid(const DispatchMatchContext & context, DispatchMatch & match) {
+    return match_moe_mmid(context, match, kMinBatchedTokens, kMaxBatchedTokens);
+}
+
+bool match_moe_tokens_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
+    return match_moe_swiglu(context, match, kMinBatchedTokens, kMaxBatchedTokens);
+}
+
 }  // namespace
 
 void register_hip_moe_decode_dispatch(DispatchRegistryBuilder & registry) {
@@ -233,6 +269,11 @@ void register_hip_moe_decode_dispatch(DispatchRegistryBuilder & registry) {
                    DispatchSource::Common, match_moe_decode_swiglu });
     registry.add({ "hip.moe_decode.mmid", GGML_OP_MUL_MAT_ID, DispatchMatchKind::SingleOp, 160,
                    DispatchSource::Common, match_moe_decode_mmid });
+    // Fused so they are tried with (and above) the routed-FFN WMMA matchers, which are Fused too
+    registry.add({ "hip.moe_tokens.swiglu", GGML_OP_MUL_MAT_ID, DispatchMatchKind::Fused, 1250,
+                   DispatchSource::Common, match_moe_tokens_swiglu });
+    registry.add({ "hip.moe_tokens.mmid", GGML_OP_MUL_MAT_ID, DispatchMatchKind::Fused, 1160,
+                   DispatchSource::Common, match_moe_tokens_mmid });
 }
 
 }  // namespace ggml::hrx
