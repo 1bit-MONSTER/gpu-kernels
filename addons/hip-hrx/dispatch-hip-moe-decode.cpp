@@ -34,6 +34,11 @@ namespace {
 constexpr int64_t kMaxTokens        = 4;
 constexpr int64_t kMinBatchedTokens = 2;     // hip.moe_tokens.*: batched decode steps only
 constexpr int64_t kMaxBatchedTokens = 8;     // grid z = token_count
+// Top-1 models (ZAYA1-8B) on the batched kernels: 08-token steps gain ~36 % (152.8 -> 207.4 aggdec),
+// but 2- and 4-token steps lose 2-3 % (136.5 -> 133.5, 199.4 -> 193.5) because this kernel stages the
+// activation per workgroup and there is too little work per dispatch to pay for it - the same trade the
+// one-token path already declines. So route_count 1 is admitted from 5 tokens up only.
+constexpr int64_t kMinTop1BatchedTokens = 5;
 constexpr int64_t kMaxInputSize     = 8192;  // kMaxK of the kernel's LDS staging
 constexpr int64_t kLanesPerRowLog2  = 4;     // 16 lanes per row
 constexpr int64_t kThreadsPerGroup  = 128;
@@ -93,7 +98,8 @@ bool launch_moe_decode(const std::map<std::string, int64_t> & parameters, HipLau
 // Batched steps (min_tokens >= 2) also take one route per token (top-1: ZAYA1-8B, whose 2..8-token steps
 // otherwise ran the f32 WMMA MUL_MAT_ID, 9.7 of 33 ms per --parallel 4 step).
 const FormatKernels * admit(const CommonMulMatIdMatch & m, int64_t min_tokens = 1, int64_t max_tokens = kMaxTokens) {
-    const int64_t min_routes = min_tokens >= kMinBatchedTokens ? 1 : 2;
+    const bool    batched    = min_tokens >= kMinBatchedTokens;
+    const int64_t min_routes = batched ? (m.token_count >= kMinTop1BatchedTokens ? 1 : 2) : 2;
     if (!m.matched() || m.token_count < min_tokens || m.token_count > max_tokens || m.route_count < min_routes ||
         m.input_size > kMaxInputSize ||
         m.input_size % 32 != 0 || m.output_size < 1 || m.route_stride < m.route_count ||
