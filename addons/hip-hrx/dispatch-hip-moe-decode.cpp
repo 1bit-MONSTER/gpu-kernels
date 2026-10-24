@@ -3,7 +3,7 @@
 // 1bit Binary License (LICENSE-BINARY).
 
 // Decode MUL_MAT_ID (1..4 tokens) on HIP kernels (kernels/moe_decode_mmid.hip), native GGUF
-// Q4_K / Q5_K / Q5_1 / Q6_K / Q8_0 / MXFP4 / IQ4_NL / IQ3_S expert weights:
+// Q4_K / Q5_K / Q5_1 / Q6_K / Q8_0 / MXFP4 / NVFP4 / Q2_0 / IQ4_NL / IQ3_S expert weights:
 //   hip.moe_decode.swiglu  gate MUL_MAT_ID + up MUL_MAT_ID + GLU(swiglu) -> one dispatch
 //   hip.moe_decode.mmid    a single MUL_MAT_ID
 // Both read the route ids directly (no routing tables). Priorities sit above the Loom decode /
@@ -56,6 +56,11 @@ constexpr FormatKernels kFormats[] = {
     { CommonMulMatWeightFormat::Q6K, "moe_decode_mmid_q6_k", "moe_decode_swiglu_q6_k", 4, 256 },
     { CommonMulMatWeightFormat::Q8_0, "moe_decode_mmid_q8_0", "moe_decode_swiglu_q8_0", 4, 32 },
     { CommonMulMatWeightFormat::MXFP4, "moe_decode_mmid_mxfp4", "moe_decode_swiglu_mxfp4", 4, 32 },
+    // NVFP4: 64-value super-blocks (four 16-value groups); the unit is the same 32 values as the other
+    // 4-bit formats, so the same R applies
+    { CommonMulMatWeightFormat::NVFP4, "moe_decode_mmid_nvfp4", "moe_decode_swiglu_nvfp4", 4, 64 },
+    // Q2_0: 64-value 18-byte blocks, the same 32-value unit
+    { CommonMulMatWeightFormat::Q2_0, "moe_decode_mmid_q2_0", "moe_decode_swiglu_q2_0", 4, 64 },
     { CommonMulMatWeightFormat::Q5_1, "moe_decode_mmid_q5_1", "moe_decode_swiglu_q5_1", 4, 32 },
     { CommonMulMatWeightFormat::Q5K, "moe_decode_mmid_q5_k", "moe_decode_swiglu_q5_k", 2, 256 },
     { CommonMulMatWeightFormat::IQ4_NL, "moe_decode_mmid_iq4_nl", "moe_decode_swiglu_iq4_nl", 4, 32 },

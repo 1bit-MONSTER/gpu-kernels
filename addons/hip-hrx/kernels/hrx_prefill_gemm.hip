@@ -29,6 +29,8 @@
 #include <stdint.h>
 
 #include "hrx_build_metadata.h"
+#include "nvfp4_decode.h"
+#include "q2_0_decode.h"
 
 typedef _Float16 half16 __attribute__((ext_vector_type(16)));
 typedef _Float16 half8 __attribute__((ext_vector_type(8)));
@@ -42,6 +44,8 @@ typedef float    float8 __attribute__((ext_vector_type(8)));
 #define HRX_FMT_Q5_K  5
 #define HRX_FMT_IQ4_NL 6  // Qwen3.8-Flash-Next UD-IQ4_XS routed ffn_down
 #define HRX_FMT_IQ3_S  7  // Qwen3.8-Flash-Next UD-IQ4_XS routed ffn_gate / ffn_up
+#define HRX_FMT_NVFP4  8  // Qwen3.8-27B-QUASAR-NVFP4 linears (e4m3 group scales)
+#define HRX_FMT_Q2_0   9  // 18-byte 64-value blocks, f16 d, 2-bit codes (value code - 1)
 
 // formats with a per-block min term (Q4_K/Q5_K: - dmin * m, Q5_1: + m), applied through activation block sums
 #define HRX_FMT_HAS_MIN(F) ((F) == HRX_FMT_Q4_K || (F) == HRX_FMT_Q5_1 || (F) == HRX_FMT_Q5_K)
@@ -114,6 +118,8 @@ static __device__ __forceinline__ half16 codes_to_half16(const uint32_t (&c)[4],
 // MXFP4: the scale is folded into b0/b1 (exact) and the WMMAs accumulate straight into the f32
 // result; lanes whose scale cannot be folded get zero codes there and are flagged in unfolded
 // (wave-uniform: any lane), then handled by a separate scaled pass from q / s0 (rare).
+// NVFP4: one e4m3 group scale per 16 values, so s0 scales the first fragment's WMMA result and s1
+// the second's (neither scale is a power of two, so nothing can be folded into the codes).
 struct WeightBlock {
     half16 b0, b1;
     float  s0, s1, mn;
@@ -142,6 +148,8 @@ static __device__ __forceinline__ void mxfp4_codes(const uint4 & qv, uint32_t lu
     o1 = __builtin_bit_cast(half16, h1);
 }
 
+// NVFP4's code decode, group scale and raw unit fetch live in nvfp4_decode.h, shared with the unit
+// test (tools/test-nvfp4-blocks.hip).
 static __device__ __forceinline__ float f16_lo(uint32_t bits) {
     return (float) __builtin_bit_cast(half2v, bits)[0];
 }
@@ -164,6 +172,8 @@ template <> struct WeightRaw<HRX_FMT_Q5_1>  { uint32_t dm, qh, q[4]; };
 template <> struct WeightRaw<HRX_FMT_Q5_K>  { uint4 hd, lo, hi, hlo, hhi; };
 template <> struct WeightRaw<HRX_FMT_IQ4_NL> { uint32_t d[5]; uint32_t o; };
 template <> struct WeightRaw<HRX_FMT_IQ3_S>  { uint32_t q0, q1, signs, dbits, qh, sc; };
+template <> struct WeightRaw<HRX_FMT_NVFP4> : Nvfp4Raw {};  // nvfp4_decode.h
+template <> struct WeightRaw<HRX_FMT_Q2_0>  { uint32_t dbits, q0, q1; };
 
 // IQ3_S grid (512 entries of four odd magnitudes 1..15, one per byte). These values are part of the GGUF
 // IQ3_S format definition and are taken from ggml's ggml-common.h (iq3s_grid).
@@ -314,6 +324,17 @@ static __device__ __forceinline__ WeightRaw<FMT> fetch_weight_block(const uint8_
         r.qh    = sb[66 + j];
         r.signs = *(const u32_u *) (sb + 74 + 4 * j);
         r.sc    = (sb[106 + (j >> 1)] >> (4 * (j & 1))) & 0xFu;
+    } else if constexpr (FMT == HRX_FMT_NVFP4) {
+        // 36-byte super blocks (d[4] e4m3 group scales, qs[32]); the 32-wide unit kb & 1 covers groups
+        // 2u and 2u + 1, whose 16 code bytes are qs[16u .. 16u + 16). 36 bytes keep it 4-byte aligned.
+        nvfp4_load_unit(row, kb, r);
+    } else if constexpr (FMT == HRX_FMT_Q2_0) {
+        // 18-byte blocks (f16 d, qs[16]), 2-byte aligned; the 32-wide block kb is half kb & 1 of block kb / 2:
+        // the 8 code bytes at block + 2 + 8 (kb & 1) (unaligned dword loads, as for Q6_K)
+        const uint8_t * b = row + (size_t) (kb >> 1) * 18;
+        r.dbits = *(const u16_u *) b;
+        r.q0    = *(const u32_u *) (b + 2 + 8 * (kb & 1));
+        r.q1    = *(const u32_u *) (b + 6 + 8 * (kb & 1));
     } else {
         const uint8_t * b = row + (size_t) kb * 17;
         r.e = *(const u32_u *) b;  // scale byte in bits 0..7 (a full dword: no 16-bit register halves)
@@ -463,6 +484,25 @@ static __device__ __forceinline__ WeightBlock decode_weight_block(const WeightRa
         wb.b0 = codes_to_half16(c0, (_Float16) 128.0f);
         wb.b1 = codes_to_half16(c1, (_Float16) 128.0f);
         wb.s0 = f16_lo(r.dbits) * (float) (1 + 2 * r.sc);
+        wb.s1 = wb.s0;
+    } else if constexpr (FMT == HRX_FMT_NVFP4) {
+        // one e4m3 scale per 16-value group: s0 for elements 0..15, s1 for 16..31 (unlike every other
+        // format here but Q6_K these differ, so the WMMA result is scaled per fragment)
+        const uint32_t u = kb & 1;
+        nvfp4_codes(r.q, wb.b0, wb.b1);
+        wb.s0 = ue4m3_scale((r.d >> (16 * u)) & 0xFFu);
+        wb.s1 = ue4m3_scale((r.d >> (16 * u + 8)) & 0xFFu);
+    } else if constexpr (FMT == HRX_FMT_Q2_0) {
+        // codes 0..3 as exact f16 integers minus 1 (bias 1): byte i of q0 = elements 4i..4i+3 (0..15), q1 16..31
+        uint32_t c0[4], c1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            c0[i] = q2_0_spread(r.q0 >> (8 * i));
+            c1[i] = q2_0_spread(r.q1 >> (8 * i));
+        }
+        wb.b0 = codes_to_half16(c0, (_Float16) 1.0f);
+        wb.b1 = codes_to_half16(c1, (_Float16) 1.0f);
+        wb.s0 = f16_lo(r.dbits);
         wb.s1 = wb.s0;
     } else {  // MXFP4: e8m0 scale byte + 16 bytes of e2m1 code pairs
         // value = (e2m1 x2) * 2^(e - 128). e2m1 x2 (0 1 2 3 4 6 8 12) are f16 with a zero low byte; for
@@ -704,7 +744,7 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
                     #pragma unroll
                     for (int j = 0; j < NF; ++j) {
                         const WeightBlock & wb = wbs[j];
-                        if constexpr (FMT == HRX_FMT_Q6_K) {
+                        if constexpr (FMT == HRX_FMT_Q6_K || FMT == HRX_FMT_NVFP4) {
                             const float8 t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, wb.b0, (float8) 0.0f);
                             acc[i][j] += wb.s0 * t0;
                             const float8 t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, wb.b1, (float8) 0.0f);
@@ -832,5 +872,8 @@ HRX_PREFILL_MMID(hrx_prefill_mmid_iq3_s_m64_w4, HRX_FMT_IQ3_S, 64, 4, true)
 HRX_PREFILL_MMID_SWIGLU(hrx_prefill_mmid_swiglu_iq3_s_m64_w4, HRX_FMT_IQ3_S, 64, 4, true)
 // 128-row tiles: one 16-row weight fragment per wave (16 * waves weight rows), K chunks of 128
 HRX_PREFILL_MMID(hrx_prefill_mmid_mxfp4_m128_w8, HRX_FMT_MXFP4, 128, 8, true, 1, 128)
+HRX_PREFILL_MMID(hrx_prefill_mmid_nvfp4_m128_w8, HRX_FMT_NVFP4, 128, 8, true, 1, 128)
+HRX_PREFILL_MM(hrx_prefill_mm_nvfp4_m64_w4, HRX_FMT_NVFP4, 64, 4, true)
+HRX_PREFILL_MMID(hrx_prefill_mmid_q2_0_m64_w4, HRX_FMT_Q2_0, 64, 4, true)
 HRX_PREFILL_BMM(hrx_prefill_bmm_q8_0_m64_w4, HRX_FMT_Q8_0, 64, 4, true)
 HRX_PREFILL_MM(hrx_prefill_mm_q8_0_m64_w4, HRX_FMT_Q8_0, 64, 4, true)

@@ -12,7 +12,8 @@
 //
 // Weights: unmodified GGUF rows, one of Q4_K (144 B per 256 values), Q5_K (176 B), Q6_K (210 B, 2-byte
 // aligned), IQ4_XS (136 B), IQ4_NL (8 blocks of 18 B per 256 values), Q3_K (110 B, 2-byte aligned), Q8_0 (8 blocks
-// of 34 B per 256 values, plain projection only). Gate and up may differ.
+// of 34 B per 256 values, plain projection only), NVFP4 (4 super blocks of 36 B = 144 B), Q2_0 (4 blocks of 18 B = 72 B, 2-byte aligned). Gate and up may
+// differ; NVFP4 and Q2_0 pair only with themselves.
 // Activation: T rows of block_q8_1_x4 (per 128 values: halves d0 s0 d1 s1 d2 s2 d3 s3, then 128 int8),
 // the layout ggml-hrx's quantize_q8_1_x4 / rmsnorm_binary_q8_1_x4 write; row t starts at t * K/128 * 144.
 //
@@ -30,6 +31,10 @@
 //              128n+32q+64+16h (high nibbles, qh bits 2q+4): one 16-byte ql read serves both
 //   IQ4_XS/NL  sub-block s: values 32s (low nibbles) and 32s+16 (high nibbles)
 //   Q8_0       block s (32 values): values 32s..32s+15 and 32s+16..32s+31, one scale
+//   NVFP4      lane s owns groups 2(s%2), 2(s%2)+1 of super block s/2: values 32s (low nibbles of 8 bytes) and
+//              32s+16 (high nibbles of the same 8 bytes), each with its own UE4M3 group scale
+//   Q2_0       lane s owns half s%2 of block s/2: values 32s..32s+15 (code bytes 0..3) and 32s+16..32s+31
+//              (bytes 4..7), one f16 scale, value code - 1
 //   Q3_K       h = s/4, k = (s/2)%2, p = s%2: values 128h+64k+16p (qs bits 4k, hmask bit 4h+2k) and
 //              128h+64k+32+16p (qs bits 4k+2, hmask bit 4h+2k+1)
 // Both segments of a lane lie in the same 128-value activation group.
@@ -39,6 +44,8 @@
 
 #include "kqt_geometry.h"
 #include "hrx_build_metadata.h"
+#include "nvfp4_decode.h"
+#include "q2_0_decode.h"
 
 #ifndef KQT16_TOKEN_GROUP
 #define KQT16_TOKEN_GROUP 4
@@ -53,14 +60,16 @@ constexpr int      kIQ4XS     = 3;
 constexpr int      kIQ4NL     = 4;
 constexpr int      kQ3K       = 5;
 constexpr int      kQ80       = 6;
+constexpr int      kNVFP4     = 7;
+constexpr int      kQ2_0      = 8;
 
 template <int F> constexpr uint32_t block_bytes() {
     return F == kQ4K ? 144u : F == kQ5K ? 176u : F == kQ6K ? 210u : F == kIQ4XS ? 136u : F == kQ3K ? 110u :
-           F == kQ80 ? 272u : 144u;
+           F == kQ80 ? 272u : F == kQ2_0 ? 72u : 144u;  // NVFP4: four 36-byte super blocks
 }
 
 template <int F> constexpr bool is_signed() {
-    return F == kQ6K || F == kIQ4XS || F == kIQ4NL || F == kQ3K || F == kQ80;
+    return F == kQ6K || F == kIQ4XS || F == kIQ4NL || F == kQ3K || F == kQ80 || F == kNVFP4 || F == kQ2_0;
 }
 
 __device__ __forceinline__ float half_lo(uint32_t w) {
@@ -176,6 +185,20 @@ template <int F> __device__ __forceinline__ Raw load_raw(const uint8_t * blk, ui
         r.a.x              = *(const uint16_t *) q8;
         r.b                = load16_a2(q8 + 2u);
         r.c                = load16_a2(q8 + 18u);
+    } else if constexpr (F == kNVFP4) {
+        // super block s/2 (36 B, 4-byte aligned): its two group scales plus the 16 code bytes of groups
+        // 2(s%2) and 2(s%2)+1, contiguous. nvfp4_decode.h holds the layout.
+        Nvfp4Raw v;
+        nvfp4_load_unit(blk + 36u * (s >> 1), s & 1u, v);
+        r.a.x = v.d;
+        r.b   = v.q;
+    } else if constexpr (F == kQ2_0) {
+        // block s/2 (18 B, 2-byte aligned): f16 d, then the 8 code bytes of half s%2 (values 32s..32s+31)
+        const uint8_t * b = blk + 18u * (s >> 1);
+        r.a.x             = *(const uint16_t *) b;
+        const uint2 q     = load8(b + 2u + 8u * (s & 1u));
+        r.b.x             = q.x;
+        r.b.y             = q.y;
     } else if constexpr (F == kIQ4XS) {
         const uint2 hdr = *(const uint2 *) blk;
         r.a.x           = hdr.x;
@@ -250,6 +273,29 @@ template <int F> __device__ __forceinline__ Lane unpack(const Raw & r, uint32_t 
         for (int w = 0; w < 4; ++w) {
             l.lo[w] = q[w];
             l.hi[w] = h[w];
+        }
+        l.slo = l.shi = half_lo(r.a.x);
+        l.mlo = l.mhi = 0.0f;
+    } else if constexpr (F == kNVFP4) {
+        // one 8-byte group is 16 values: elements 0..7 are the low nibbles in order, 8..15 the high nibbles
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            l.lo[w]     = nvfp4_code_bytes(q[w]);
+            l.lo[2 + w] = nvfp4_code_bytes((q[w] >> 4) & 0x0F0F0F0Fu);
+            l.hi[w]     = nvfp4_code_bytes(q[2 + w]);
+            l.hi[2 + w] = nvfp4_code_bytes((q[2 + w] >> 4) & 0x0F0F0F0Fu);
+        }
+        // one UE4M3 group scale per segment, d[2u] and d[2u + 1] of the super block
+        const uint32_t u = s & 1u;
+        l.slo = ue4m3_scale((r.a.x >> (16u * u)) & 0xFFu);
+        l.shi = ue4m3_scale((r.a.x >> (16u * u + 8u)) & 0xFFu);
+        l.mlo = l.mhi = 0.0f;
+    } else if constexpr (F == kQ2_0) {
+        // code byte w of a segment holds its elements 4w..4w+3; values code - 1 (-1..2), one f16 scale per block
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            l.lo[w] = q2_0_signed_byte(r.b.x, w);
+            l.hi[w] = q2_0_signed_byte(r.b.y, w);
         }
         l.slo = l.shi = half_lo(r.a.x);
         l.mlo = l.mhi = 0.0f;
@@ -561,6 +607,8 @@ KQT_MM_(kqt_mm_iq4xs, kIQ4XS, KQT_MM_GEOMETRY)
 KQT_MM_(kqt_mm_iq4nl, kIQ4NL, KQT_MM_GEOMETRY)
 KQT_MM_(kqt_mm_q3k, kQ3K, KQT_MM_GEOMETRY)
 KQT_MM_(kqt_mm_q80, kQ80, KQT_MM_GEOMETRY)
+KQT_MM_(kqt_mm_nvfp4, kNVFP4, KQT_MM_GEOMETRY)
+KQT_MM_(kqt_mm_q2_0, kQ2_0, KQT_MM_GEOMETRY)
 
 #define KQT_SWIGLU_ROW(G, GN)                                                \
     KQT_SWIGLU_(kqt_swiglu_##GN##_q4k, G, kQ4K, KQT_SW_GEOMETRY)                   \
@@ -576,6 +624,9 @@ KQT_SWIGLU_ROW(kQ6K, q6k)
 KQT_SWIGLU_ROW(kIQ4XS, iq4xs)
 KQT_SWIGLU_ROW(kIQ4NL, iq4nl)
 KQT_SWIGLU_ROW(kQ3K, q3k)
+// NVFP4 and Q2_0 gate/up pair only with themselves (dispatch-hip-kquant-tokens.cpp self_paired_only)
+KQT_SWIGLU_(kqt_swiglu_nvfp4_nvfp4, kNVFP4, kNVFP4, KQT_SW_GEOMETRY)
+KQT_SWIGLU_(kqt_swiglu_q2_0_q2_0, kQ2_0, kQ2_0, KQT_SW_GEOMETRY)
 
 // 9..16 tokens (DFlash2 verify blocks): the same kernels with 16 accumulators per row, geometry KQT16_* in
 // kqt_geometry.h.
@@ -586,6 +637,8 @@ KQT16_MM_(kqt_mm_iq4xs_t16, kIQ4XS, KQT16_MM_GEOMETRY)
 KQT16_MM_(kqt_mm_iq4nl_t16, kIQ4NL, KQT16_MM_GEOMETRY)
 KQT16_MM_(kqt_mm_q3k_t16, kQ3K, KQT16_MM_GEOMETRY)
 KQT16_MM_(kqt_mm_q80_t16, kQ80, KQT16_MM_GEOMETRY)
+KQT16_MM_(kqt_mm_nvfp4_t16, kNVFP4, KQT16_MM_GEOMETRY)
+KQT16_MM_(kqt_mm_q2_0_t16, kQ2_0, KQT16_MM_GEOMETRY)
 
 #define KQT16_SWIGLU_ROW(G, GN)                                                 \
     KQT16_SWIGLU_(kqt_swiglu_##GN##_q4k_t16, G, kQ4K, KQT16_SW_GEOMETRY)       \
@@ -601,6 +654,8 @@ KQT16_SWIGLU_ROW(kQ6K, q6k)
 KQT16_SWIGLU_ROW(kIQ4XS, iq4xs)
 KQT16_SWIGLU_ROW(kIQ4NL, iq4nl)
 KQT16_SWIGLU_ROW(kQ3K, q3k)
+KQT16_SWIGLU_(kqt_swiglu_nvfp4_nvfp4_t16, kNVFP4, kNVFP4, KQT16_SW_GEOMETRY)
+KQT16_SWIGLU_(kqt_swiglu_q2_0_q2_0_t16, kQ2_0, kQ2_0, KQT16_SW_GEOMETRY)
 
 #ifdef KQT_SWEEP
 // Geometry sweep variants (tools/kquant-tokens-bench.cpp): rows per wave, waves, blocks per lane per step.

@@ -2,13 +2,15 @@
 // Proprietary and confidential. Distributed only as compiled binaries under the
 // 1bit Binary License (LICENSE-BINARY).
 
-// One-token (decode) Q4_K/Q5_K gate/up projection with SwiGLU, for the HRX backend.
+// One-token (decode) Q4_K/Q5_K/NVFP4 gate/up projection with SwiGLU, for the HRX backend.
 //
 //   out[r] = silu(gate[r] . x) * (up[r] . x)        r in [0, N)
 //
 // Weights: unmodified GGUF rows, [N][K/256][block]. Q4_K block = 144 bytes (f16 d, f16 dmin,
 // 12 bytes of packed 6-bit scales/mins, 128 bytes of 4-bit codes); Q5_K block = 176 bytes (the same
-// plus 32 bytes of fifth code bits before the codes). Gate and up may differ. No repacking.
+// plus 32 bytes of fifth code bits before the codes); NVFP4 = four 36-byte super blocks per 256 values
+// (four 16-value groups each, one UE4M3 group scale per group, e2m1 nibbles). Gate and up may differ. No
+// repacking.
 // Activation: block_q8_1_x4, the layout ggml-hrx's rmsnorm_binary_q8_1_x4 and quantize_q8_1_x4
 // produce: per 128 values, 8 halves (d0 s0 d1 s1 d2 s2 d3 s3, s = d * sum(q)) then 128 int8.
 // Optional second output: the result re-quantized to block_q8_1_x4 (for the down projection).
@@ -22,6 +24,9 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+
+#include "nvfp4_decode.h"
+#include "q2_0_decode.h"
 
 namespace {
 
@@ -116,6 +121,52 @@ __device__ __forceinline__ float wave_sum(float v) {
     return v;
 }
 
+// Tail shared by the Q4_K/Q5_K and NVFP4 kernels: reduce each wave's rows into the workgroup's 32 results,
+// store them, and re-quantize them as one block_q8_1 when the caller asked for the q8 copy.
+template <int RPW>
+__device__ __forceinline__ void kq_swiglu_store(float * __restrict__ result, const float (&acc_g)[RPW],
+                                                const float (&acc_u)[RPW], float * __restrict__ out,
+                                                uint8_t * __restrict__ out_q8, uint32_t publish_q8) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5;
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        const float g = wave_sum(acc_g[r]);
+        const float u = wave_sum(acc_u[r]);
+        if (lane == (uint32_t) r) {
+            result[wave * RPW + r] = g / (1.0f + __expf(-g)) * u;
+        }
+    }
+    __syncthreads();
+    if (wave != 0) {
+        return;
+    }
+    const uint32_t row = blockIdx.x * 32u + lane;
+    const float    y   = result[lane];
+    out[row]           = y;
+    if (publish_q8 == 0u) {
+        return;
+    }
+    // Re-quantize the 32 outputs as one q8_1 block: d = amax / 127, q = round(y / d), s = d * sum(q).
+    float amax = fabsf(y);
+    amax       = fmaxf(amax, __shfl_xor(amax, 16, 32));
+    amax       = fmaxf(amax, __shfl_xor(amax, 8, 32));
+    amax       = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax       = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax       = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    const float d   = amax / 127.0f;
+    const float inv = d != 0.0f ? 1.0f / d : 0.0f;
+    const float q   = roundf(y * inv);
+    const float s   = wave_sum(q) * d;
+    uint8_t *   grp = out_q8 + (size_t) (blockIdx.x >> 2) * 144u;
+    grp[16u + 32u * (blockIdx.x & 3u) + lane] = (uint8_t) (int8_t) q;
+    if (lane == 0) {
+        _Float16 * hds = (_Float16 *) grp;
+        hds[2u * (blockIdx.x & 3u)]      = (_Float16) d;
+        hds[2u * (blockIdx.x & 3u) + 1u] = (_Float16) s;
+    }
+}
+
 // RPW rows of gate and of up per wave, WAVES waves per workgroup (RPW * WAVES == 32 rows, one
 // q8_1 block of outputs), W code words per lane (lanes per block LPB = 32 / W), U blocks per lane
 // per loop step.
@@ -198,42 +249,194 @@ __device__ __forceinline__ void kq_swiglu_q8_decode(const uint8_t * __restrict__
         }
     }
 
+    kq_swiglu_store<RPW>(result, acc_g, acc_u, out, out_q8, publish_q8);
+}
+
+// The lane's two 16-value groups against its 16 + 16 activations: the 16 codes of a group are int8 (the
+// e2m1 table x2), it has its own UE4M3 group scale, and both groups sit in one 32-value q8_1 block whose
+// d scales the whole lane. u = sub & 1 picks the pair of scale bytes out of the super block's dword.
+__device__ __forceinline__ float nv_lane_dot(const Nvfp4Raw & w, const uint32_t (&alo)[4], const uint32_t (&ahi)[4],
+                                             float da, uint32_t u) {
+    const uint32_t q[4] = { w.q.x, w.q.y, w.q.z, w.q.w };
+    int            i_lo = 0, i_hi = 0;
 #pragma unroll
-    for (int r = 0; r < RPW; ++r) {
-        const float g = wave_sum(acc_g[r]);
-        const float u = wave_sum(acc_u[r]);
-        if (lane == (uint32_t) r) {
-            result[wave * RPW + r] = g / (1.0f + __expf(-g)) * u;
+    for (int i = 0; i < 2; ++i) {
+        i_lo = __builtin_amdgcn_sudot4(true, (int) alo[i], true, (int) nvfp4_code_bytes(q[i] & 0x0F0F0F0Fu), i_lo, false);
+        i_hi = __builtin_amdgcn_sudot4(true, (int) ahi[i], true, (int) nvfp4_code_bytes(q[2 + i] & 0x0F0F0F0Fu), i_hi,
+                                       false);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        i_lo = __builtin_amdgcn_sudot4(true, (int) alo[2 + i], true, (int) nvfp4_code_bytes((q[i] >> 4) & 0x0F0F0F0Fu),
+                                       i_lo, false);
+        i_hi = __builtin_amdgcn_sudot4(true, (int) ahi[2 + i], true,
+                                       (int) nvfp4_code_bytes((q[2 + i] >> 4) & 0x0F0F0F0Fu), i_hi, false);
+    }
+    const float slo = ue4m3_scale((w.d >> (16u * u)) & 0xFFu);
+    const float shi = ue4m3_scale((w.d >> (16u * u + 8u)) & 0xFFu);
+    return da * (slo * (float) i_lo + shi * (float) i_hi);
+}
+
+// One-token NVFP4 gate/up: 8 lanes share one 256-value block (four 36-byte super blocks), so a lane owns
+// 32 values = two 16-value groups of one super block, and a wave covers 4 consecutive blocks per step.
+template <int RPW, int WAVES, int U>
+__device__ __forceinline__ void kq_swiglu_nv_decode(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate,
+                                                    const uint8_t * __restrict__ up, float * __restrict__ out,
+                                                    uint8_t * __restrict__ out_q8, uint32_t K, uint32_t N,
+                                                    uint32_t publish_q8) {
+    static_assert(RPW * WAVES == 32, "a workgroup owns one q8_1 block of outputs");
+    constexpr uint32_t LPB = 8;   // lanes per 256-value weight block
+    constexpr uint32_t BPW = 4;   // blocks per wave per step
+    __shared__ float   result[32];
+
+    const uint32_t lane      = threadIdx.x & 31u;
+    const uint32_t wave      = threadIdx.x >> 5;
+    const uint32_t sub       = lane & (LPB - 1u);
+    const uint32_t nb        = K >> 8;
+    const uint32_t row0      = blockIdx.x * 32u + wave * RPW;
+    const size_t   row_bytes = (size_t) nb * 144u;  // 256 values = four 36-byte super blocks
+
+    const uint8_t * g_rows = gate + (size_t) row0 * row_bytes;
+    const uint8_t * u_rows = up + (size_t) row0 * row_bytes;
+    const uint32_t  sb_off = 36u * (sub >> 1);        // this lane's super block inside a 256-value block
+    const uint32_t  a_qs   = 16u + 32u * (sub & 3u);  // activations of values 32sub (lo) and 32sub+16 (hi)
+    const uint32_t  a_ds   = 4u * (sub & 3u);         // (d, s) of the 32-value q8_1 block both groups sit in
+
+    float acc_g[RPW] = {};
+    float acc_u[RPW] = {};
+
+    for (uint32_t b0 = lane >> 3; b0 < nb; b0 += BPW * U) {
+        Nvfp4Raw gw[U][RPW], uw[U][RPW];
+        uint32_t alo[U][4], ahi[U][4], ads[U];
+        bool     valid[U];
+#pragma unroll
+        for (int k = 0; k < U; ++k) {
+            const uint32_t b  = b0 + k * BPW;
+            valid[k]          = k == 0 || b < nb;
+            const uint32_t bs = valid[k] ? b : b0;
+            const uint8_t * ag = act + (size_t) (2u * bs + (sub >> 2)) * 144u;
+            ads[k]             = *(const uint32_t *) (ag + a_ds);
+            const uint4 al     = *(const uint4 *) (ag + a_qs);
+            const uint4 ah     = *(const uint4 *) (ag + a_qs + 16u);
+            alo[k][0] = al.x; alo[k][1] = al.y; alo[k][2] = al.z; alo[k][3] = al.w;
+            ahi[k][0] = ah.x; ahi[k][1] = ah.y; ahi[k][2] = ah.z; ahi[k][3] = ah.w;
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                nvfp4_load_unit(g_rows + r * row_bytes + (size_t) bs * 144u + sb_off, sub & 1u, gw[k][r]);
+                nvfp4_load_unit(u_rows + r * row_bytes + (size_t) bs * 144u + sb_off, sub & 1u, uw[k][r]);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < U; ++k) {
+            if (!valid[k]) {
+                continue;
+            }
+            const float da = half_lo(ads[k]);
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                acc_g[r] += nv_lane_dot(gw[k][r], alo[k], ahi[k], da, sub & 1u);
+                acc_u[r] += nv_lane_dot(uw[k][r], alo[k], ahi[k], da, sub & 1u);
+            }
         }
     }
-    __syncthreads();
-    if (wave != 0) {
-        return;
+
+    kq_swiglu_store<RPW>(result, acc_g, acc_u, out, out_q8, publish_q8);
+}
+
+// Q2_0: one lane's 32 values = one half of an 18-byte block: the f16 block scale (bits 0..15 of d) and the
+// 8 code bytes q (elements 0..15 in q.x, 16..31 in q.y).
+struct Q2Lane {
+    uint32_t d;
+    uint2    q;
+};
+
+typedef uint2    q2_uint2_a2 __attribute__((aligned(2)));
+typedef uint16_t q2_u16_a2 __attribute__((aligned(2)));
+
+// blk: the 256-value group (four 18-byte blocks, 72 bytes); lane sub owns block sub / 2, half sub % 2. The
+// blocks are only 2-byte aligned (gfx1151 under KFD runs with unaligned global access on).
+__device__ __forceinline__ Q2Lane q2_lane_load(const uint8_t * blk, uint32_t sub) {
+    const uint8_t * b = blk + 18u * (sub >> 1);
+    Q2Lane          l;
+    l.d = *(const q2_u16_a2 *) b;
+    l.q = *(const q2_uint2_a2 *) (b + 2u + 8u * (sub & 1u));
+    return l;
+}
+
+__device__ __forceinline__ float q2_lane_dot(const Q2Lane & w, const uint32_t (&alo)[4], const uint32_t (&ahi)[4],
+                                             float da) {
+    int i = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        i = __builtin_amdgcn_sudot4(true, (int) alo[k], true, (int) q2_0_signed_byte(w.q.x, k), i, false);
+        i = __builtin_amdgcn_sudot4(true, (int) ahi[k], true, (int) q2_0_signed_byte(w.q.y, k), i, false);
     }
-    const uint32_t row = blockIdx.x * 32u + lane;
-    const float    y   = result[lane];
-    out[row]           = y;
-    if (publish_q8 == 0u) {
-        return;
+    return da * half_lo(w.d) * (float) i;
+}
+
+// One-token Q2_0 gate/up: the NVFP4 lane map (8 lanes per 256 values, a lane owns 32 values = one q8_1
+// activation block), with 72-byte groups of four 18-byte blocks.
+template <int RPW, int WAVES, int U>
+__device__ __forceinline__ void kq_swiglu_q2_decode(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate,
+                                                    const uint8_t * __restrict__ up, float * __restrict__ out,
+                                                    uint8_t * __restrict__ out_q8, uint32_t K, uint32_t N,
+                                                    uint32_t publish_q8) {
+    static_assert(RPW * WAVES == 32, "a workgroup owns one q8_1 block of outputs");
+    constexpr uint32_t LPB = 8;   // lanes per 256-value weight group
+    constexpr uint32_t BPW = 4;   // groups per wave per step
+    __shared__ float   result[32];
+
+    const uint32_t lane      = threadIdx.x & 31u;
+    const uint32_t wave      = threadIdx.x >> 5;
+    const uint32_t sub       = lane & (LPB - 1u);
+    const uint32_t nb        = K >> 8;
+    const uint32_t row0      = blockIdx.x * 32u + wave * RPW;
+    const size_t   row_bytes = (size_t) nb * 72u;
+    const uint32_t a_qs      = 16u + 32u * (sub & 3u);
+    const uint32_t a_ds      = 4u * (sub & 3u);
+
+    const uint8_t * g_rows = gate + (size_t) row0 * row_bytes;
+    const uint8_t * u_rows = up + (size_t) row0 * row_bytes;
+
+    float acc_g[RPW] = {};
+    float acc_u[RPW] = {};
+
+    for (uint32_t b0 = lane >> 3; b0 < nb; b0 += BPW * U) {
+        Q2Lane   gw[U][RPW], uw[U][RPW];
+        uint32_t alo[U][4], ahi[U][4], ads[U];
+        bool     valid[U];
+#pragma unroll
+        for (int k = 0; k < U; ++k) {
+            const uint32_t b  = b0 + k * BPW;
+            valid[k]          = k == 0 || b < nb;
+            const uint32_t bs = valid[k] ? b : b0;
+            const uint8_t * ag = act + (size_t) (2u * bs + (sub >> 2)) * 144u;
+            ads[k]             = *(const uint32_t *) (ag + a_ds);
+            const uint4 al     = *(const uint4 *) (ag + a_qs);
+            const uint4 ah     = *(const uint4 *) (ag + a_qs + 16u);
+            alo[k][0] = al.x; alo[k][1] = al.y; alo[k][2] = al.z; alo[k][3] = al.w;
+            ahi[k][0] = ah.x; ahi[k][1] = ah.y; ahi[k][2] = ah.z; ahi[k][3] = ah.w;
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                gw[k][r] = q2_lane_load(g_rows + r * row_bytes + (size_t) bs * 72u, sub);
+                uw[k][r] = q2_lane_load(u_rows + r * row_bytes + (size_t) bs * 72u, sub);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < U; ++k) {
+            if (!valid[k]) {
+                continue;
+            }
+            const float da = half_lo(ads[k]);
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                acc_g[r] += q2_lane_dot(gw[k][r], alo[k], ahi[k], da);
+                acc_u[r] += q2_lane_dot(uw[k][r], alo[k], ahi[k], da);
+            }
+        }
     }
-    // Re-quantize the 32 outputs as one q8_1 block: d = amax / 127, q = round(y / d), s = d * sum(q).
-    float amax = fabsf(y);
-    amax       = fmaxf(amax, __shfl_xor(amax, 16, 32));
-    amax       = fmaxf(amax, __shfl_xor(amax, 8, 32));
-    amax       = fmaxf(amax, __shfl_xor(amax, 4, 32));
-    amax       = fmaxf(amax, __shfl_xor(amax, 2, 32));
-    amax       = fmaxf(amax, __shfl_xor(amax, 1, 32));
-    const float d   = amax / 127.0f;
-    const float inv = d != 0.0f ? 1.0f / d : 0.0f;
-    const float q   = roundf(y * inv);
-    const float s   = wave_sum(q) * d;
-    uint8_t *   grp = out_q8 + (size_t) (blockIdx.x >> 2) * 144u;
-    grp[16u + 32u * (blockIdx.x & 3u) + lane] = (uint8_t) (int8_t) q;
-    if (lane == 0) {
-        _Float16 * hds = (_Float16 *) grp;
-        hds[2u * (blockIdx.x & 3u)]      = (_Float16) d;
-        hds[2u * (blockIdx.x & 3u) + 1u] = (_Float16) s;
-    }
+
+    kq_swiglu_store<RPW>(result, acc_g, acc_u, out, out_q8, publish_q8);
 }
 
 }  // namespace
@@ -248,9 +451,28 @@ __device__ __forceinline__ void kq_swiglu_q8_decode(const uint8_t * __restrict__
         kq_swiglu_q8_decode<GF, UF, RPW, WAVES, W, U>(act, gate, up, out, out_q8, K, N, publish_q8);               \
     }
 
+// NVFP4 (gate and up of the same model are both NVFP4): same shape as the K-quant kernels below.
+#define DENSE_NV_SWIGLU(NAME, RPW, WAVES, U)                                                                        \
+    extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                        \
+    NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,        \
+         float * __restrict__ out, uint8_t * __restrict__ out_q8, uint32_t K, uint32_t N, uint32_t publish_q8) {     \
+        kq_swiglu_nv_decode<RPW, WAVES, U>(act, gate, up, out, out_q8, K, N, publish_q8);                            \
+    }
+
+// Q2_0 (gate and up both Q2_0): the NVFP4 shape.
+#define DENSE_Q2_SWIGLU(NAME, RPW, WAVES, U)                                                                        \
+    extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                        \
+    NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,        \
+         float * __restrict__ out, uint8_t * __restrict__ out_q8, uint32_t K, uint32_t N, uint32_t publish_q8) {     \
+        kq_swiglu_q2_decode<RPW, WAVES, U>(act, gate, up, out, out_q8, K, N, publish_q8);                            \
+    }
+
+DENSE_Q2_SWIGLU(dense_q2_0_swiglu_q8_decode, 1, 32, 3)
+
 // Chosen by a sweep on Qwen3 0.6B/4B/8B gate/up shapes (rows per wave 1..8, 8 or 16 lanes per
 // block, 1..3 blocks per lane per step): one row of gate and up per wave, 32 waves, 3 blocks per
 // step was fastest on all three (gfx1151).
+DENSE_NV_SWIGLU(dense_nvfp4_swiglu_q8_decode, 1, 32, 3)
 DENSE_KQ_SWIGLU(dense_q4k_swiglu_q8_decode, kQ4K, kQ4K, 1, 32, 4, 3)
 DENSE_KQ_SWIGLU(dense_q5k_swiglu_q8_decode, kQ5K, kQ5K, 1, 32, 4, 3)
 DENSE_KQ_SWIGLU(dense_q4k_q5k_swiglu_q8_decode, kQ4K, kQ5K, 1, 32, 4, 3)

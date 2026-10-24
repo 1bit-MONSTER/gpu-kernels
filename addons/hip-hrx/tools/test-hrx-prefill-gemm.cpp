@@ -66,6 +66,8 @@ static const char * fmt_name(ggml_type t) {
         case GGML_TYPE_Q4_K: return "q4_k";
         case GGML_TYPE_Q6_K: return "q6_k";
         case GGML_TYPE_MXFP4: return "mxfp4";
+        case GGML_TYPE_NVFP4: return "nvfp4";
+        case GGML_TYPE_Q2_0: return "q2_0";
         case GGML_TYPE_Q5_1: return "q5_1";
         case GGML_TYPE_Q5_K: return "q5_k";
         default: return nullptr;

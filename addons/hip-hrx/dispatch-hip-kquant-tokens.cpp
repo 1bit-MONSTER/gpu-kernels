@@ -12,7 +12,8 @@
 //                              -> kqt_mm_<fmt>[_t16] with has_add = 1
 //   hip.kquant_tokens.mm       (Fused MUL_MAT, 86):  the plain projection -> kqt_mm_<fmt>[_t16]
 //
-// Weights: unmodified GGUF Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS or IQ4_NL rows; gate and up may differ. Q8_0 rows take
+// Weights: unmodified GGUF Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, NVFP4 or Q2_0 rows; gate and up may differ
+// (NVFP4 and Q2_0 only pair with themselves). Q8_0 rows take
 // the plain projection only (mm / mm_add): on Qwen3.8-27B these are the [5120 -> 48] ssm_alpha / ssm_beta
 // projections of the 48 delta-net layers (and attn_v, attn_k, one ssm_out), which at 8 and 16 tokens otherwise ran
 // as one-workgroup f32 WMMA dispatches: 96 x 190 us = 18.1 ms of a 120 ms DFlash2 8-token verify step (HRX
@@ -78,13 +79,20 @@ const char * format_name(ggml_type type) {
         case GGML_TYPE_IQ4_NL: return "iq4nl";
         case GGML_TYPE_Q3_K: return "q3k";
         case GGML_TYPE_Q8_0: return "q80";
+        case GGML_TYPE_NVFP4: return "nvfp4";
+        case GGML_TYPE_Q2_0: return "q2_0";
         default: return nullptr;
     }
 }
 
-constexpr const char * kFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k" };
+constexpr const char * kFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k", "nvfp4", "q2_0" };
 // Plain projections also take Q8_0 (no Q8_0 gate/up kernels: swiglu_symbol finds none and declines).
-constexpr const char * kMmFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k", "q80" };
+constexpr const char * kMmFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k", "q80", "nvfp4", "q2_0" };
+
+// Formats built only as a gate/up pair with themselves (kernels/kquant_tokens_q8.hip has no mixed kernel).
+bool self_paired_only(const std::string & f) {
+    return f == "nvfp4" || f == "q2_0";
+}
 
 // Largest batch taken: 16, or GGML_HRX_KQT_MAX_TOKENS (2..16).
 int64_t max_tokens() {
@@ -94,6 +102,25 @@ int64_t max_tokens() {
         return v < kMinTokens ? kMinTokens : v > kMaxTokens ? kMaxTokens : v;
     }();
     return value;
+}
+
+// One-token NVFP4 / Q2_0 projections also run here (token_count 1, these two formats only): the fork's one-token
+// kquant decode was the alternative. Interleaved llama-bench tg128 x3 on gfx1151 (performance mode, 2026-10-24),
+// fork decode / this with the SwiGLU too (1) / mm + mm_add only (2): Qwen3.8-27B NVFP4 (cdiamond) 10.38-10.49 /
+// 12.74-12.75 / 12.67; Q2_0 QAT 21.89-21.93 / 23.04-23.06 / 22.90-22.92; KLD vs CPU at batch 1 unchanged (NVFP4
+// 0.001464 -> 0.001456, Q2_0 0.000569 -> 0.000576). The K-quants keep the fork's one-token kernels.
+// GGML_HRX_HIP_KQT_ONE: 1 (default) mm + mm_add + swiglu, 2 mm + mm_add only (the one-token SwiGLU stays on
+// hip.dense_kquant_swiglu), 0 off.
+int one_token_mode() {
+    static const int mode = [] {
+        const char * env = std::getenv("GGML_HRX_HIP_KQT_ONE");
+        return env == nullptr || *env == '\0' ? 1 : std::atoi(env);
+    }();
+    return mode;
+}
+
+bool one_token_narrow(ggml_type type) {
+    return one_token_mode() != 0 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q2_0);
 }
 
 bool wide(int64_t tokens) {
@@ -124,6 +151,9 @@ const std::vector<std::string> & swiglu_names() {
         for (const bool t16 : { false, true }) {
             for (const char * g : kFormats) {
                 for (const char * u : kFormats) {
+                    if (std::string(g) != u && (self_paired_only(g) || self_paired_only(u))) {
+                        continue;
+                    }
                     v.push_back(std::string("kqt_swiglu_") + g + "_" + u + suffix(t16));
                 }
             }
@@ -230,8 +260,16 @@ bool value_ready(const DispatchMatchContext & context, ValueId id) {
 
 // A 2..16-token MUL_MAT of a supported format.
 CommonMulMatMatch match_tokens_mul_mat(const DispatchMatchContext & context, const GraphNode * node) {
-    const CommonMulMatMatch m = common_match_mul_mat_any_format(context.graph, node, kAnyKernel, false);
-    if (!m.matched() || m.token_count < kMinTokens || m.token_count > max_tokens() || format_name(m.weight->type) == nullptr ||
+    CommonMulMatMatch m = common_match_mul_mat_any_format(context.graph, node, kAnyKernel, false);
+    if (!m.matched()) {
+        // one token (the decode form of the match), taken only for the formats one_token_narrow admits
+        m = common_match_mul_mat_any_format(context.graph, node, kAnyKernel, true);
+        if (!m.matched() || !one_token_narrow(m.weight->type)) {
+            return {};
+        }
+    }
+    if (!m.matched() || m.token_count < (one_token_narrow(m.weight->type) ? 1 : kMinTokens) ||
+        m.token_count > max_tokens() || format_name(m.weight->type) == nullptr ||
         m.input_size % 256 != 0 || m.input_size > kMaxInput || m.output_size > std::numeric_limits<int32_t>::max() ||
         m.weight->alias_source.value >= 0 || m.output->alias_source.value >= 0 || !distinct(*m.input, *m.weight) ||
         !distinct(*m.output, *m.weight) || !distinct(*m.input, *m.output) || !value_ready(context, m.input->id)) {
@@ -246,7 +284,8 @@ bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
         return false;
     }
     const CommonMulMatMatch root = match_tokens_mul_mat(context, context.root_node);
-    if (!root.matched() || root.output_size % (wide(root.token_count) ? kSw16Rows : kSwRows) != 0) {
+    if (!root.matched() || root.output_size % (wide(root.token_count) ? kSw16Rows : kSwRows) != 0 ||
+        (root.token_count == 1 && one_token_mode() == 2)) {
         return false;
     }
     const std::vector<const GraphNode *> & consumers = graph.index().consumers(context.root_node->output);

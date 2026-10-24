@@ -2,7 +2,7 @@
 // Proprietary and confidential. Distributed only as compiled binaries under the
 // 1bit Binary License (LICENSE-BINARY).
 
-// Prompt-batch dense matmuls on K-quant (Q3_K..Q6_K) / IQ4 / Q8_0 weights for any token count
+// Prompt-batch dense matmuls on K-quant (Q3_K..Q6_K) / IQ4 / Q8_0 / NVFP4 / Q2_0 weights for any token count
 // (kernels/hrx_dense_prefill.hip):
 //
 //   hip.dense_prefill.swiglu  gate = MUL_MAT(Wg, x), up = MUL_MAT(Wu, x), out = SWIGLU(gate, up) with Wg and Wu
@@ -57,6 +57,17 @@ constexpr const char * kCodeObject = "hrx_dense_prefill";
 
 // Smaller batches stay on the decode / few-token paths.
 constexpr int64_t kMinTokens = 32;
+// NVFP4 / Q2_0: the decode paths (the fork's kquant decode, the add-on's token kernels) stop at 8 tokens and
+// the only other claimant above that is the generic f32 WMMA matmul, so these take every batch from 9.
+constexpr int64_t kMinTokensNarrow = 9;
+
+bool narrow_format(ggml_type type) {
+    return type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q2_0;
+}
+
+int64_t min_tokens(ggml_type type) {
+    return narrow_format(type) ? kMinTokensNarrow : kMinTokens;
+}
 
 // -1 auto (unset), 0 off, 1 remainders only, 2 every batch
 int policy() {
@@ -79,7 +90,7 @@ bool loom_fast(ggml_type type, bool swiglu) {
 
 bool take(ggml_type type, int64_t tokens, bool swiglu) {
     const int p = policy();
-    if (p == 0 || tokens < kMinTokens) {
+    if (p == 0 || tokens < min_tokens(type)) {
         return false;
     }
     if (p == 2) {
@@ -101,6 +112,8 @@ const char * format_name(ggml_type type) {
         case GGML_TYPE_IQ4_NL: return "iq4_nl";
         case GGML_TYPE_Q3_K: return "q3_k";
         case GGML_TYPE_IQ3_S: return "iq3_s";
+        case GGML_TYPE_NVFP4: return "nvfp4";
+        case GGML_TYPE_Q2_0: return "q2_0";
         default: return nullptr;
     }
 }
@@ -119,6 +132,8 @@ bool k_supported(ggml_type type, int64_t k) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_IQ4_XS: return k % 256 == 0;
+        // 18-byte blocks: an even block count keeps every row 4-byte aligned (the kernel's even/odd step loads)
+        case GGML_TYPE_Q2_0: return k % 128 == 0;
         default: return k % 64 == 0;
     }
 }
@@ -299,7 +314,7 @@ void register_kernels() {
                                   { 128, 8, 2, true } };
     const Tile swiglu_tiles[] = { { 128, 8, 1, true }, { 64, 8, 1, true } };
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
-                            GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S }) {
+                            GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S, GGML_TYPE_NVFP4, GGML_TYPE_Q2_0 }) {
         for (const Tile & t : mm_tiles) {
             if (type == GGML_TYPE_IQ3_S && t.mt == 128 && t.nf == 2) {
                 continue;  // not built (see mm_tile)

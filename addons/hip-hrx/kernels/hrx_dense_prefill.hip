@@ -28,6 +28,8 @@
 #include <stdint.h>
 #include "hrx_build_metadata.h"
 
+#include "nvfp4_decode.h"
+
 typedef _Float16 half16 __attribute__((ext_vector_type(16)));
 typedef _Float16 half8 __attribute__((ext_vector_type(8)));
 typedef _Float16 half2v __attribute__((ext_vector_type(2)));
@@ -43,6 +45,8 @@ typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 #define DP_IQ4_NL  6
 #define DP_Q3_K    7
 #define DP_IQ3_S   8
+#define DP_NVFP4   9   // 36-byte 64-value super blocks: d[4] UE4M3 (one per 16 values), qs[32] e2m1 nibbles
+#define DP_Q2_0    10  // 18-byte 64-value blocks: f16 d, qs[16] 2-bit codes (value = code - 1)
 
 #define KS     64            // K per step
 #define KS_PAD 8             // f16 padding per LDS row
@@ -83,6 +87,8 @@ template <> struct Raw<DP_IQ4_XS>   { uint4 q0, q1; uint32_t d_sh, sl; };
 template <> struct Raw<DP_IQ4_NL>   { uint32_t w[9]; };                // two blocks: a 4-aligned, b 2 mod 4
 template <> struct Raw<DP_Q3_K>     { uint32_t hm[8], q[8], sc[3], d; };  // 2-byte aligned fields re-aligned
 template <> struct Raw<DP_IQ3_S>    { uint32_t q[4], sg[2], qh, sc, d; };  // qs, signs re-aligned; qh u16, sc u8, d f16
+template <> struct Raw<DP_NVFP4>    { uint32_t w[9]; };                // one super block (4-byte aligned)
+template <> struct Raw<DP_Q2_0>     { uint32_t q[4], d; };             // qs re-aligned to dwords, d f16 in bits 0..15
 
 template <int ND>
 static __device__ __forceinline__ void ld_dw_aligned(const uint8_t * p, uint32_t (&d)[ND]) {
@@ -280,6 +286,22 @@ static __device__ __forceinline__ Raw<FMT> fetch(const uint8_t * row, uint32_t s
         }
     } else if constexpr (FMT == DP_Q8_0) {
         ld_dw_aligned(row + (size_t) s * 68, r.w);
+    } else if constexpr (FMT == DP_NVFP4) {
+        ld_dw_aligned(row + (size_t) s * 36, r.w);
+    } else if constexpr (FMT == DP_Q2_0) {
+        // one 18-byte block per step; rows start 4-byte aligned (the matcher asks for K % 128 == 0, an even
+        // block count per row), so even steps start 4-aligned and odd steps 2 mod 4 (s is uniform: a scalar
+        // branch). Even: d is the low half of the first dword and qs starts 2 mod 4 (5 dwords, the last
+        // half of the fifth belongs to the next block of the same row: an even block is never a row's last);
+        // odd: d is the high half of the dword before the block and qs is 4-aligned.
+        const uint8_t * b = row + (size_t) s * 18;
+        if (s & 1) {
+            r.d = *(const uint32_t *) (b - 2) >> 16;
+            ld_dw_aligned(b + 2, r.q);
+        } else {
+            r.d = *(const uint32_t *) b & 0xFFFFu;
+            ld_dw_off2(b, r.q);
+        }
     } else if constexpr (FMT == DP_IQ4_XS) {
         const uint8_t * sb = row + (size_t) (s >> 2) * 136;
         const uint32_t  p  = s & 3;
@@ -433,6 +455,36 @@ static __device__ __forceinline__ void prepare(const Raw<FMT> & r, uint32_t s, P
             o.mn[k] = 0.0f;
         }
         o.bias = 128.0f;
+    } else if constexpr (FMT == DP_NVFP4) {
+        // slice kk = 16-value group kk with its own UE4M3 scale (no min). Group kk's 8 code bytes are
+        // w[1 + 2kk], w[2 + 2kk]: elements 0..7 the low nibbles in byte order, 8..15 the high nibbles.
+        // Codes are the e2m1 table x2 (kvalues_fp4, -12..12) biased by 128; ue4m3_scale already halves.
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const uint32_t a = r.w[1 + 2 * kk], b = r.w[2 + 2 * kk];
+            o.c[4 * kk + 0] = nvfp4_code_bytes(a & M) ^ 0x80808080u;
+            o.c[4 * kk + 1] = nvfp4_code_bytes(b & M) ^ 0x80808080u;
+            o.c[4 * kk + 2] = nvfp4_code_bytes((a >> 4) & M) ^ 0x80808080u;
+            o.c[4 * kk + 3] = nvfp4_code_bytes((b >> 4) & M) ^ 0x80808080u;
+            o.sc[kk]        = ue4m3_scale((r.w[0] >> (8 * kk)) & 0xFFu);
+            o.mn[kk]        = 0.0f;
+        }
+        o.bias = 128.0f;
+    } else if constexpr (FMT == DP_Q2_0) {
+        // element j of the block is bits 2(j % 4) of qs[j / 4]: slice kk = qs dword kk, byte i of it holds
+        // elements 4i..4i+3 of the slice. Codes 0..3 (value code - 1: bias 1), one f16 scale for all four.
+        const float d = f16_lo(r.d);
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t x = (r.q[kk] >> (8 * i)) & 0xFFu;
+                o.c[4 * kk + i]  = (x | (x << 6) | (x << 12) | (x << 18)) & 0x03030303u;
+            }
+            o.sc[kk] = d;
+            o.mn[kk] = 0.0f;
+        }
+        o.bias = 1.0f;
     } else if constexpr (FMT == DP_IQ4_XS) {
         // block 2p: q0 (slice 0 low nibbles, 1 high); block 2p+1: q1 (slices 2, 3)
         const uint32_t p   = s & 3;
@@ -780,7 +832,9 @@ static constexpr int dp_rf_m128_sb(int fmt) {
     X(iq4_xs, DP_IQ4_XS)             \
     X(iq4_nl, DP_IQ4_NL)             \
     X(q3_k, DP_Q3_K)                 \
-    X(iq3_s, DP_IQ3_S)
+    X(iq3_s, DP_IQ3_S)               \
+    X(nvfp4, DP_NVFP4)               \
+    X(q2_0, DP_Q2_0)
 
 // <fmt>_m<rows>_w<waves>_f<column fragments per wave>[_sb: B lane-half pairs]
 #define DP_INST(fname, FMT)                                                         \
@@ -806,6 +860,8 @@ DP_INST_M128(q8_0, DP_Q8_0)
 DP_INST_M128(iq4_xs, DP_IQ4_XS)
 DP_INST_M128(iq4_nl, DP_IQ4_NL)
 DP_INST_M128(q3_k, DP_Q3_K)
+DP_INST_M128(nvfp4, DP_NVFP4)
+DP_INST_M128(q2_0, DP_Q2_0)
 
 // m128_w8_f2_sb: Q4_K, Q5_K, Q6_K (see dp_rf_m128_sb)
 #define DP_INST_M128_SB(fname, FMT) \

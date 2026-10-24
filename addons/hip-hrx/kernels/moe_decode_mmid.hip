@@ -4,7 +4,7 @@
 
 // Routed-expert matrix-vector product (GGML_OP_MUL_MAT_ID) for decode: a few tokens, each routed to
 // route_count experts, native GGUF expert weights (Q4_K, Q5_K, Q5_1, Q6_K, Q8_0, MXFP4, IQ4_NL, IQ3_S), f32 activations and
-// output. Also a fused gate/up + SwiGLU variant: out = silu(gate . x) * (up . x).
+// output (and NVFP4 / Q2_0). Also a fused gate/up + SwiGLU variant: out = silu(gate . x) * (up . x).
 //
 // Layouts (ggml):
 //   w      [expert_count][output_size][input_size / block_elems] blocks, rows contiguous
@@ -142,6 +142,91 @@ struct MXFP4 {
             acc = dot_ss(lookup(q >> 4), aq[4 + i], acc);    // high nibbles: weights 16+4i..
         }
         return scale(blk[0]) * s_d[u] * (float) acc;
+    }
+};
+
+// NVFP4 (ggml type 40): a 64-value super-block of four 16-value groups, one UE4M3 scale per group
+// (ggml_ue4m3_to_fp32, i.e. halved because lookup() returns 2 x the e2m1 value) and 32 bytes of packed
+// e2m1 nibbles, one byte per position pair: low nibble = position j, high nibble = position j + 8 within
+// the group, groups laid out back to back. 36-byte blocks keep every row and every block 4-byte
+// aligned, so unlike MXFP4 the loads need no realign.
+struct NVFP4 {
+    static constexpr uint32_t kBlockElems = 64;
+    static constexpr uint32_t kBlockBytes = 36;  // UE4M3 d[4], then qs[32]
+
+    // ggml_ue4m3_to_fp32: unsigned e4m3, subnormal at exp 0, 0 and 0x7F map to zero, halved for the LUT
+    __device__ __forceinline__ static float group_scale(uint8_t x) {
+        if (x == 0 || x == 0x7F) {
+            return 0.0f;
+        }
+        const int exp = (x >> 3) & 0xF;
+        const int man = x & 0x7;
+        // ldexpf(man, -9) for the subnormal range, ldexpf(1 + man/8, exp - 7) otherwise: both are exact
+        // for these magnitudes, so the scale is bit-identical to ggml_ue4m3_to_fp32
+        if (exp == 0) {
+            return (float) man * (1.0f / 1024.0f);   // ldexpf(man, -9) then the LUT halving
+        }
+        const float pow2 = __builtin_bit_cast(float, static_cast<uint32_t>(exp + 120) << 23);
+        return (1.0f + (float) man * 0.125f) * pow2 * 0.5f;
+    }
+
+    // 32 values = half a super-block: groups 2 * (u & 1) and 2 * (u & 1) + 1, each with its own scale
+    __device__ __forceinline__ static float unit(const uint8_t * row, uint32_t u, const uint32_t * s_q,
+                                                 const float * s_d) {
+        const uint8_t * blk = row + (u >> 1) * kBlockBytes;
+        const uint32_t  g   = 2u * (u & 1u);
+        const uint8_t * qs  = blk + 4 + 8u * g;
+        const uint32_t  q0  = ld32(qs), q1 = ld32(qs + 4), q2 = ld32(qs + 8), q3 = ld32(qs + 12);
+        const uint32_t * aq = s_q + u * 8;
+        int lo = 0, hi = 0;
+        lo = dot_ss(MXFP4::lookup(q0), aq[0], lo);        // positions 0..3
+        lo = dot_ss(MXFP4::lookup(q1), aq[1], lo);        // 4..7
+        lo = dot_ss(MXFP4::lookup(q0 >> 4), aq[2], lo);   // 8..11
+        lo = dot_ss(MXFP4::lookup(q1 >> 4), aq[3], lo);   // 12..15
+        hi = dot_ss(MXFP4::lookup(q2), aq[4], hi);        // 16..19
+        hi = dot_ss(MXFP4::lookup(q3), aq[5], hi);        // 20..23
+        hi = dot_ss(MXFP4::lookup(q2 >> 4), aq[6], hi);   // 24..27
+        hi = dot_ss(MXFP4::lookup(q3 >> 4), aq[7], hi);   // 28..31
+        return (group_scale(blk[g]) * (float) lo + group_scale(blk[g + 1]) * (float) hi) * s_d[u];
+    }
+};
+
+// Q2_0 (ggml GGML_TYPE_Q2_0): 64-value blocks of 18 bytes, f16 d then qs[16]; element j is bits 2 (j % 4) of
+// qs[j / 4] and its value d * (code - 1). The 32-value unit u is half u & 1 of block u >> 1: the 8 code bytes
+// at block + 2 + 8 (u & 1). Blocks are 2-byte aligned, so the code bytes are re-aligned from the aligned
+// dwords around them (never past the dword holding the unit's last byte).
+struct Q2_0 {
+    static constexpr uint32_t kBlockElems = 64;
+    static constexpr uint32_t kBlockBytes = 18;
+
+    __device__ __forceinline__ static uint32_t spread(uint32_t x) {
+        x &= 0xFFu;
+        return (x | (x << 6) | (x << 12) | (x << 18)) & 0x03030303u;
+    }
+
+    // one code byte (four elements) -> four int8 values code - 1
+    __device__ __forceinline__ static uint32_t values(uint32_t q, uint32_t i) {
+        return __builtin_amdgcn_perm(0u, 0x020100FFu, spread(q >> (8u * i)));
+    }
+
+    __device__ __forceinline__ static float unit(const uint8_t * row, uint32_t u, const uint32_t * s_q,
+                                                 const float * s_d) {
+        const uint8_t * blk   = row + (u >> 1) * kBlockBytes;
+        const uint8_t * qs    = blk + 2 + 8u * (u & 1u);
+        const uint32_t  shift = (uint32_t) (uintptr_t) qs & 3u;
+        const uint8_t * a     = qs - shift;
+        const u32x2     w01   = ld64(a);
+        const uint32_t  w2    = shift ? ld32(a + 8) : 0u;
+        const uint32_t  q0    = realign(w01.x, w01.y, shift);
+        const uint32_t  q1    = realign(w01.y, w2, shift);
+        const uint32_t * aq   = s_q + u * 8;
+        int acc = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            acc = dot_ss(values(q0, i), aq[i], acc);      // elements 4i..4i+3
+            acc = dot_ss(values(q1, i), aq[4 + i], acc);  // elements 16+4i..
+        }
+        return f16_to_f32(ld16(blk)) * s_d[u] * (float) acc;
     }
 };
 
@@ -618,6 +703,8 @@ MOE_DECODE_ENTRIES(q4_k, Q4_K, 2)
 MOE_DECODE_ENTRIES(q6_k, Q6_K, 4)
 MOE_DECODE_ENTRIES(q8_0, Q8_0, 4)
 MOE_DECODE_ENTRIES(mxfp4, MXFP4, 4)
+MOE_DECODE_ENTRIES(nvfp4, NVFP4, 4)
+MOE_DECODE_ENTRIES(q2_0, Q2_0, 4)
 MOE_DECODE_ENTRIES(q5_1, Q5_1, 4)
 MOE_DECODE_ENTRIES(q5_k, Q5_K, 2)
 MOE_DECODE_ENTRIES(iq4_nl, IQ4_NL, 4)

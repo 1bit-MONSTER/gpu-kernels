@@ -2,11 +2,11 @@
 // Proprietary and confidential. Distributed only as compiled binaries under the
 // 1bit Binary License (LICENSE-BINARY).
 
-// One-token K-quant gate/up + SwiGLU -> dense_{q4k,q5k,q4k_q5k,q5k_q4k}_swiglu_q8_decode
+// One-token K-quant / NVFP4 / Q2_0 gate/up + SwiGLU -> dense_{q4k,q5k,q4k_q5k,q5k_q4k,nvfp4,q2_0}_swiglu_q8_decode
 // (kernels/dense_decode_kquant.hip).
 //
 // Pattern: gate = MUL_MAT(Wg, x), up = MUL_MAT(Wu, x), out = SWIGLU(gate, up) (split GLU), with
-// Wg and Wu unmodified GGUF Q4_K or Q5_K, one token. The activation is the shared block_q8_1_x4 copy of x
+// Wg and Wu unmodified GGUF Q4_K, Q5_K or NVFP4, one token. The activation is the shared block_q8_1_x4 copy of x
 // (the one rmsnorm_binary_q8_1_x4 publishes, or a standalone quantize). The kernel also publishes
 // its output as a block_q8_1_x4 alternate when a Q4_K/Q6_K projection reads it, so the down
 // projection skips its own quantize, as the Loom kernel it replaces does.
@@ -31,14 +31,32 @@ constexpr const char * kQ4Q4 = "dense_q4k_swiglu_q8_decode";
 constexpr const char * kQ5Q5 = "dense_q5k_swiglu_q8_decode";
 constexpr const char * kQ4Q5 = "dense_q4k_q5k_swiglu_q8_decode";
 constexpr const char * kQ5Q4 = "dense_q5k_q4k_swiglu_q8_decode";
+constexpr const char * kNV   = "dense_nvfp4_swiglu_q8_decode";
+constexpr const char * kQ2   = "dense_q2_0_swiglu_q8_decode";
 // Only used to fill CommonMulMatMatch::kernel; the match itself does not depend on it.
 constexpr KernelCatalogRef kAnyMulMatKernel = hip_kernel_ref(kQ4Q4);
 
 bool supported_type(ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K;
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q2_0;
+}
+
+// Q4_K and Q5_K may be mixed; NVFP4 and Q2_0 only pair with themselves (no kernel mixes them).
+bool supported_pair(ggml_type gate, ggml_type up) {
+    for (ggml_type t : { GGML_TYPE_NVFP4, GGML_TYPE_Q2_0 }) {
+        if (gate == t || up == t) {
+            return gate == t && up == t;
+        }
+    }
+    return true;
 }
 
 KernelCatalogRef kernel_for(ggml_type gate, ggml_type up) {
+    if (gate == GGML_TYPE_NVFP4) {
+        return hip_kernel_ref(kNV);
+    }
+    if (gate == GGML_TYPE_Q2_0) {
+        return hip_kernel_ref(kQ2);
+    }
     if (gate == GGML_TYPE_Q4_K) {
         return up == GGML_TYPE_Q4_K ? hip_kernel_ref(kQ4Q4) : hip_kernel_ref(kQ4Q5);
     }
@@ -117,7 +135,8 @@ bool match_pair(const DispatchMatchContext & context, SwiGLUPair & pair) {
         return false;
     }
     const CommonMulMatMatch other = common_match_mul_mat_any_format(graph, peer, kAnyMulMatKernel, true);
-    if (!other.matched() || !supported_type(other.weight->type) || other.input->id != root.input->id ||
+    if (!other.matched() || !supported_type(other.weight->type) ||
+        !supported_pair(root.weight->type, other.weight->type) || other.input->id != root.input->id ||
         other.input_size != root.input_size || other.output_size != root.output_size || other.token_count != 1) {
         return false;
     }
@@ -208,7 +227,7 @@ void register_hip_dense_kquant_swiglu_dispatch(DispatchRegistryBuilder & registr
     if (!hip_code_object_embedded("dense_decode_kquant")) {
         return;
     }
-    for (const char * symbol : { kQ4Q4, kQ5Q5, kQ4Q5, kQ5Q4 }) {
+    for (const char * symbol : { kQ4Q4, kQ5Q5, kQ4Q5, kQ5Q4, kNV, kQ2 }) {
         register_checked_hip_kernel({
             symbol,
             "dense_decode_kquant",
