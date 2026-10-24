@@ -2,17 +2,22 @@
 // Proprietary and confidential. Distributed only as compiled binaries under the
 // 1bit Binary License (LICENSE-BINARY).
 
-// 2..8-token K-quant / IQ4 projections (speculative-verify batches: MTP, draft models) ->
-// kernels/kquant_tokens_q8.hip.
+// 2..16-token K-quant / IQ4 / Q8_0 projections (speculative-verify batches: MTP, DFlash and other draft models) ->
+// kernels/kquant_tokens_q8.hip: 2..8 tokens take kqt_*, 9..16 tokens (DFlash2's 16-token verify blocks) the
+// 16-accumulator build kqt_*_t16.
 //
 //   hip.kquant_tokens.swiglu   (Fused MUL_MAT, 335): gate = MUL_MAT(Wg, x), up = MUL_MAT(Wu, x),
-//                              out = SWIGLU(gate, up) -> kqt_swiglu_<gate>_<up>
+//                              out = SWIGLU(gate, up) -> kqt_swiglu_<gate>_<up>[_t16]
 //   hip.kquant_tokens.mm_add   (Fused MUL_MAT, 190): MUL_MAT(W, x) + its only consumer, a residual ADD
-//                              -> kqt_mm_<fmt> with has_add = 1
-//   hip.kquant_tokens.mm       (Fused MUL_MAT, 86):  the plain projection -> kqt_mm_<fmt>
+//                              -> kqt_mm_<fmt>[_t16] with has_add = 1
+//   hip.kquant_tokens.mm       (Fused MUL_MAT, 86):  the plain projection -> kqt_mm_<fmt>[_t16]
 //
-// Weights: unmodified GGUF Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS or IQ4_NL rows; gate and up may differ. x: f32
-// [K, T] with T = 2..8 tokens, K a multiple of 256. The kernels read x as block_q8_1_x4: the input's Q8_1
+// Weights: unmodified GGUF Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS or IQ4_NL rows; gate and up may differ. Q8_0 rows take
+// the plain projection only (mm / mm_add): on Qwen3.8-27B these are the [5120 -> 48] ssm_alpha / ssm_beta
+// projections of the 48 delta-net layers (and attn_v, attn_k, one ssm_out), which at 8 and 16 tokens otherwise ran
+// as one-workgroup f32 WMMA dispatches: 96 x 190 us = 18.1 ms of a 120 ms DFlash2 8-token verify step (HRX
+// dispatch profile, 2026-10-24). x: f32
+// [K, T] with T = 2..16 tokens, K a multiple of 256. The kernels read x as block_q8_1_x4: the input's Q8_1
 // alternate when a producer published one, else one standalone quantize that every projection of the same
 // input then shares. They take over from the Loom kquant_*_decode_tokens_f32 matchers (swiglu 315,
 // mul_mat_add 185, mul_mat 85), which dequantize to f32 and take one FMA per weight and token: on
@@ -23,7 +28,10 @@
 // was left out rather than change every model's one-token numerics.
 // Also used without a drafter: llama-server runs the last 4 prompt tokens of a recurrent (gated delta net)
 // or SWA model as their own batch, to checkpoint before them.
-// GGML_HRX_DISABLE_DISPATCH=hip.kquant_tokens turns all three off.
+// 9..16-token batches had no K-quant token kernel before (Loom's kquant_*_decode_tokens_f32 stop at 8): they
+// went to the generic f32 WMMA matmuls (hip.dense_prefill starts at 32 tokens).
+// GGML_HRX_DISABLE_DISPATCH=hip.kquant_tokens turns all three off; GGML_HRX_KQT_MAX_TOKENS=8 keeps the
+// 9..16-token batches off these kernels (the routing before the _t16 build, for A/B).
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "graph/graph-matcher.h"
@@ -33,6 +41,7 @@
 #include "ggml.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <string>
 #include <utility>
@@ -49,8 +58,13 @@ constexpr uint32_t     kMmRows      = KQT_MM_RPW * KQT_MM_WAVES;
 constexpr uint32_t     kMmThreads   = 32 * KQT_MM_WAVES;
 constexpr uint32_t     kSwRows      = KQT_SW_RPW * KQT_SW_WAVES;
 constexpr uint32_t     kSwThreads   = 32 * KQT_SW_WAVES;
+constexpr uint32_t     kMm16Rows    = KQT16_MM_RPW * KQT16_MM_WAVES;
+constexpr uint32_t     kMm16Threads = 32 * KQT16_MM_WAVES;
+constexpr uint32_t     kSw16Rows    = KQT16_SW_RPW * KQT16_SW_WAVES;
+constexpr uint32_t     kSw16Threads = 32 * KQT16_SW_WAVES;
 constexpr int64_t      kMinTokens   = 2;
-constexpr int64_t      kMaxTokens   = 8;
+constexpr int64_t      kMaxTokens8  = 8;   // kqt_*
+constexpr int64_t      kMaxTokens   = 16;  // kqt_*_t16
 constexpr int64_t      kMaxInput    = 1 << 20;
 // Only fills CommonMulMatMatch::kernel; the match itself does not depend on it.
 constexpr KernelCatalogRef kAnyKernel = hip_kernel_ref("kqt_mm_q4k");
@@ -63,18 +77,41 @@ const char * format_name(ggml_type type) {
         case GGML_TYPE_IQ4_XS: return "iq4xs";
         case GGML_TYPE_IQ4_NL: return "iq4nl";
         case GGML_TYPE_Q3_K: return "q3k";
+        case GGML_TYPE_Q8_0: return "q80";
         default: return nullptr;
     }
 }
 
 constexpr const char * kFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k" };
+// Plain projections also take Q8_0 (no Q8_0 gate/up kernels: swiglu_symbol finds none and declines).
+constexpr const char * kMmFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k", "q80" };
+
+// Largest batch taken: 16, or GGML_HRX_KQT_MAX_TOKENS (2..16).
+int64_t max_tokens() {
+    static const int64_t value = [] {
+        const char * env = std::getenv("GGML_HRX_KQT_MAX_TOKENS");
+        const int64_t v  = env == nullptr || *env == '\0' ? kMaxTokens : std::atoll(env);
+        return v < kMinTokens ? kMinTokens : v > kMaxTokens ? kMaxTokens : v;
+    }();
+    return value;
+}
+
+bool wide(int64_t tokens) {
+    return tokens > kMaxTokens8;
+}
+
+const char * suffix(bool t16) {
+    return t16 ? "_t16" : "";
+}
 
 // Kernel names live for the process (catalog refs keep the pointer).
 const std::vector<std::string> & mm_names() {
     static const std::vector<std::string> names = [] {
         std::vector<std::string> v;
-        for (const char * f : kFormats) {
-            v.push_back(std::string("kqt_mm_") + f);
+        for (const bool t16 : { false, true }) {
+            for (const char * f : kMmFormats) {
+                v.push_back(std::string("kqt_mm_") + f + suffix(t16));
+            }
         }
         return v;
     }();
@@ -84,9 +121,11 @@ const std::vector<std::string> & mm_names() {
 const std::vector<std::string> & swiglu_names() {
     static const std::vector<std::string> names = [] {
         std::vector<std::string> v;
-        for (const char * g : kFormats) {
-            for (const char * u : kFormats) {
-                v.push_back(std::string("kqt_swiglu_") + g + "_" + u);
+        for (const bool t16 : { false, true }) {
+            for (const char * g : kFormats) {
+                for (const char * u : kFormats) {
+                    v.push_back(std::string("kqt_swiglu_") + g + "_" + u + suffix(t16));
+                }
             }
         }
         return v;
@@ -94,26 +133,27 @@ const std::vector<std::string> & swiglu_names() {
     return names;
 }
 
-const char * mm_symbol(ggml_type type) {
+const char * mm_symbol(ggml_type type, bool t16) {
     const char * f = format_name(type);
     if (f == nullptr) {
         return nullptr;
     }
+    const std::string want = std::string("kqt_mm_") + f + suffix(t16);
     for (const std::string & n : mm_names()) {
-        if (n == std::string("kqt_mm_") + f) {
+        if (n == want) {
             return n.c_str();
         }
     }
     return nullptr;
 }
 
-const char * swiglu_symbol(ggml_type gate, ggml_type up) {
+const char * swiglu_symbol(ggml_type gate, ggml_type up, bool t16) {
     const char * g = format_name(gate);
     const char * u = format_name(up);
     if (g == nullptr || u == nullptr) {
         return nullptr;
     }
-    const std::string want = std::string("kqt_swiglu_") + g + "_" + u;
+    const std::string want = std::string("kqt_swiglu_") + g + "_" + u + suffix(t16);
     for (const std::string & n : swiglu_names()) {
         if (n == want) {
             return n.c_str();
@@ -140,6 +180,18 @@ bool launch_mm(const std::map<std::string, int64_t> & parameters, HipLaunchGeome
 
 bool launch_swiglu(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
     return launch_rows(parameters, geometry, kSwRows, kSwThreads);
+}
+
+bool launch_mm16(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    return launch_rows(parameters, geometry, kMm16Rows, kMm16Threads);
+}
+
+bool launch_swiglu16(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    return launch_rows(parameters, geometry, kSw16Rows, kSw16Threads);
+}
+
+bool is_t16_symbol(const std::string & name) {
+    return name.size() > 4 && name.compare(name.size() - 4, 4, "_t16") == 0;
 }
 
 bool distinct(const Value & a, const Value & b) {
@@ -176,10 +228,10 @@ bool value_ready(const DispatchMatchContext & context, ValueId id) {
     return false;
 }
 
-// A 2..8-token MUL_MAT of a supported format.
+// A 2..16-token MUL_MAT of a supported format.
 CommonMulMatMatch match_tokens_mul_mat(const DispatchMatchContext & context, const GraphNode * node) {
     const CommonMulMatMatch m = common_match_mul_mat_any_format(context.graph, node, kAnyKernel, false);
-    if (!m.matched() || m.token_count < kMinTokens || m.token_count > kMaxTokens || format_name(m.weight->type) == nullptr ||
+    if (!m.matched() || m.token_count < kMinTokens || m.token_count > max_tokens() || format_name(m.weight->type) == nullptr ||
         m.input_size % 256 != 0 || m.input_size > kMaxInput || m.output_size > std::numeric_limits<int32_t>::max() ||
         m.weight->alias_source.value >= 0 || m.output->alias_source.value >= 0 || !distinct(*m.input, *m.weight) ||
         !distinct(*m.output, *m.weight) || !distinct(*m.input, *m.output) || !value_ready(context, m.input->id)) {
@@ -194,7 +246,7 @@ bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
         return false;
     }
     const CommonMulMatMatch root = match_tokens_mul_mat(context, context.root_node);
-    if (!root.matched() || root.output_size % kSwRows != 0) {
+    if (!root.matched() || root.output_size % (wide(root.token_count) ? kSw16Rows : kSwRows) != 0) {
         return false;
     }
     const std::vector<const GraphNode *> & consumers = graph.index().consumers(context.root_node->output);
@@ -227,7 +279,7 @@ bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
     }
     const CommonMulMatMatch & gate   = root_is_gate ? root : other;
     const CommonMulMatMatch & up     = root_is_gate ? other : root;
-    const char *              symbol = swiglu_symbol(gate.weight->type, up.weight->type);
+    const char *              symbol = swiglu_symbol(gate.weight->type, up.weight->type, wide(root.token_count));
     if (symbol == nullptr) {
         return false;
     }
@@ -261,10 +313,10 @@ bool match_mm_impl(const DispatchMatchContext & context, DispatchMatch & match, 
         return false;
     }
     const CommonMulMatMatch root = match_tokens_mul_mat(context, context.root_node);
-    if (!root.matched() || root.output_size % kMmRows != 0) {
+    if (!root.matched() || root.output_size % (wide(root.token_count) ? kMm16Rows : kMmRows) != 0) {
         return false;
     }
-    const char * symbol = mm_symbol(root.weight->type);
+    const char * symbol = mm_symbol(root.weight->type, wide(root.token_count));
     if (symbol == nullptr) {
         return false;
     }
@@ -342,7 +394,7 @@ void register_hip_kquant_tokens_dispatch(DispatchRegistryBuilder & registry) {
               { "output", ResourceAccess::Write } },
             { "input_size", "output_size", "token_count", "has_add" },
             { "output_size" },
-            launch_mm,
+            is_t16_symbol(name) ? launch_mm16 : launch_mm,
         });
     }
     for (const std::string & name : swiglu_names()) {
@@ -355,7 +407,7 @@ void register_hip_kquant_tokens_dispatch(DispatchRegistryBuilder & registry) {
               { "output", ResourceAccess::Write } },
             { "input_size", "output_size", "token_count" },
             { "output_size" },
-            launch_swiglu,
+            is_t16_symbol(name) ? launch_swiglu16 : launch_swiglu,
         });
     }
     // Above kquant.swiglu.decode_f32 (315) and the one-token hip.dense_kquant_swiglu (330, token_count 1 only).

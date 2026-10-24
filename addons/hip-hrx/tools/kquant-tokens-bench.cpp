@@ -13,6 +13,10 @@
 // (ggml's dequantizer x the dequantized q8_1 activation, in double, with the q8_1 s term the kernel uses
 // for the Q4_K/Q5_K mins) and against the f32 activation, then times `iters` back-to-back dispatches
 // cycling over the layers. Run with HRX_PROFILE_MODE=dispatch HRX_PROFILE_FILE=x.prof for device times.
+// T is 1..16; above 8 the default symbol is the 16-token build (kqt_*_t16), and a _t16 symbol can also be
+// given for T <= 8. KQT_DUMP=path writes the layer-0 output (f32 [T][N]) there, for bit-for-bit comparisons
+// between builds and between the 8- and 16-token kernels. KQT_CODE_OBJECT=x.hsaco loads a hand-built code object
+// instead of the embedded one; its symbols must name their geometry (_r<RPW>w<WAVES>u<U>) or KQT_GEOMETRY must.
 
 #include "ggml.h"
 #include "gguf.h"
@@ -117,6 +121,7 @@ const char * fmt_name(ggml_type t) {
         case GGML_TYPE_IQ4_XS: return "iq4xs";
         case GGML_TYPE_IQ4_NL: return "iq4nl";
         case GGML_TYPE_Q3_K: return "q3k";
+        case GGML_TYPE_Q8_0: return "q80";
         default: return nullptr;
     }
 }
@@ -167,7 +172,7 @@ struct RowRef {
 int main(int argc, char ** argv) {
     if (argc < 5) {
         std::fprintf(stderr,
-                     "usage: %s MODEL.gguf mm ROLE TYPE|- T [layers] [iters] [symbol|-] [add]\n"
+                     "usage: %s MODEL.gguf mm ROLE TYPE|- T(1..16) [layers] [iters] [symbol|-] [add]\n"
                      "       %s MODEL.gguf swiglu GATE,UP|- T [layers] [iters] [symbol|-]\n",
                      argv[0], argv[0]);
         return 2;
@@ -182,8 +187,8 @@ int main(int argc, char ** argv) {
     const int         iters    = argc > a + 1 ? std::atoi(argv[a + 1]) : 200;
     const char *      sym_arg  = argc > a + 2 && std::strcmp(argv[a + 2], "-") != 0 ? argv[a + 2] : nullptr;
     const bool        add      = mm && (argc > a + 3 ? std::atoi(argv[a + 3]) != 0 : true);
-    if (T < 1 || T > 8) {
-        std::fprintf(stderr, "T must be 1..8\n");
+    if (T < 1 || T > 16) {
+        std::fprintf(stderr, "T must be 1..16\n");
         return 2;
     }
 
@@ -241,16 +246,22 @@ int main(int argc, char ** argv) {
     }
     const int     layer_count = (int) w0.size();
     const int64_t K = w0[0].ne0, N = w0[0].ne1;
+    const char *  t16_suffix = T > 8 ? "_t16" : "";
     std::string   symbol = sym_arg ? sym_arg :
-                           mm ? std::string("kqt_mm_") + fmt_name(w0[0].type) :
-                                std::string("kqt_swiglu_") + fmt_name(w0[0].type) + "_" + fmt_name(w1[0].type);
+                           mm ? std::string("kqt_mm_") + fmt_name(w0[0].type) + t16_suffix :
+                                std::string("kqt_swiglu_") + fmt_name(w0[0].type) + "_" + fmt_name(w1[0].type) + t16_suffix;
+    const bool    t16    = std::strstr(symbol.c_str(), "_t16") != nullptr;
+    if (T > 8 && !t16) {
+        std::fprintf(stderr, "%s takes at most 8 tokens (the 16-token build is kqt_*_t16)\n", symbol.c_str());
+        return 2;
+    }
     // Rows per workgroup from a sweep variant's name (_r<RPW>w<WAVES>u<U>), else the production geometry from
     // kernels/kqt_geometry.h. A code object built by hand must name its geometry: launching a kernel that was
     // compiled for another workgroup shape reads and writes rows outside the tensor (it faulted the device on
     // 2026-10-21), so a symbol without a readable triple is refused rather than guessed.
-    uint32_t rpw    = mm ? KQT_MM_RPW : KQT_SW_RPW;
-    uint32_t waves  = mm ? KQT_MM_WAVES : KQT_SW_WAVES;
-    uint32_t blocks = mm ? KQT_MM_BLOCKS : KQT_SW_BLOCKS;
+    uint32_t rpw    = t16 ? (mm ? KQT16_MM_RPW : KQT16_SW_RPW) : (mm ? KQT_MM_RPW : KQT_SW_RPW);
+    uint32_t waves  = t16 ? (mm ? KQT16_MM_WAVES : KQT16_SW_WAVES) : (mm ? KQT_MM_WAVES : KQT_SW_WAVES);
+    uint32_t blocks = t16 ? (mm ? KQT16_MM_BLOCKS : KQT16_SW_BLOCKS) : (mm ? KQT_MM_BLOCKS : KQT_SW_BLOCKS);
     const bool swept = std::strstr(symbol.c_str(), "_r") != nullptr;
     if (swept) {
         const char * r = std::strstr(symbol.c_str(), "_r");
@@ -259,8 +270,14 @@ int main(int argc, char ** argv) {
                          symbol.c_str());
             return 1;
         }
+    } else if (const char * g = std::getenv("KQT_GEOMETRY"); g != nullptr && *g != '\0') {
+        // a hand-built code object of production symbols names its geometry here: "<RPW>,<WAVES>,<U>"
+        if (std::sscanf(g, "%u,%u,%u", &rpw, &waves, &blocks) != 3) {
+            std::fprintf(stderr, "KQT_GEOMETRY=%s: expected <RPW>,<WAVES>,<U>\n", g);
+            return 1;
+        }
     } else if (std::getenv("KQT_CODE_OBJECT") != nullptr) {
-        std::fprintf(stderr, "%s: a hand-built code object must name its geometry (_r<RPW>w<WAVES>u<U>): the grid\n"
+        std::fprintf(stderr, "%s: a hand-built code object must name its geometry (_r<RPW>w<WAVES>u<U> or KQT_GEOMETRY): the grid\n"
                              "would otherwise not match the geometry the kernel was compiled with\n", symbol.c_str());
         return 1;
     }
@@ -370,6 +387,14 @@ int main(int argc, char ** argv) {
     CHECK(hrx_stream_synchronize(stream));
     std::vector<float> y((size_t) T * N);
     CHECK(hrx_synchronous_d2h(device, ob, 0, y.data(), out_bytes));
+    if (const char * dump = std::getenv("KQT_DUMP"); dump != nullptr && *dump != '\0') {
+        FILE * df = std::fopen(dump, "wb");
+        if (df == nullptr || std::fwrite(y.data(), sizeof(float), y.size(), df) != y.size()) {
+            std::fprintf(stderr, "cannot write %s\n", dump);
+            return 1;
+        }
+        std::fclose(df);
+    }
 
     RowRef r0{ ggml_get_type_traits(w0[0].type), w0[0].type, K, {}, {}, {} };
     RowRef r1{ mm ? nullptr : ggml_get_type_traits(w1[0].type), mm ? GGML_TYPE_COUNT : w1[0].type, K, {}, {}, {} };

@@ -2,14 +2,17 @@
 // Proprietary and confidential. Distributed only as compiled binaries under the
 // 1bit Binary License (LICENSE-BINARY).
 
-// 2..8-token K-quant / IQ4 projections for speculative-verify batches (MTP, draft models), HRX backend.
+// 2..16-token K-quant / IQ4 / Q8_0 projections for speculative-verify batches (MTP, DFlash and other draft
+// models), HRX backend. Two builds of the same body: up to 8 tokens (kqt_*) and 9..16 tokens (kqt_*_t16, e.g.
+// MTP with --spec-draft-n-max 8..15); they differ only in the length of the per-token accumulator arrays and in
+// how the token loop issues its loads.
 //
 //   mm:     out[t][r] = W[r] . x[t] (+ addend[t][r])                       r in [0, N), t in [0, T)
 //   swiglu: out[t][r] = silu(Wg[r] . x[t]) * (Wu[r] . x[t])
 //
 // Weights: unmodified GGUF rows, one of Q4_K (144 B per 256 values), Q5_K (176 B), Q6_K (210 B, 2-byte
-// aligned), IQ4_XS (136 B), IQ4_NL (8 blocks of 18 B per 256 values), Q3_K (110 B, 2-byte aligned). Gate and up
-// may differ.
+// aligned), IQ4_XS (136 B), IQ4_NL (8 blocks of 18 B per 256 values), Q3_K (110 B, 2-byte aligned), Q8_0 (8 blocks
+// of 34 B per 256 values, plain projection only). Gate and up may differ.
 // Activation: T rows of block_q8_1_x4 (per 128 values: halves d0 s0 d1 s1 d2 s2 d3 s3, then 128 int8),
 // the layout ggml-hrx's quantize_q8_1_x4 / rmsnorm_binary_q8_1_x4 write; row t starts at t * K/128 * 144.
 //
@@ -26,6 +29,7 @@
 //   Q6_K       n = s/4, q = (s/2)%2, h = s%2: values 128n+32q+16h (low nibbles, qh bits 2q) and
 //              128n+32q+64+16h (high nibbles, qh bits 2q+4): one 16-byte ql read serves both
 //   IQ4_XS/NL  sub-block s: values 32s (low nibbles) and 32s+16 (high nibbles)
+//   Q8_0       block s (32 values): values 32s..32s+15 and 32s+16..32s+31, one scale
 //   Q3_K       h = s/4, k = (s/2)%2, p = s%2: values 128h+64k+16p (qs bits 4k, hmask bit 4h+2k) and
 //              128h+64k+32+16p (qs bits 4k+2, hmask bit 4h+2k+1)
 // Both segments of a lane lie in the same 128-value activation group.
@@ -36,6 +40,10 @@
 #include "kqt_geometry.h"
 #include "hrx_build_metadata.h"
 
+#ifndef KQT16_TOKEN_GROUP
+#define KQT16_TOKEN_GROUP 4
+#endif
+
 namespace {
 
 constexpr int      kQ4K       = 0;
@@ -44,14 +52,15 @@ constexpr int      kQ6K       = 2;
 constexpr int      kIQ4XS     = 3;
 constexpr int      kIQ4NL     = 4;
 constexpr int      kQ3K       = 5;
-constexpr uint32_t kMaxTokens = 8;
+constexpr int      kQ80       = 6;
 
 template <int F> constexpr uint32_t block_bytes() {
-    return F == kQ4K ? 144u : F == kQ5K ? 176u : F == kQ6K ? 210u : F == kIQ4XS ? 136u : F == kQ3K ? 110u : 144u;
+    return F == kQ4K ? 144u : F == kQ5K ? 176u : F == kQ6K ? 210u : F == kIQ4XS ? 136u : F == kQ3K ? 110u :
+           F == kQ80 ? 272u : 144u;
 }
 
 template <int F> constexpr bool is_signed() {
-    return F == kQ6K || F == kIQ4XS || F == kIQ4NL || F == kQ3K;
+    return F == kQ6K || F == kIQ4XS || F == kIQ4NL || F == kQ3K || F == kQ80;
 }
 
 __device__ __forceinline__ float half_lo(uint32_t w) {
@@ -161,6 +170,12 @@ template <int F> __device__ __forceinline__ Raw load_raw(const uint8_t * blk, ui
         const uint8_t * sc = blk + 96u;
         r.c.y = (uint32_t) sc[4u * (grp & 1u) + lh] | ((uint32_t) sc[4u * (grp & 1u) + lh + 2u] << 8) |
                 ((uint32_t) sc[8u + lh] << 16) | ((uint32_t) sc[10u + lh] << 24);
+    } else if constexpr (F == kQ80) {
+        // eight 34-byte blocks (2-byte aligned): d, then 32 int8
+        const uint8_t * q8 = blk + 34u * s;
+        r.a.x              = *(const uint16_t *) q8;
+        r.b                = load16_a2(q8 + 2u);
+        r.c                = load16_a2(q8 + 18u);
     } else if constexpr (F == kIQ4XS) {
         const uint2 hdr = *(const uint2 *) blk;
         r.a.x           = hdr.x;
@@ -228,6 +243,15 @@ template <int F> __device__ __forceinline__ Lane unpack(const Raw & r, uint32_t 
         const float    d     = half_lo(r.c.x);
         l.slo                = d * (float) sc_lo;
         l.shi                = d * (float) sc_hi;
+        l.mlo = l.mhi = 0.0f;
+    } else if constexpr (F == kQ80) {
+        const uint32_t h[4] = { r.c.x, r.c.y, r.c.z, r.c.w };
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            l.lo[w] = q[w];
+            l.hi[w] = h[w];
+        }
+        l.slo = l.shi = half_lo(r.a.x);
         l.mlo = l.mhi = 0.0f;
     } else {
 #pragma unroll
@@ -314,8 +338,9 @@ template <int F> __device__ __forceinline__ float lane_dot(const Lane & l, const
 }
 
 // RPW rows of format F per wave (and, for swiglu, RPW rows of format UF of the up weight), WAVES waves
-// per workgroup, U blocks per lane per loop step. G = 1: plain projection; G = 2: gate/up + SwiGLU.
-template <int F, int UF, int G, int RPW, int WAVES, int U>
+// per workgroup, U blocks per lane per loop step, up to TM tokens. G = 1: plain projection; G = 2: gate/up +
+// SwiGLU. Each token has its own accumulator and the same operation order whatever TM is.
+template <int F, int UF, int G, int RPW, int WAVES, int U, uint32_t TM>
 __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w0,
                                           const uint8_t * __restrict__ w1, const float * __restrict__ addend,
                                           float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T,
@@ -334,8 +359,8 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
     const uint8_t * rows0 = w0 + (size_t) row0 * row_bytes0;
     const uint8_t * rows1 = w1 + (size_t) row0 * row_bytes1;
 
-    float acc0[RPW][kMaxTokens] = {};
-    float acc1[RPW][kMaxTokens] = {};
+    float acc0[RPW][TM] = {};
+    float acc1[RPW][TM] = {};
 
     for (uint32_t b0 = lane >> 3; b0 < nb; b0 += 4u * U) {
         Raw  raw0[U][RPW], raw1[U][RPW];
@@ -365,31 +390,80 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
                 }
             }
         }
+        if constexpr (TM <= 8) {
 #pragma unroll
-        for (uint32_t t = 0; t < kMaxTokens; ++t) {
-            if (t >= T) {
-                break;
-            }
-            const uint8_t * act_t = act + t * act_row;
-#pragma unroll
-            for (int k = 0; k < U; ++k) {
-                if (!valid[k]) {
-                    continue;
+            for (uint32_t t = 0; t < TM; ++t) {
+                if (t >= T) {
+                    break;
                 }
-                const uint8_t * grp = act_t + (size_t) (2u * bs[k]) * 144u;
-                const Act       a0  = load_act(grp + (vlo0 >> 7) * 144u, vlo0 & 127u, vhi0 & 127u);
+                const uint8_t * act_t = act + t * act_row;
 #pragma unroll
-                for (int r = 0; r < RPW; ++r) {
-                    acc0[r][t] += lane_dot<F>(l0[k][r], a0);
-                }
-                if constexpr (G == 2) {
-                    Act a1 = a0;
-                    if constexpr (seg_class<F>() != seg_class<UF>()) {
-                        a1 = load_act(grp + (vlo1 >> 7) * 144u, vlo1 & 127u, vhi1 & 127u);
+                for (int k = 0; k < U; ++k) {
+                    if (!valid[k]) {
+                        continue;
                     }
+                    const uint8_t * grp = act_t + (size_t) (2u * bs[k]) * 144u;
+                    const Act       a0  = load_act(grp + (vlo0 >> 7) * 144u, vlo0 & 127u, vhi0 & 127u);
 #pragma unroll
                     for (int r = 0; r < RPW; ++r) {
-                        acc1[r][t] += lane_dot<UF>(l1[k][r], a1);
+                        acc0[r][t] += lane_dot<F>(l0[k][r], a0);
+                    }
+                    if constexpr (G == 2) {
+                        Act a1 = a0;
+                        if constexpr (seg_class<F>() != seg_class<UF>()) {
+                            a1 = load_act(grp + (vlo1 >> 7) * 144u, vlo1 & 127u, vhi1 & 127u);
+                        }
+#pragma unroll
+                        for (int r = 0; r < RPW; ++r) {
+                            acc1[r][t] += lane_dot<UF>(l1[k][r], a1);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Tokens in groups of KQT16_TOKEN_GROUP: all activation loads of a group are issued before its dot
+            // products, and a token past T reads the last token's activation (its sums are never stored), so a
+            // group has no branch inside. Each accumulator still sums the blocks in the same order as the <= 8
+            // loop. Measured on Qwen3.8-27B ffn_down Q5_K, 16 tokens (kquant-tokens-bench, 2026-10-24): one
+            // token per step under an `if (t < T)` guard, 470 us (8 tokens: 307 us; each token's loads waited
+            // behind the previous token's dot products); a break instead of the guard left the loop rolled with
+            // dynamic register indexing of the accumulators. Kept apart from the <= 8 loop so that the 8-token
+            // kernels compile to the code they had before the 16-token build was added.
+            constexpr uint32_t TG = KQT16_TOKEN_GROUP;
+            static_assert(TM % TG == 0, "token groups must tile TM");
+#pragma unroll
+            for (uint32_t t0 = 0; t0 < TM; t0 += TG) {
+                if (t0 >= T) {
+                    continue;
+                }
+#pragma unroll
+                for (int k = 0; k < U; ++k) {
+                    if (!valid[k]) {
+                        continue;
+                    }
+                    Act a0[TG], a1[TG];
+#pragma unroll
+                    for (uint32_t j = 0; j < TG; ++j) {
+                        const uint32_t  t   = t0 + j < T ? t0 + j : T - 1u;
+                        const uint8_t * grp = act + t * act_row + (size_t) (2u * bs[k]) * 144u;
+                        a0[j]               = load_act(grp + (vlo0 >> 7) * 144u, vlo0 & 127u, vhi0 & 127u);
+                        if constexpr (G == 2 && seg_class<F>() != seg_class<UF>()) {
+                            a1[j] = load_act(grp + (vlo1 >> 7) * 144u, vlo1 & 127u, vhi1 & 127u);
+                        }
+                    }
+#pragma unroll
+                    for (uint32_t j = 0; j < TG; ++j) {
+#pragma unroll
+                        for (int r = 0; r < RPW; ++r) {
+                            acc0[r][t0 + j] += lane_dot<F>(l0[k][r], a0[j]);
+                        }
+                        if constexpr (G == 2) {
+                            const Act & b = seg_class<F>() != seg_class<UF>() ? a1[j] : a0[j];
+#pragma unroll
+                            for (int r = 0; r < RPW; ++r) {
+                                acc1[r][t0 + j] += lane_dot<UF>(l1[k][r], b);
+                            }
+                        }
                     }
                 }
             }
@@ -399,9 +473,13 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
 #pragma unroll
-        for (uint32_t t = 0; t < kMaxTokens; ++t) {
+        for (uint32_t t = 0; t < TM; ++t) {
             if (t >= T) {
-                break;
+                if constexpr (TM <= 8) {
+                    break;
+                } else {
+                    continue;  // a guard, not an exit, so that the 16-token loop unrolls (see above)
+                }
             }
             const float  v   = wave_sum(acc0[r][t]);
             const size_t idx = (size_t) t * N + row0 + r;
@@ -423,23 +501,25 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
 // 32 * WAVES threads.
 //
 // mm bindings: q8_1_x4 activation (T rows), weight, addend (f32 [T][N]; any buffer when has_add == 0),
-// f32 output [T][N]. Parameters: input size K (multiple of 256), output size N, token count T (1..8),
+// f32 output [T][N]. Parameters: input size K (multiple of 256), output size N, token count T (1..TM),
 // has_add (0/1).
-#define KQT_MM(NAME, F, RPW, WAVES, U)                                                                          \
+#define KQT_MM_T(NAME, F, TM, RPW, WAVES, U)                                                                    \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                    \
     NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w, const float * __restrict__ addend,   \
          float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T, uint32_t has_add) {                      \
-        kq_tokens<F, F, 1, RPW, WAVES, U>(act, w, w, addend, out, K, N, T, has_add);                            \
+        kq_tokens<F, F, 1, RPW, WAVES, U, TM>(act, w, w, addend, out, K, N, T, has_add);                        \
     }
+#define KQT_MM(NAME, F, RPW, WAVES, U) KQT_MM_T(NAME, F, 8u, RPW, WAVES, U)
 
 // swiglu bindings: q8_1_x4 activation (T rows), gate weight, up weight, f32 output [T][N].
 // Parameters: K, N, T.
-#define KQT_SWIGLU(NAME, GF, UF, RPW, WAVES, U)                                                                 \
+#define KQT_SWIGLU_T(NAME, GF, UF, TM, RPW, WAVES, U)                                                           \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                    \
     NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,  \
          float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T) {                                        \
-        kq_tokens<GF, UF, 2, RPW, WAVES, U>(act, gate, up, nullptr, out, K, N, T, 0u);                          \
+        kq_tokens<GF, UF, 2, RPW, WAVES, U, TM>(act, gate, up, nullptr, out, K, N, T, 0u);                      \
     }
+#define KQT_SWIGLU(NAME, GF, UF, RPW, WAVES, U) KQT_SWIGLU_T(NAME, GF, UF, 8u, RPW, WAVES, U)
 
 // Production geometry (rows per wave, waves per workgroup, blocks per lane per step) lives in
 // kqt_geometry.h so that this file, the matcher (dispatch-hip-kquant-tokens.cpp) and the bench
@@ -467,8 +547,12 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
 // inside a block is unchanged.
 #define KQT_MM_GEOMETRY KQT_MM_RPW, KQT_MM_WAVES, KQT_MM_BLOCKS
 #define KQT_SW_GEOMETRY KQT_SW_RPW, KQT_SW_WAVES, KQT_SW_BLOCKS
+#define KQT16_MM_GEOMETRY KQT16_MM_RPW, KQT16_MM_WAVES, KQT16_MM_BLOCKS
+#define KQT16_SW_GEOMETRY KQT16_SW_RPW, KQT16_SW_WAVES, KQT16_SW_BLOCKS
 #define KQT_MM_(NAME, F, G) KQT_MM(NAME, F, G)
 #define KQT_SWIGLU_(NAME, GF, UF, G) KQT_SWIGLU(NAME, GF, UF, G)
+#define KQT16_MM_(NAME, F, G) KQT_MM_T(NAME, F, 16u, G)
+#define KQT16_SWIGLU_(NAME, GF, UF, G) KQT_SWIGLU_T(NAME, GF, UF, 16u, G)
 
 KQT_MM_(kqt_mm_q4k, kQ4K, KQT_MM_GEOMETRY)
 KQT_MM_(kqt_mm_q5k, kQ5K, KQT_MM_GEOMETRY)
@@ -476,6 +560,7 @@ KQT_MM_(kqt_mm_q6k, kQ6K, KQT_MM_GEOMETRY)
 KQT_MM_(kqt_mm_iq4xs, kIQ4XS, KQT_MM_GEOMETRY)
 KQT_MM_(kqt_mm_iq4nl, kIQ4NL, KQT_MM_GEOMETRY)
 KQT_MM_(kqt_mm_q3k, kQ3K, KQT_MM_GEOMETRY)
+KQT_MM_(kqt_mm_q80, kQ80, KQT_MM_GEOMETRY)
 
 #define KQT_SWIGLU_ROW(G, GN)                                                \
     KQT_SWIGLU_(kqt_swiglu_##GN##_q4k, G, kQ4K, KQT_SW_GEOMETRY)                   \
@@ -492,6 +577,31 @@ KQT_SWIGLU_ROW(kIQ4XS, iq4xs)
 KQT_SWIGLU_ROW(kIQ4NL, iq4nl)
 KQT_SWIGLU_ROW(kQ3K, q3k)
 
+// 9..16 tokens (DFlash2 verify blocks): the same kernels with 16 accumulators per row, geometry KQT16_* in
+// kqt_geometry.h.
+KQT16_MM_(kqt_mm_q4k_t16, kQ4K, KQT16_MM_GEOMETRY)
+KQT16_MM_(kqt_mm_q5k_t16, kQ5K, KQT16_MM_GEOMETRY)
+KQT16_MM_(kqt_mm_q6k_t16, kQ6K, KQT16_MM_GEOMETRY)
+KQT16_MM_(kqt_mm_iq4xs_t16, kIQ4XS, KQT16_MM_GEOMETRY)
+KQT16_MM_(kqt_mm_iq4nl_t16, kIQ4NL, KQT16_MM_GEOMETRY)
+KQT16_MM_(kqt_mm_q3k_t16, kQ3K, KQT16_MM_GEOMETRY)
+KQT16_MM_(kqt_mm_q80_t16, kQ80, KQT16_MM_GEOMETRY)
+
+#define KQT16_SWIGLU_ROW(G, GN)                                                 \
+    KQT16_SWIGLU_(kqt_swiglu_##GN##_q4k_t16, G, kQ4K, KQT16_SW_GEOMETRY)       \
+    KQT16_SWIGLU_(kqt_swiglu_##GN##_q5k_t16, G, kQ5K, KQT16_SW_GEOMETRY)       \
+    KQT16_SWIGLU_(kqt_swiglu_##GN##_q6k_t16, G, kQ6K, KQT16_SW_GEOMETRY)       \
+    KQT16_SWIGLU_(kqt_swiglu_##GN##_iq4xs_t16, G, kIQ4XS, KQT16_SW_GEOMETRY)   \
+    KQT16_SWIGLU_(kqt_swiglu_##GN##_iq4nl_t16, G, kIQ4NL, KQT16_SW_GEOMETRY)   \
+    KQT16_SWIGLU_(kqt_swiglu_##GN##_q3k_t16, G, kQ3K, KQT16_SW_GEOMETRY)
+
+KQT16_SWIGLU_ROW(kQ4K, q4k)
+KQT16_SWIGLU_ROW(kQ5K, q5k)
+KQT16_SWIGLU_ROW(kQ6K, q6k)
+KQT16_SWIGLU_ROW(kIQ4XS, iq4xs)
+KQT16_SWIGLU_ROW(kIQ4NL, iq4nl)
+KQT16_SWIGLU_ROW(kQ3K, q3k)
+
 #ifdef KQT_SWEEP
 // Geometry sweep variants (tools/kquant-tokens-bench.cpp): rows per wave, waves, blocks per lane per step.
 KQT_MM(kqt_mm_q5k_r1w8u1, kQ5K, 1, 8, 1)
@@ -507,4 +617,17 @@ KQT_SWIGLU(kqt_swiglu_q5k_q5k_r1w8u2, kQ5K, kQ5K, 1, 8, 2)
 KQT_SWIGLU(kqt_swiglu_q5k_q5k_r2w8u1, kQ5K, kQ5K, 2, 8, 1)
 KQT_SWIGLU(kqt_swiglu_q5k_q5k_r1w16u1, kQ5K, kQ5K, 1, 16, 1)
 KQT_SWIGLU(kqt_swiglu_q5k_q5k_r1w4u1, kQ5K, kQ5K, 1, 4, 1)
+// 16-token variants (symbol suffix _t16_r<RPW>w<WAVES>u<U>)
+KQT_MM_T(kqt_mm_q5k_t16_r1w8u1, kQ5K, 16u, 1, 8, 1)
+KQT_MM_T(kqt_mm_q5k_t16_r2w8u1, kQ5K, 16u, 2, 8, 1)
+KQT_MM_T(kqt_mm_q5k_t16_r4w8u1, kQ5K, 16u, 4, 8, 1)
+KQT_MM_T(kqt_mm_q5k_t16_r2w4u1, kQ5K, 16u, 2, 4, 1)
+KQT_MM_T(kqt_mm_q5k_t16_r4w4u1, kQ5K, 16u, 4, 4, 1)
+KQT_MM_T(kqt_mm_q5k_t16_r1w32u1, kQ5K, 16u, 1, 32, 1)
+KQT_SWIGLU_T(kqt_swiglu_q5k_q5k_t16_r1w8u1, kQ5K, kQ5K, 16u, 1, 8, 1)
+KQT_SWIGLU_T(kqt_swiglu_q5k_q5k_t16_r2w8u1, kQ5K, kQ5K, 16u, 2, 8, 1)
+KQT_SWIGLU_T(kqt_swiglu_q5k_q5k_t16_r2w4u1, kQ5K, kQ5K, 16u, 2, 4, 1)
+KQT_SWIGLU_T(kqt_swiglu_q5k_q5k_t16_r1w4u1, kQ5K, kQ5K, 16u, 1, 4, 1)
+KQT_SWIGLU_T(kqt_swiglu_iq4xs_iq4xs_t16_r1w8u1, kIQ4XS, kIQ4XS, 16u, 1, 8, 1)
+KQT_SWIGLU_T(kqt_swiglu_iq4xs_iq4xs_t16_r2w8u1, kIQ4XS, kIQ4XS, 16u, 2, 8, 1)
 #endif

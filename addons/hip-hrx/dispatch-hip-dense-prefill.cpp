@@ -640,7 +640,8 @@ void register_hip_dense_prefill_dispatch(DispatchRegistryBuilder & registry) {
     }
     register_kernels();
     // swiglu: above the Loom gate/up prefill matchers (common.mul_mat_swiglu.* 285..310); the one-token
-    // matchers (kquant 315, hip.dense_kquant_swiglu 330) keep their batches (they take <= 8 tokens).
+    // matchers (kquant 315, hip.dense_kquant_swiglu 330) keep their batches (they take <= 8 tokens; the
+    // hip.kquant_tokens matchers at 335 / 190 / 86 take 2..16), and kMinTokens (32) leaves 17..31 to the f32 WMMA path.
     registry.add({ "hip.dense_prefill.swiglu", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 312, DispatchSource::Common,
                    match_swiglu });
     // mm: above the generic f32 WMMA matmuls (common.mul_mat_unary 290, postops 180, plain 80) and below the

@@ -16,3 +16,16 @@
 #define KQT_SW_RPW 1
 #define KQT_SW_WAVES 8
 #define KQT_SW_BLOCKS 1
+// 9..16-token builds (kqt_*_t16), with KQT16_TOKEN_GROUP 4 (kquant_tokens_q8.hip). Swept on Qwen3.8-27B at
+// T=16 with tools/kquant-tokens-bench.cpp, three interleaved rounds, medians (2026-10-24, performance mode):
+//   mm ffn_down Q5_K (K 17408, N 5120): 4,4,1 371 us; 4,8,1 399; 2,8,1 413; 1,32,1 471; 1,8,1 506
+//   mm attn_qkv Q5_K (N 10240):         4,4,1 269 us; 2,8,1 292; 4,8,1 298; 1,8,1 333
+//   swiglu Q5_K,Q5_K:                   2,8,1 777 us; 1,8,1 797; 1,4,1 800
+//   swiglu IQ4_XS,IQ4_XS:               2,8,1 676 us; 1,8,1 684
+// swiglu stays at 1,8,1: at 2,8,1 the Q4_K/Q5_K and Q5_K/Q4_K pairs (7 of the 64 layers of the 27B) spill 80 VGPRs.
+#define KQT16_MM_RPW 4
+#define KQT16_MM_WAVES 4
+#define KQT16_MM_BLOCKS 1
+#define KQT16_SW_RPW 1
+#define KQT16_SW_WAVES 8
+#define KQT16_SW_BLOCKS 1
