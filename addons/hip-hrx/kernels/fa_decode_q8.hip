@@ -16,6 +16,7 @@
 // Values: a wave per token stride, a lane per four dims (8-byte loads, one 256-byte V row per wave).
 
 #include "kq_dot.h"
+#include "hrx_build_metadata.h"
 
 namespace {
 

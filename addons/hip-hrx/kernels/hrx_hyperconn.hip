@@ -12,6 +12,7 @@
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include "hrx_build_metadata.h"
 
 namespace hyperconn {
 constexpr uint32_t kThreads = 256;

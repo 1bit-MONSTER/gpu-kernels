@@ -78,6 +78,11 @@ example.
 Each matcher file's header comment has the pattern, priorities and switches. `GGML_HRX_DISABLE_DISPATCH=hip.`
 turns every HIP matcher off; `GGML_HRX_LOG_DISPATCH=1` prints what matched.
 
+Check: `tools/check.sh` (repo root; `FORK=<llama.cpp checkout> [CATALOG_DIR=<its build tree>] JOBS=8 tools/check.sh gfx1151`)
+builds every `kernels/*.hip` code object and the add-on library objects into a scratch directory and verifies the
+build metadata constant each of them must carry exactly once (`tools/fingerprint-check.py`) - the build and the
+library header are the two halves, so a build that loses it fails here.
+
 Tools: `tools/dense-decode-bench.cpp`, `tools/kquant-tokens-bench.cpp`, `tools/q36-bench.cpp`, `tools/qkv-rope-bench.cpp`, `tools/gemv-add-norm-bench.cpp` and
 `tools/fa-decode-bench.cpp`, `tools/moe-top1-bench.cpp`, `tools/zaya-dense-bench.cpp`, `tools/dense-prefill-bench.cpp` (built by addon.cmake; real GGUF tensors or random inputs, CPU reference, through libhrx), `tools/test-hrx-attention-sink.cpp` and `tools/test-hrx-prefill-gemm.cpp` (build line in
 their headers), `tools/moe-decode-harness.cpp` + `tools/moe_decode_dump.py`, `harness/zaya-cca-prefill-harness.hip`

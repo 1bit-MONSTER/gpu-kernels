@@ -12,6 +12,7 @@
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include "hrx_build_metadata.h"
 
 extern "C" __global__ void __launch_bounds__(256)
 hip_concat_f32(const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ dst,

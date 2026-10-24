@@ -11,6 +11,7 @@
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include "hrx_build_metadata.h"
 
 namespace moe_combine {
 constexpr uint32_t kThreads = 256;

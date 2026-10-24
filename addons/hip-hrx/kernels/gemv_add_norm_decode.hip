@@ -14,6 +14,7 @@
 // A thread reads residual[r] before it writes y[r], so y may be the residual buffer itself.
 
 #include "kq_dot.h"
+#include "hrx_build_metadata.h"
 
 namespace {
 

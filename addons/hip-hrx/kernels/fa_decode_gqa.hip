@@ -23,6 +23,7 @@
 //  - 16 KB of LDS (scores, then the cross-wave reduction, share one buffer).
 
 #include "kq_dot.h"
+#include "hrx_build_metadata.h"
 
 namespace {
 

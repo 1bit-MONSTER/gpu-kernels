@@ -36,6 +36,7 @@
 //  - LDS: scores C * GP <= 4096 floats (C <= 512), merge weights G * S <= 4096 floats.
 
 #include "kq_dot.h"
+#include "hrx_build_metadata.h"
 
 namespace {
 

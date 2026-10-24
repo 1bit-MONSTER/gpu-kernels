@@ -34,6 +34,7 @@
 #include <stdint.h>
 
 #include "kqt_geometry.h"
+#include "hrx_build_metadata.h"
 
 namespace {
 

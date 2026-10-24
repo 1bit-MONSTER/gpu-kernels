@@ -19,6 +19,7 @@
 // Grid: nb * n * ceil(t / 32) workgroups of 32 threads.
 
 #include <hip/hip_runtime.h>
+#include "hrx_build_metadata.h"
 
 namespace {
 constexpr uint32_t kLanes = 32;

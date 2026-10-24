@@ -18,6 +18,7 @@
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include "hrx_build_metadata.h"
 
 namespace gptoss_router {
 

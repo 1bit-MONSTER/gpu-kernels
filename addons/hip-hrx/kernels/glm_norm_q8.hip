@@ -8,6 +8,7 @@
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include "hrx_build_metadata.h"
 
 extern "C" __global__ void __launch_bounds__(256)
 glm_norm_q8_f32(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ y,

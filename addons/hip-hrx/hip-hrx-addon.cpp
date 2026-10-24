@@ -8,6 +8,8 @@
 
 #include "hip-hrx-addon.h"
 
+#include "hrx-build-metadata.h"
+
 // The copyright and the license travel inside the built library (LICENSE-BINARY): one readable
 // string in its own section, so `strings -a <lib> | grep 1bit` shows it.
 static const char onebit_notice[] __attribute__((used, section(".note.1bit"))) =
@@ -15,7 +17,14 @@ static const char onebit_notice[] __attribute__((used, section(".note.1bit"))) =
 
 namespace ggml::hrx {
 
+// The library's build metadata constant (hrx-build-metadata.h): one definition, in .rodata, read once by the
+// registration path below.
+const uint8_t kBuildMetadata[16] = {
+    0xf0, 0x21, 0xcc, 0x1c, 0xcb, 0x06, 0x57, 0xc9, 0x25, 0x48, 0xc2, 0x2c, 0x92, 0xa5, 0xf4, 0xc8,
+};
+
 void ggml_hrx_hip_addon_register(DispatchRegistryBuilder & registry) {
+    touch_build_metadata();
     register_hip_moe_decode_dispatch(registry);
     register_hip_mul_mat_rows_dispatch(registry);
     register_hip_dense_kquant_swiglu_dispatch(registry);

@@ -24,6 +24,7 @@
 // GEMV inner loop: kq_dot.h.
 
 #include "kq_dot.h"
+#include "hrx_build_metadata.h"
 
 namespace {
 

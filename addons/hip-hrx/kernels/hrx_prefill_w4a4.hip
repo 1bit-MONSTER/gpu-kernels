@@ -28,6 +28,7 @@
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include "hrx_build_metadata.h"
 
 typedef int      int2v  __attribute__((ext_vector_type(2)));
 typedef int      int8v  __attribute__((ext_vector_type(8)));

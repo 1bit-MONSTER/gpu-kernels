@@ -19,6 +19,7 @@
 // Grid: (ceil(ne0 / kColumns), rows) workgroups of 256 threads.
 
 #include <hip/hip_runtime.h>
+#include "hrx_build_metadata.h"
 
 namespace {
 constexpr uint32_t kThreads = 256;

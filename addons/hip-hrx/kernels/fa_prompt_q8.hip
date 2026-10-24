@@ -27,6 +27,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "hrx_build_metadata.h"
 
 namespace {
 
