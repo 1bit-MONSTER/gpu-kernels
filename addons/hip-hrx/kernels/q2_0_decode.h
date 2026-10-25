@@ -37,4 +37,21 @@ static __device__ __forceinline__ uint32_t q2_0_signed_byte(uint32_t q, uint32_t
     return q2_0_signed(q2_0_spread(q >> (8u * i)));
 }
 
+// Ternary 2-bit rows (t2 / pq2) only; Q2_0 keeps q2_0_signed_byte above. One code dword x (16 elements,
+// element 4w + k at bits 8w + 2k) -> out[w] = the signed values code - 1 of elements 4w..4w+3, byte k =
+// element 4w + k (the same words as q2_0_signed_byte(x, w)). One v_perm puts code byte w in byte 0 and its
+// high nibble (from x >> 4) in byte 2; y | y << 6 then lands element 4w + k in bits 8k..8k+1 (byte 0 and 2
+// keep 4w, 4w+2, bits 6..7 of byte 0 and 2 take 4w+1, 4w+3 into bytes 1 and 3), the mask clears the rest,
+// and the q2_0_signed table maps code -> code - 1: 4 VALU per word plus one shared shift (17 per 16 values,
+// the generic spread + perm path takes ~30).
+static __device__ __forceinline__ void tq2_decode16(uint32_t x, uint32_t out[4]) {
+    const uint32_t x4 = x >> 4;
+#pragma unroll
+    for (uint32_t w = 0; w < 4; ++w) {
+        // byte b of perm(hi, lo, sel) is byte sel.b of {hi, lo} (0..3: lo, 4..7: hi, 0x0C: zero)
+        const uint32_t y = __builtin_amdgcn_perm(x4, x, 0x0C000C00u | (w << 0) | ((4u + w) << 16));
+        out[w]           = q2_0_signed(((y << 6) | y) & 0x03030303u);
+    }
+}
+
 #endif  // HRX_Q2_0_DECODE_H

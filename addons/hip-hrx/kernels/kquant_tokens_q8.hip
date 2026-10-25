@@ -53,6 +53,16 @@
 #include "nvfp4_decode.h"
 #include "q2_0_decode.h"
 
+#ifndef KQT_TERN_TG
+#define KQT_TERN_TG 4
+#endif
+#ifndef KQT_TERN_U4
+#define KQT_TERN_U4 1
+#endif
+#ifndef KQT_TERN_U8
+#define KQT_TERN_U8 1
+#endif
+
 #ifndef KQT16_TOKEN_GROUP
 #define KQT16_TOKEN_GROUP 4
 #endif
@@ -74,6 +84,10 @@ constexpr int      kPQ2       = 10;  // PrismML PQ2_0 (ggml type 142), two 34-by
 template <int F> constexpr uint32_t block_bytes() {
     return F == kQ4K ? 144u : F == kQ5K ? 176u : F == kQ6K ? 210u : F == kIQ4XS ? 136u : F == kQ3K ? 110u :
            F == kQ80 ? 272u : F == kQ2_0 ? 72u : F == kT2 || F == kPQ2 ? 68u : 144u;  // NVFP4: four 36-byte super blocks
+}
+
+template <int F> constexpr bool is_ternary() {
+    return F == kT2 || F == kPQ2;
 }
 
 template <int F> constexpr bool is_signed() {
@@ -152,6 +166,90 @@ template <int N, int G, int M> constexpr int t16_bfly_live() {
     }
 }
 
+// Ternary-only epilogue (kT2 / kPQ2): a multi-value reduce-scatter over the wave instead of one wave_sum per
+// output. Step M (16, 8, 4, 2, 1) pairs lane L with lane L ^ M exactly like wave_sum does, and every value is
+// still summed as self + partner, so each output is the same float tree as wave_sum(acc) (bit-identical).
+// While a lane holds more than one item it sends half of them and keeps the other half (by bit M of its lane
+// id); once one item is left the remaining steps are plain all-reduce steps. Cross-lane moves use
+// v_permlanex16 (M = 16) and DPP (row_xmask 8/4, quad_perm 2/1), no LDS round trip.
+template <uint32_t M> __device__ __forceinline__ float tern_xor(float v) {
+    const int x = __builtin_bit_cast(int, v);
+    int       y;
+    if constexpr (M == 16u) {
+        y = (int) __builtin_amdgcn_permlanex16((unsigned) x, (unsigned) x, 0x76543210u, 0xFEDCBA98u, false, false);
+    } else if constexpr (M == 8u) {
+        y = __builtin_amdgcn_update_dpp(0, x, 0x168, 0xF, 0xF, false);  // row_xmask:8
+    } else if constexpr (M == 4u) {
+        y = __builtin_amdgcn_update_dpp(0, x, 0x164, 0xF, 0xF, false);  // row_xmask:4
+    } else if constexpr (M == 2u) {
+        y = __builtin_amdgcn_update_dpp(0, x, 0x4E, 0xF, 0xF, false);   // quad_perm:[2,3,0,1]
+    } else {
+        y = __builtin_amdgcn_update_dpp(0, x, 0xB1, 0xF, 0xF, false);   // quad_perm:[1,0,3,2]
+    }
+    return __builtin_bit_cast(float, y);
+}
+
+// v[0..NI) items of G floats each; after the call item (lane >> (5 - S)) * R + i (S = min(log2 NI, 5),
+// R = NI >> S, i < R) is complete in v[i] on every lane of its group of 2^(5-S) lanes.
+template <uint32_t M, int NI, int G, int CAP>
+__device__ __forceinline__ void tern_reduce_scatter(float (&v)[CAP][G], uint32_t lane) {
+    if constexpr (NI > 1) {
+        constexpr int H  = NI / 2;
+        const bool    hi = (lane & M) != 0u;
+#pragma unroll
+        for (int i = 0; i < H; ++i) {
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                const float keep = hi ? v[i + H][g] : v[i][g];
+                const float send = hi ? v[i][g] : v[i + H][g];
+                v[i][g]          = keep + tern_xor<M>(send);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            v[0][g] = v[0][g] + tern_xor<M>(v[0][g]);
+        }
+    }
+    if constexpr (M > 1u) {
+        tern_reduce_scatter<M / 2u, (NI > 1 ? NI / 2 : 1), G, CAP>(v, lane);
+    }
+}
+
+template <int NI> constexpr int tern_splits() {
+    int s = 0;
+    while ((1 << s) < NI && s < 5) {
+        ++s;
+    }
+    return s;
+}
+
+// Item it = t * RPW + r of a ternary wave (token t, row r): reduce NI items and store the ones with t < T.
+template <int NI, int G, int RPW, int CAP>
+__device__ __forceinline__ void tern_epilogue(float (&v)[CAP][G], uint32_t lane, uint32_t row0, uint32_t N,
+                                              uint32_t T, const float * __restrict__ addend,
+                                              float * __restrict__ out, uint32_t has_add) {
+    tern_reduce_scatter<16u, NI, G, CAP>(v, lane);
+    constexpr int S = tern_splits<NI>();
+    constexpr int R = NI >> S;
+    if ((lane & ((1u << (5 - S)) - 1u)) == 0u) {
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            const uint32_t it = (lane >> (5 - S)) * (uint32_t) R + (uint32_t) i;
+            const uint32_t t  = it / (uint32_t) RPW;
+            const uint32_t r  = it % (uint32_t) RPW;
+            if (t < T) {
+                const size_t idx = (size_t) t * N + row0 + r;
+                const float  x   = v[i][0];
+                if constexpr (G == 2) {
+                    out[idx] = x / (1.0f + __expf(-x)) * v[i][1];
+                } else {
+                    out[idx] = has_add ? x + addend[idx] : x;
+                }
+            }
+        }
+    }
+}
 // 8 bytes at a 2-byte aligned address (Q6_K, IQ4_NL). gfx1151 under KFD runs with unaligned access on;
 // kq_dot.h measured direct loads there equal to the aligned path.
 __device__ __forceinline__ uint2 load8(const uint8_t * p) {
@@ -366,7 +464,13 @@ template <int F> __device__ __forceinline__ Lane unpack(const Raw & r, uint32_t 
         l.slo = ue4m3_scale((r.a.x >> (16u * u)) & 0xFFu);
         l.shi = ue4m3_scale((r.a.x >> (16u * u + 8u)) & 0xFFu);
         l.mlo = l.mhi = 0.0f;
-    } else if constexpr (F == kQ2_0 || F == kT2 || F == kPQ2) {
+    } else if constexpr (F == kT2 || F == kPQ2) {
+        // ternary rows: the same values as the Q2_0 decode below, fewer VALU (q2_0_decode.h tq2_decode16)
+        tq2_decode16(r.b.x, l.lo);
+        tq2_decode16(r.b.y, l.hi);
+        l.slo = l.shi = half_lo(r.a.x);
+        l.mlo = l.mhi = 0.0f;
+    } else if constexpr (F == kQ2_0) {
         // code byte w of a segment holds its elements 4w..4w+3; values code - 1 (-1..2), one f16 scale per block
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
@@ -459,7 +563,18 @@ __device__ __forceinline__ Act load_act_t16(__amdgpu_buffer_rsrc_t rsrc, uint32_
 template <int F> __device__ __forceinline__ float lane_dot(const Lane & l, const Act & a) {
     const uint32_t alo[4] = { a.lo.x, a.lo.y, a.lo.z, a.lo.w };
     const uint32_t ahi[4] = { a.hi.x, a.hi.y, a.hi.z, a.hi.w };
-    int            i_lo = 0, i_hi = 0;
+    if constexpr (F == kT2 || F == kPQ2) {
+        // ternary rows: both segments lie in q8_1 sub-block s (ds_lo == ds_hi) and share the 128-value group
+        // scale (slo == shi), so one exact integer sum over the 32 values and one scale product per token
+        int i = 0;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            i = __builtin_amdgcn_sudot4(true, (int) alo[w], true, (int) l.lo[w], i, false);
+            i = __builtin_amdgcn_sudot4(true, (int) ahi[w], true, (int) l.hi[w], i, false);
+        }
+        return l.slo * half_lo(a.ds_lo) * (float) i;
+    }
+    int i_lo = 0, i_hi = 0;
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
         i_lo = __builtin_amdgcn_sudot4(true, (int) alo[w], is_signed<F>(), (int) l.lo[w], i_lo, false);
@@ -519,6 +634,208 @@ template <int F> __device__ __forceinline__ float lane_dot_t16(const Lane & l, c
     }
 }
 
+// Ternary rows (t2 / pq2, self-paired), up to 8 tokens per wave: RPW rows starting at row0, tokens [0, T), results
+// to out / addend. Same loop as the generic body's ternary branch, with the reduce-scatter epilogue.
+template <int F, int UF, int G, int RPW, uint32_t TM>
+__device__ __forceinline__ void kq_tern(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w0,
+                                        const uint8_t * __restrict__ w1, const float * __restrict__ addend,
+                                        float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T,
+                                        uint32_t has_add, uint32_t row0) {
+    const uint32_t lane       = threadIdx.x & 31u;
+    const uint32_t s          = lane & 7u;
+    const uint32_t nb         = K >> 8;
+    const size_t   row_bytes0 = (size_t) nb * block_bytes<F>();
+    const size_t   row_bytes1 = (size_t) nb * block_bytes<UF>();
+    const size_t   act_row    = (size_t) (K >> 7) * 144u;
+    const uint32_t vlo0 = seg_lo<F>(s), vhi0 = seg_hi<F>(s);
+
+    const uint8_t * rows0 = w0 + (size_t) row0 * row_bytes0;
+    const uint8_t * rows1 = w1 + (size_t) row0 * row_bytes1;
+
+    float acc0[RPW][TM] = {};
+    float acc1[RPW][TM] = {};
+    {
+    // Ternary rows (t2 / pq2, self-paired), up to 8 tokens. Per step: the first token group's activation is
+    // requested first (a token past T reads the last token's activation; its sums are never stored), then
+    // the next step's weight blocks (software prefetch, one step ahead: issued after the activation so that
+    // the in-order vmcnt waits of this step's dots do not wait for them), then this step's codes are unpacked
+    // and dotted. The body has no per-token branch. Each accumulator sums the blocks in
+    // the same order as the generic loop below, so t2 and pq2 stay byte-identical.
+    static_assert(seg_class<F>() == seg_class<UF>(), "ternary rows pair only with themselves");
+    // blocks per lane per step of the ternary loop (independent of the launch geometry; the accumulators sum
+    // the blocks in the same order whatever UT is)
+    constexpr int UT = TM <= 4 ? KQT_TERN_U4 : KQT_TERN_U8;
+    uint32_t b0 = lane >> 3;
+    Raw      raw0[UT][RPW], raw1[UT][RPW];
+    {
+        const uint32_t bp = b0 < nb ? b0 : 0u;
+#pragma unroll
+        for (int k = 0; k < UT; ++k) {
+            const uint32_t b = bp + 4u * k < nb ? bp + 4u * k : bp;
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                raw0[k][r] = load_raw<F>(rows0 + r * row_bytes0 + (size_t) b * block_bytes<F>(), s);
+                if constexpr (G == 2) {
+                    raw1[k][r] = load_raw<UF>(rows1 + r * row_bytes1 + (size_t) b * block_bytes<UF>(), s);
+                }
+            }
+        }
+    }
+    for (; b0 < nb; b0 += 4u * UT) {
+        bool     valid[UT];
+        uint32_t bs[UT];
+        Raw      cur0[UT][RPW], cur1[UT][RPW];
+#pragma unroll
+        for (int k = 0; k < UT; ++k) {
+            const uint32_t b = b0 + 4u * k;
+            valid[k]         = k == 0 || b < nb;
+            bs[k]            = valid[k] ? b : b0;
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                cur0[k][r] = raw0[k][r];
+                if constexpr (G == 2) {
+                    cur1[k][r] = raw1[k][r];
+                }
+            }
+        }
+        // The same bytes load_act reads, addressed as a wave-uniform token row (SGPRs) plus one 32-bit lane
+        // offset per load, so the token loop keeps no 64-bit VGPR address per token.
+        uint32_t o_lo[UT], o_hi[UT], o_dlo[UT], o_dhi[UT];
+#pragma unroll
+        for (int k = 0; k < UT; ++k) {
+            const uint32_t g = 2u * bs[k] * 144u + (vlo0 >> 7) * 144u;
+            o_lo[k]          = g + 16u + (vlo0 & 127u);
+            o_hi[k]          = g + 16u + (vhi0 & 127u);
+            o_dlo[k]         = g + 4u * ((vlo0 & 127u) >> 5);
+            o_dhi[k]         = g + 4u * ((vhi0 & 127u) >> 5);
+        }
+        // 8-token body: two groups of KQT_TERN_TG tokens, each group's loads issued before its dots (all 8
+        // tokens in flight at once held 141 VGPRs, occupancy 10; groups of 4: 116, occupancy 12, faster)
+        typedef const __attribute__((address_space(1))) uint8_t  g_u8;
+        typedef const __attribute__((address_space(1))) uint4    g_u4;
+        typedef const __attribute__((address_space(1))) uint32_t g_u32;
+        constexpr uint32_t TG = TM > 4 ? KQT_TERN_TG : TM;
+        Lane l0[UT][RPW], l1[UT][RPW];
+#pragma unroll
+        for (uint32_t g0 = 0; g0 < TM; g0 += TG) {
+            Act a[TG][UT];
+#pragma unroll
+            for (uint32_t j = 0; j < TG; ++j) {
+                const uint32_t  t     = g0 + j;
+                const uint32_t  tt    = t < T ? t : T - 1u;
+                // the token row is wave-uniform: readfirstlane pins it to SGPRs and keeps the optimizer from
+                // reassociating it into the lane offsets (a 64-bit VGPR address per token)
+                const uint64_t  pt    = (uint64_t) (uintptr_t) (act + (size_t) tt * act_row);
+                const uint32_t  pt_lo = __builtin_amdgcn_readfirstlane((uint32_t) pt);
+                const uint32_t  pt_hi = __builtin_amdgcn_readfirstlane((uint32_t) (pt >> 32));
+                g_u8 * act_t = (g_u8 *) (((uint64_t) pt_hi << 32) | pt_lo);
+#pragma unroll
+                for (int k = 0; k < UT; ++k) {
+                    a[j][k].lo    = *(g_u4 *) (act_t + o_lo[k]);
+                    a[j][k].hi    = *(g_u4 *) (act_t + o_hi[k]);
+                    a[j][k].ds_lo = *(g_u32 *) (act_t + o_dlo[k]);
+                    a[j][k].ds_hi = *(g_u32 *) (act_t + o_dhi[k]);
+                }
+            }
+            if (g0 == 0) {
+                // next step's weights, one step ahead
+                const uint32_t bn = b0 + 4u * UT;
+#pragma unroll
+                for (int k = 0; k < UT; ++k) {
+                    const uint32_t b = bn + 4u * k < nb ? bn + 4u * k : b0;
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        raw0[k][r] = load_raw<F>(rows0 + r * row_bytes0 + (size_t) b * block_bytes<F>(), s);
+                        if constexpr (G == 2) {
+                            raw1[k][r] = load_raw<UF>(rows1 + r * row_bytes1 + (size_t) b * block_bytes<UF>(), s);
+                        }
+                    }
+                }
+            }
+            if constexpr (TM > 4) {
+                // keep the scheduler from sinking the group's loads back between its dot products (without
+                // it the 8-token cases lose 4-17%); the 4-token body is faster left to the scheduler
+                __builtin_amdgcn_sched_barrier(0);
+            }
+            if (g0 == 0) {
+#pragma unroll
+                for (int k = 0; k < UT; ++k) {
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        l0[k][r] = unpack<F>(cur0[k][r], s);
+                        if constexpr (G == 2) {
+                            l1[k][r] = unpack<UF>(cur1[k][r], s);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (uint32_t j = 0; j < TG; ++j) {
+                const uint32_t t = g0 + j;
+#pragma unroll
+                for (int k = 0; k < UT; ++k) {
+                    if (!valid[k]) {
+                        continue;
+                    }
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        acc0[r][t] += lane_dot<F>(l0[k][r], a[j][k]);
+                    }
+                    if constexpr (G == 2) {
+#pragma unroll
+                        for (int r = 0; r < RPW; ++r) {
+                            acc1[r][t] += lane_dot<UF>(l1[k][r], a[j][k]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+
+    {
+        // reduce-scatter epilogue (DPP / permlanex16, no LDS round trip); every output is the same float tree
+        // as wave_sum
+        constexpr int NI = RPW * (int) TM;
+        float         v[NI][G];
+#pragma unroll
+        for (uint32_t t = 0; t < TM; ++t) {
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                v[t * RPW + r][0] = acc0[r][t];
+                if constexpr (G == 2) {
+                    v[t * RPW + r][G - 1] = acc1[r][t];
+                }
+            }
+        }
+        if (T <= TM / 2u) {
+            tern_epilogue<NI / 2, G, RPW, NI>(v, lane, row0, N, T, addend, out, has_add);
+        } else {
+            tern_epilogue<NI, G, RPW, NI>(v, lane, row0, N, T, addend, out, has_add);
+        }
+        return;
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+        for (uint32_t t = 0; t < TM; ++t) {
+            if (t >= T) {
+                break;
+            }
+            const float  v   = wave_sum(acc0[r][t]);
+            const size_t idx = (size_t) t * N + row0 + r;
+            if constexpr (G == 2) {
+                const float u = wave_sum(acc1[r][t]);
+                if (lane == 0) {
+                    out[idx] = v / (1.0f + __expf(-v)) * u;
+                }
+            } else if (lane == 0) {
+                out[idx] = has_add ? v + addend[idx] : v;
+            }
+        }
+    }
+}
+
 // RPW rows of format F per wave (and, for swiglu, RPW rows of format UF of the up weight), WAVES waves
 // per workgroup, U blocks per lane per loop step, up to TM tokens. G = 1: plain projection; G = 2: gate/up +
 // SwiGLU. Each token has its own accumulator and the same operation order whatever TM is.
@@ -527,6 +844,18 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
                                           const uint8_t * __restrict__ w1, const float * __restrict__ addend,
                                           float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T,
                                           uint32_t has_add) {
+    if constexpr (is_ternary<F>() && TM == 8u) {
+        // Ternary 8-token builds: a wave-uniform split at entry so that T <= 4 (MTP verify) runs a 4-token body
+        // (4 accumulators per row, 4 tokens' clamped loads) inside the same symbol and launch geometry.
+        const uint32_t wave = threadIdx.x >> 5;
+        const uint32_t row0 = (blockIdx.x * WAVES + wave) * RPW;
+        if (T <= 4u) {
+            kq_tern<F, UF, G, RPW, 4u>(act, w0, w1, addend, out, K, N, T, has_add, row0);
+        } else {
+            kq_tern<F, UF, G, RPW, 8u>(act, w0, w1, addend, out, K, N, T < 8u ? T : 8u, has_add, row0);
+        }
+        return;
+    }
     const uint32_t lane       = threadIdx.x & 31u;
     const uint32_t wave       = threadIdx.x >> 5;
     const uint32_t s          = lane & 7u;
