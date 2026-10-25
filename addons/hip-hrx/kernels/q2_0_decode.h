@@ -54,4 +54,82 @@ static __device__ __forceinline__ void tq2_decode16(uint32_t x, uint32_t out[4])
     }
 }
 
+// ---- Ternary 2-bit rows (t2 / pq2) only: one-token (T == 1) streaming load primitives. ----
+// Raw buffer loads: a wave-uniform resource (SGPRs) per stream, the lane's fixed byte offset in voffset and the
+// step's wave-uniform offset in soffset, so a step costs no address VALU and no per-lane 64-bit address.
+// TQ2_W_AUX is the cache policy of the read-once weight stream only (bit 0 glc, bit 1 slc, bit 2 dlc); the
+// activation, which every wave re-reads, always takes the default policy (0).
+#ifndef TQ2_W_AUX
+#define TQ2_W_AUX 0
+#endif
+
+// A buffer resource over [p, p + 4 GiB) (gfx11 raw buffer: stride 0, no swizzle, the flags the kqt t16 loads use).
+// p must be the same on every lane of the wave: readfirstlane pins it to SGPRs (a resource the compiler cannot
+// prove uniform turns every load into a waterfall loop).
+static __device__ __forceinline__ __amdgpu_buffer_rsrc_t tq2_rsrc(const void * p) {
+    const uint64_t v  = (uint64_t) (uintptr_t) p;
+    const uint32_t lo = __builtin_amdgcn_readfirstlane((uint32_t) v);
+    const uint32_t hi = __builtin_amdgcn_readfirstlane((uint32_t) (v >> 32));
+    return __builtin_amdgcn_make_buffer_rsrc((void *) (((uint64_t) hi << 32) | lo), (short) 0, (int) 0xFFFFFFFF,
+                                             0x31004000);
+}
+
+static __device__ __forceinline__ uint2 tq2_ld_w64(__amdgpu_buffer_rsrc_t r, uint32_t voff, uint32_t soff) {
+    typedef uint32_t v2u __attribute__((ext_vector_type(2)));
+    const v2u v = __builtin_bit_cast(v2u, __builtin_amdgcn_raw_buffer_load_b64(r, (int) voff, (int) soff, TQ2_W_AUX));
+    return make_uint2(v.x, v.y);
+}
+
+// One dword at a 2-byte aligned weight address (the lane's f16 scale in its low half).
+static __device__ __forceinline__ uint32_t tq2_ld_w32(__amdgpu_buffer_rsrc_t r, uint32_t voff, uint32_t soff) {
+    return __builtin_amdgcn_raw_buffer_load_b32(r, (int) voff, (int) soff, TQ2_W_AUX);
+}
+
+// 12 bytes at a 2-byte aligned weight address.
+static __device__ __forceinline__ uint3 tq2_ld_w96(__amdgpu_buffer_rsrc_t r, uint32_t voff, uint32_t soff) {
+    typedef uint32_t v3u __attribute__((ext_vector_type(3)));
+    const v3u v = __builtin_bit_cast(v3u, __builtin_amdgcn_raw_buffer_load_b96(r, (int) voff, (int) soff, TQ2_W_AUX));
+    return make_uint3(v.x, v.y, v.z);
+}
+
+// Wide variant: lane s reads 12 bytes that hold its 8 code bytes, and lane 0 / lane 4 of each 8-lane block group
+// also gets the group's f16 scale(s) in the same load, so each row costs one weight VMEM per lane and step
+// (instead of the codes plus a scale load that 8 lanes repeat):
+//   t2  (d0 d1 codes[64]):       load at 8s:            w.x = d0|d1 on lane s = 0, codes = w.y, w.z
+//   pq2 (d qs[32] d qs[32]):     load at 34(s/4) + 8(s%4): w.x low half = d on lanes s%4 = 0, the codes start
+//                                at byte 2 (two v_alignbit)
+// The scale then comes from that lane with one v_permlane16 (lanes of a 16-lane row pick lane 0/8 for t2,
+// 0/4/8/12 for pq2) and the lane's half of it.
+static __device__ __forceinline__ uint32_t tq2_t2_wide_off(uint32_t s) { return 8u * s; }
+static __device__ __forceinline__ uint32_t tq2_pq2_wide_off(uint32_t s) { return 34u * (s >> 2) + 8u * (s & 3u); }
+
+static __device__ __forceinline__ void tq2_t2_wide_split(uint3 w, uint32_t s, uint2 & q, uint32_t & d) {
+    q.x                  = w.y;
+    q.y                  = w.z;
+    const uint32_t dd    = __builtin_amdgcn_permlane16(w.x, w.x, 0x00000000u, 0x88888888u, false, false);
+    d                    = (s & 4u) ? (dd >> 16) : dd;  // low half: the lane's f16 scale
+}
+
+static __device__ __forceinline__ void tq2_pq2_wide_split(uint3 w, uint2 & q, uint32_t & d) {
+    q.x = __builtin_amdgcn_alignbit(w.y, w.x, 16);
+    q.y = __builtin_amdgcn_alignbit(w.z, w.y, 16);
+    d   = __builtin_amdgcn_permlane16(w.x, w.x, 0x44440000u, 0xCCCC8888u, false, false);  // low half: d
+}
+
+static __device__ __forceinline__ uint4 tq2_ld_a128(__amdgpu_buffer_rsrc_t r, uint32_t voff, uint32_t soff) {
+    const auto v = __builtin_amdgcn_raw_buffer_load_b128(r, (int) voff, (int) soff, 0);
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+static __device__ __forceinline__ uint32_t tq2_ld_a32(__amdgpu_buffer_rsrc_t r, uint32_t voff, uint32_t soff) {
+    return __builtin_amdgcn_raw_buffer_load_b32(r, (int) voff, (int) soff, 0);
+}
+
+// Byte offsets of lane s's f16 group scale and 8 code bytes inside a 68-byte t2 block (d0, d1, codes[64]) or a
+// 68-byte pq2 block pair (two of d, qs[32]).
+static __device__ __forceinline__ uint32_t tq2_t2_scale_off(uint32_t s) { return 2u * (s >> 2); }
+static __device__ __forceinline__ uint32_t tq2_t2_code_off(uint32_t s) { return 4u + 8u * s; }
+static __device__ __forceinline__ uint32_t tq2_pq2_scale_off(uint32_t s) { return 34u * (s >> 2); }
+static __device__ __forceinline__ uint32_t tq2_pq2_code_off(uint32_t s) { return 34u * (s >> 2) + 2u + 8u * (s & 3u); }
+
 #endif  // HRX_Q2_0_DECODE_H

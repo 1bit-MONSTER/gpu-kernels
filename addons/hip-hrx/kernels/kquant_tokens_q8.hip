@@ -47,6 +47,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include <type_traits>
+#include <utility>
 
 #include "kqt_geometry.h"
 #include "hrx_build_metadata.h"
@@ -836,6 +837,193 @@ __device__ __forceinline__ void kq_tern(const uint8_t * __restrict__ act, const 
     }
 }
 
+// ---- Ternary one-token body (T == 1) ----
+// The same lane map and the same per-lane block order as kq_tern (lane s = lane % 8 of block lane / 8 + 4n at
+// step n), one accumulator per row, so every row sums its blocks in the same order and t2 == pq2 stays
+// byte-identical. The weight stream is a D-stage register ring: stage j holds step n's weight codes, scales and
+// activation; loads for step n + D are issued right after step n is consumed, so D - 1 steps of loads stay in
+// flight across every vmcnt wait (vmcnt counts in issue order, so the activation rides in the ring too).
+#ifndef KQT_T1_DEPTH
+#define KQT_T1_DEPTH 5
+#endif
+// keeps the scheduler from merging the ring's stages (it otherwise waits for every stage at vmcnt(0) and
+// then issues all the next loads together)
+#ifndef KQT_T1_FENCE
+#define KQT_T1_FENCE() __builtin_amdgcn_sched_barrier(0)
+#endif
+
+template <class Fn, int... I> __device__ __forceinline__ void t1_static_for(std::integer_sequence<int, I...>, Fn && f) {
+    (f(std::integral_constant<int, I>{}), ...);
+}
+
+// An undefined value of type V (no instruction: the register allocator may give it any register).
+template <class V> __device__ __forceinline__ V t1_undef() {
+    V v;
+    return v;
+}
+
+// TQ2_T1_WIDE: one 12-byte weight load per row (codes + the scale lane's f16 scale, q2_0_decode.h) instead of
+// an 8-byte code load plus a scale load.
+#ifndef TQ2_T1_WIDE
+#define TQ2_T1_WIDE 1
+#endif
+
+template <int G, int RPW> struct T1Stage {
+#if TQ2_T1_WIDE
+    uint3    w[G][RPW];
+#else
+    uint32_t sc[G][RPW];
+    uint2    q[G][RPW];
+#endif
+    uint4    alo, ahi;
+    uint32_t ds;
+};
+
+template <int F, int UF, int G, int RPW, int D>
+__device__ __forceinline__ void kq_tern1(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w0,
+                                         const uint8_t * __restrict__ w1, const float * __restrict__ addend,
+                                         float * __restrict__ out, uint32_t K, uint32_t N, uint32_t has_add,
+                                         uint32_t row0) {
+    static_assert(seg_class<F>() == seg_class<UF>() && F == UF, "ternary rows pair only with themselves");
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t s    = lane & 7u;
+    const uint32_t bl   = lane >> 3;
+    const uint32_t nb   = K >> 8;
+    const uint32_t ns   = nb >> 2;  // wave-uniform step count (the caller guarantees nb % 4 == 0, ns >= D)
+    const uint32_t row_bytes = nb * 68u;
+
+    // one resource per matrix at row row0; row r of the wave is r * row_bytes further (soffset)
+    __amdgpu_buffer_rsrc_t wr[G];
+    wr[0] = tq2_rsrc(w0 + (size_t) row0 * row_bytes);
+    if constexpr (G == 2) {
+        wr[1] = tq2_rsrc(w1 + (size_t) row0 * row_bytes);
+    }
+    const __amdgpu_buffer_rsrc_t ar = tq2_rsrc(act);
+
+    // lane offsets (fixed, voffset); the step's offset is wave-uniform (soffset): 4 blocks per step = 272 weight
+    // bytes and 8 q8_1_x4 groups = 1152 activation bytes
+    const uint32_t sc_off = bl * 68u + (F == kT2 ? tq2_t2_scale_off(s) : tq2_pq2_scale_off(s));
+    const uint32_t c_off  = bl * 68u + (F == kT2 ? tq2_t2_code_off(s) : tq2_pq2_code_off(s));
+    const uint32_t w_off  = bl * 68u + (F == kT2 ? tq2_t2_wide_off(s) : tq2_pq2_wide_off(s));
+    // activation: q8_1_x4 group 2b + s/4 (144 B), int8 values 32(s%4) .. +31 at +16, (d, s) half s%4 at +4(s%4)
+    const uint32_t a_lo = bl * 288u + (s >> 2) * 144u + 16u + 32u * (s & 3u);
+    const uint32_t a_ds = bl * 288u + (s >> 2) * 144u + 4u * (s & 3u);
+
+    auto load = [&](T1Stage<G, RPW> & st, uint32_t n) {
+        // one fixed issue order everywhere (prologue, loop, tail), so the waitcnt merge at the loop header
+        // sees the same per-register position on every path and keeps vmcnt at D - 1 stages
+        KQT_T1_FENCE();
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const uint32_t so = n * 272u + (uint32_t) r * row_bytes;
+#if TQ2_T1_WIDE
+                st.w[g][r] = tq2_ld_w96(wr[g], w_off, so);
+                KQT_T1_FENCE();
+#else
+                st.q[g][r] = tq2_ld_w64(wr[g], c_off, so);
+                KQT_T1_FENCE();
+                st.sc[g][r] = tq2_ld_w32(wr[g], sc_off, so);
+                KQT_T1_FENCE();
+#endif
+            }
+        }
+        st.alo = tq2_ld_a128(ar, a_lo, n * 1152u);
+        KQT_T1_FENCE();
+        st.ahi = tq2_ld_a128(ar, a_lo + 16u, n * 1152u);
+        KQT_T1_FENCE();
+        st.ds = tq2_ld_a32(ar, a_ds, n * 1152u);
+        KQT_T1_FENCE();
+    };
+
+    float acc[G][RPW] = {};
+    auto  consume     = [&](const T1Stage<G, RPW> & st, uint32_t n) {
+        Act a;
+        a.lo    = st.alo;
+        a.hi    = st.ahi;
+        a.ds_lo = a.ds_hi = st.ds;
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                Raw rw = {};
+#if TQ2_T1_WIDE
+                uint2    q;
+                uint32_t d;
+                if constexpr (F == kT2) {
+                    tq2_t2_wide_split(st.w[g][r], s, q, d);
+                } else {
+                    tq2_pq2_wide_split(st.w[g][r], q, d);
+                }
+                rw.a.x = d;
+                rw.b.x = q.x;
+                rw.b.y = q.y;
+#else
+                rw.a.x = st.sc[g][r];
+                rw.b.x = st.q[g][r].x;
+                rw.b.y = st.q[g][r].y;
+#endif
+                const Lane  l = unpack<F>(rw, s);
+                acc[g][r] += lane_dot<F>(l, a);
+                // finish this step's sum here: left to itself the compiler sinks the scale products of all D
+                // stages to the end of the iteration, which keeps every stage's scales live and copies them
+                // out of the ring (about 2x the ring's VGPRs)
+                asm volatile("" : "+v"(acc[g][r]));
+            }
+        }
+    };
+
+    T1Stage<G, RPW> st[D];
+    {
+#pragma unroll
+        for (int j = 0; j < D; ++j) {
+            load(st[j], (uint32_t) j);
+        }
+        uint32_t n0 = 0;
+        for (; n0 + 2u * D <= ns; n0 += D) {
+#pragma unroll
+            for (int j = 0; j < D; ++j) {
+                consume(st[j], n0 + j);
+                KQT_T1_FENCE();
+                load(st[j], n0 + j + D);
+                KQT_T1_FENCE();
+            }
+        }
+        // tail: ns - n0 in [D, 2D) steps left, D of them already in the ring. A stage that takes no new load is
+        // set to an undefined value rather than kept: kept, every stage would be a phi of its old and new
+        // registers (a copy of the ring); the stages consumed after this are exactly the ones loaded here.
+        t1_static_for(std::make_integer_sequence<int, D>{}, [&](auto jc) {
+            constexpr int j = decltype(jc)::value;
+            consume(st[j], n0 + j);
+            KQT_T1_FENCE();
+            if (n0 + j + D < ns) {
+                load(st[j], n0 + j + D);
+            } else {
+                st[j] = t1_undef<T1Stage<G, RPW>>();
+            }
+            KQT_T1_FENCE();
+        });
+        t1_static_for(std::make_integer_sequence<int, D - 1>{}, [&](auto jc) {
+            constexpr int j = decltype(jc)::value;
+            if (n0 + D + j < ns) {
+                consume(st[j], n0 + D + j);
+                KQT_T1_FENCE();
+            }
+        });
+    }
+
+    float v[RPW][G];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            v[r][g] = acc[g][r];
+        }
+    }
+    tern_epilogue<RPW, G, RPW, RPW>(v, lane, row0, N, 1u, addend, out, has_add);
+}
+
 // RPW rows of format F per wave (and, for swiglu, RPW rows of format UF of the up weight), WAVES waves
 // per workgroup, U blocks per lane per loop step, up to TM tokens. G = 1: plain projection; G = 2: gate/up +
 // SwiGLU. Each token has its own accumulator and the same operation order whatever TM is.
@@ -849,7 +1037,9 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
         // (4 accumulators per row, 4 tokens' clamped loads) inside the same symbol and launch geometry.
         const uint32_t wave = threadIdx.x >> 5;
         const uint32_t row0 = (blockIdx.x * WAVES + wave) * RPW;
-        if (T <= 4u) {
+        if (T == 1u && (K & 1023u) == 0u && (K >> 10) >= (uint32_t) KQT_T1_DEPTH) {
+            kq_tern1<F, UF, G, RPW, KQT_T1_DEPTH>(act, w0, w1, addend, out, K, N, has_add, row0);
+        } else if (T <= 4u) {
             kq_tern<F, UF, G, RPW, 4u>(act, w0, w1, addend, out, K, N, T, has_add, row0);
         } else {
             kq_tern<F, UF, G, RPW, 8u>(act, w0, w1, addend, out, K, N, T < 8u ? T : 8u, has_add, row0);
