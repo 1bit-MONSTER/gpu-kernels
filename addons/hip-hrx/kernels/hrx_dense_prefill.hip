@@ -47,6 +47,7 @@ typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 #define DP_IQ3_S   8
 #define DP_NVFP4   9   // 36-byte 64-value super blocks: d[4] UE4M3 (one per 16 values), qs[32] e2m1 nibbles
 #define DP_Q2_0    10  // 18-byte 64-value blocks: f16 d, qs[16] 2-bit codes (value = code - 1)
+#define DP_PQ2_0   11  // PrismML PQ2_0: 34-byte 128-value blocks, f16 d, qs[32], the Q2_0 code layout (value = code - 1)
 
 #define KS     64            // K per step
 #define KS_PAD 8             // f16 padding per LDS row
@@ -89,6 +90,7 @@ template <> struct Raw<DP_Q3_K>     { uint32_t hm[8], q[8], sc[3], d; };  // 2-b
 template <> struct Raw<DP_IQ3_S>    { uint32_t q[4], sg[2], qh, sc, d; };  // qs, signs re-aligned; qh u16, sc u8, d f16
 template <> struct Raw<DP_NVFP4>    { uint32_t w[9]; };                // one super block (4-byte aligned)
 template <> struct Raw<DP_Q2_0>     { uint32_t q[4], d; };             // qs re-aligned to dwords, d f16 in bits 0..15
+template <> struct Raw<DP_PQ2_0>    { uint32_t q[4], d; };             // the half block of one step, as Q2_0
 
 template <int ND>
 static __device__ __forceinline__ void ld_dw_aligned(const uint8_t * p, uint32_t (&d)[ND]) {
@@ -302,6 +304,21 @@ static __device__ __forceinline__ Raw<FMT> fetch(const uint8_t * row, uint32_t s
             r.d = *(const uint32_t *) b & 0xFFFFu;
             ld_dw_off2(b, r.q);
         }
+    } else if constexpr (FMT == DP_PQ2_0) {
+        // step s is half s%2 of block s/2 (34 B). Rows start 4-byte aligned (the matcher asks for K % 256 == 0, an
+        // even block count per row), so even blocks start 4-aligned and odd blocks 2 mod 4 (s is uniform: a scalar
+        // branch). Even block: d is the low half of its first dword and the half's 16 code bytes start 2 mod 4
+        // (5 dwords: the last half of the fifth is the next block's d, and an even block is never a row's last);
+        // odd block: d is the high half of the dword before it and the code bytes are 4-aligned.
+        const uint8_t * b = row + (size_t) (s >> 1) * 34;
+        const uint32_t  h = 16u * (s & 1u);
+        if ((s >> 1) & 1) {
+            r.d = *(const uint32_t *) (b - 2) >> 16;
+            ld_dw_aligned(b + 2 + h, r.q);
+        } else {
+            r.d = *(const uint32_t *) b & 0xFFFFu;
+            ld_dw_off2(b + h, r.q);
+        }
     } else if constexpr (FMT == DP_IQ4_XS) {
         const uint8_t * sb = row + (size_t) (s >> 2) * 136;
         const uint32_t  p  = s & 3;
@@ -470,7 +487,7 @@ static __device__ __forceinline__ void prepare(const Raw<FMT> & r, uint32_t s, P
             o.mn[kk]        = 0.0f;
         }
         o.bias = 128.0f;
-    } else if constexpr (FMT == DP_Q2_0) {
+    } else if constexpr (FMT == DP_Q2_0 || FMT == DP_PQ2_0) {
         // element j of the block is bits 2(j % 4) of qs[j / 4]: slice kk = qs dword kk, byte i of it holds
         // elements 4i..4i+3 of the slice. Codes 0..3 (value code - 1: bias 1), one f16 scale for all four.
         const float d = f16_lo(r.d);
@@ -834,7 +851,8 @@ static constexpr int dp_rf_m128_sb(int fmt) {
     X(q3_k, DP_Q3_K)                 \
     X(iq3_s, DP_IQ3_S)               \
     X(nvfp4, DP_NVFP4)               \
-    X(q2_0, DP_Q2_0)
+    X(q2_0, DP_Q2_0)                 \
+    X(pq2_0, DP_PQ2_0)
 
 // <fmt>_m<rows>_w<waves>_f<column fragments per wave>[_sb: B lane-half pairs]
 #define DP_INST(fname, FMT)                                                         \
@@ -862,6 +880,7 @@ DP_INST_M128(iq4_nl, DP_IQ4_NL)
 DP_INST_M128(q3_k, DP_Q3_K)
 DP_INST_M128(nvfp4, DP_NVFP4)
 DP_INST_M128(q2_0, DP_Q2_0)
+DP_INST_M128(pq2_0, DP_PQ2_0)
 
 // m128_w8_f2_sb: Q4_K, Q5_K, Q6_K (see dp_rf_m128_sb)
 #define DP_INST_M128_SB(fname, FMT) \

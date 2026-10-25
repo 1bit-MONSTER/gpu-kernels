@@ -13,7 +13,10 @@
 // Weights: unmodified GGUF rows, one of Q4_K (144 B per 256 values), Q5_K (176 B), Q6_K (210 B, 2-byte
 // aligned), IQ4_XS (136 B), IQ4_NL (8 blocks of 18 B per 256 values), Q3_K (110 B, 2-byte aligned), Q8_0 (8 blocks
 // of 34 B per 256 values, plain projection only), NVFP4 (4 super blocks of 36 B = 144 B), Q2_0 (4 blocks of 18 B = 72 B, 2-byte aligned). Gate and up may
-// differ; NVFP4 and Q2_0 pair only with themselves.
+// differ; NVFP4 and Q2_0 pair only with themselves. Ternary 2-bit rows, also only self-paired: t2 is the format-90
+// copy ggml-hrx makes of an exact-ternary Q4_0 file at upload (68 B per 256 values: d0, d1 for the two 128-value
+// groups, then 64 code bytes, value i at bits 2 (i % 4) of code byte i / 4), pq2 the PrismML PQ2_0 GGUF rows as they
+// are (two 34-byte blocks d, qs[32] per 256 values, the same code bytes); both decode as Q2_0 does, value code - 1.
 // Activation: T rows of block_q8_1_x4 (per 128 values: halves d0 s0 d1 s1 d2 s2 d3 s3, then 128 int8),
 // the layout ggml-hrx's quantize_q8_1_x4 / rmsnorm_binary_q8_1_x4 write; row t starts at t * K/128 * 144.
 //
@@ -35,6 +38,8 @@
 //              32s+16 (high nibbles of the same 8 bytes), each with its own UE4M3 group scale
 //   Q2_0       lane s owns half s%2 of block s/2: values 32s..32s+15 (code bytes 0..3) and 32s+16..32s+31
 //              (bytes 4..7), one f16 scale, value code - 1
+//   t2 / pq2   values 32s..32s+15 and 32s+16..32s+31 (code bytes 8s..8s+7 of the block's codes), the f16 scale of
+//              128-value group s/4, value code - 1
 //   Q3_K       h = s/4, k = (s/2)%2, p = s%2: values 128h+64k+16p (qs bits 4k, hmask bit 4h+2k) and
 //              128h+64k+32+16p (qs bits 4k+2, hmask bit 4h+2k+1)
 // Both segments of a lane lie in the same 128-value activation group.
@@ -62,14 +67,17 @@ constexpr int      kQ3K       = 5;
 constexpr int      kQ80       = 6;
 constexpr int      kNVFP4     = 7;
 constexpr int      kQ2_0      = 8;
+constexpr int      kT2        = 9;   // format 90: packed exact-ternary Q4_0 (ggml-hrx dispatch/ternary-q4-0.h)
+constexpr int      kPQ2       = 10;  // PrismML PQ2_0 (ggml type 142), two 34-byte blocks per 256 values
 
 template <int F> constexpr uint32_t block_bytes() {
     return F == kQ4K ? 144u : F == kQ5K ? 176u : F == kQ6K ? 210u : F == kIQ4XS ? 136u : F == kQ3K ? 110u :
-           F == kQ80 ? 272u : F == kQ2_0 ? 72u : 144u;  // NVFP4: four 36-byte super blocks
+           F == kQ80 ? 272u : F == kQ2_0 ? 72u : F == kT2 || F == kPQ2 ? 68u : 144u;  // NVFP4: four 36-byte super blocks
 }
 
 template <int F> constexpr bool is_signed() {
-    return F == kQ6K || F == kIQ4XS || F == kIQ4NL || F == kQ3K || F == kQ80 || F == kNVFP4 || F == kQ2_0;
+    return F == kQ6K || F == kIQ4XS || F == kIQ4NL || F == kQ3K || F == kQ80 || F == kNVFP4 || F == kQ2_0 || F == kT2 ||
+           F == kPQ2;
 }
 
 __device__ __forceinline__ float half_lo(uint32_t w) {
@@ -192,6 +200,19 @@ template <int F> __device__ __forceinline__ Raw load_raw(const uint8_t * blk, ui
         nvfp4_load_unit(blk + 36u * (s >> 1), s & 1u, v);
         r.a.x = v.d;
         r.b   = v.q;
+    } else if constexpr (F == kT2) {
+        // d0, d1, then the code bytes (68-byte blocks: 4-byte aligned)
+        r.a.x         = *(const uint16_t *) (blk + 2u * (s >> 2));
+        const uint2 q = *(const uint2 *) (blk + 4u + 8u * s);
+        r.b.x         = q.x;
+        r.b.y         = q.y;
+    } else if constexpr (F == kPQ2) {
+        // block s/4 of the pair (34 B, 2-byte aligned): f16 d, then qs
+        const uint8_t * pb = blk + 34u * (s >> 2);
+        r.a.x              = *(const uint16_t *) pb;
+        const uint2 q      = load8(pb + 2u + 8u * (s & 3u));
+        r.b.x              = q.x;
+        r.b.y              = q.y;
     } else if constexpr (F == kQ2_0) {
         // block s/2 (18 B, 2-byte aligned): f16 d, then the 8 code bytes of half s%2 (values 32s..32s+31)
         const uint8_t * b = blk + 18u * (s >> 1);
@@ -290,7 +311,7 @@ template <int F> __device__ __forceinline__ Lane unpack(const Raw & r, uint32_t 
         l.slo = ue4m3_scale((r.a.x >> (16u * u)) & 0xFFu);
         l.shi = ue4m3_scale((r.a.x >> (16u * u + 8u)) & 0xFFu);
         l.mlo = l.mhi = 0.0f;
-    } else if constexpr (F == kQ2_0) {
+    } else if constexpr (F == kQ2_0 || F == kT2 || F == kPQ2) {
         // code byte w of a segment holds its elements 4w..4w+3; values code - 1 (-1..2), one f16 scale per block
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
@@ -627,6 +648,11 @@ KQT_SWIGLU_ROW(kQ3K, q3k)
 // NVFP4 and Q2_0 gate/up pair only with themselves (dispatch-hip-kquant-tokens.cpp self_paired_only)
 KQT_SWIGLU_(kqt_swiglu_nvfp4_nvfp4, kNVFP4, kNVFP4, KQT_SW_GEOMETRY)
 KQT_SWIGLU_(kqt_swiglu_q2_0_q2_0, kQ2_0, kQ2_0, KQT_SW_GEOMETRY)
+// Ternary 2-bit rows (Ternary-Bonsai-2-27B: the exact-ternary Q4_0 file's format-90 copy, PrismML PQ2_0)
+KQT_MM_(kqt_mm_t2, kT2, KQT_MM_GEOMETRY)
+KQT_MM_(kqt_mm_pq2, kPQ2, KQT_MM_GEOMETRY)
+KQT_SWIGLU_(kqt_swiglu_t2_t2, kT2, kT2, KQT_SW_GEOMETRY)
+KQT_SWIGLU_(kqt_swiglu_pq2_pq2, kPQ2, kPQ2, KQT_SW_GEOMETRY)
 
 // 9..16 tokens (DFlash2 verify blocks): the same kernels with 16 accumulators per row, geometry KQT16_* in
 // kqt_geometry.h.
@@ -656,6 +682,10 @@ KQT16_SWIGLU_ROW(kIQ4NL, iq4nl)
 KQT16_SWIGLU_ROW(kQ3K, q3k)
 KQT16_SWIGLU_(kqt_swiglu_nvfp4_nvfp4_t16, kNVFP4, kNVFP4, KQT16_SW_GEOMETRY)
 KQT16_SWIGLU_(kqt_swiglu_q2_0_q2_0_t16, kQ2_0, kQ2_0, KQT16_SW_GEOMETRY)
+KQT16_MM_(kqt_mm_t2_t16, kT2, KQT16_MM_GEOMETRY)
+KQT16_MM_(kqt_mm_pq2_t16, kPQ2, KQT16_MM_GEOMETRY)
+KQT16_SWIGLU_(kqt_swiglu_t2_t2_t16, kT2, kT2, KQT16_SW_GEOMETRY)
+KQT16_SWIGLU_(kqt_swiglu_pq2_pq2_t16, kPQ2, kPQ2, KQT16_SW_GEOMETRY)
 
 #ifdef KQT_SWEEP
 // Geometry sweep variants (tools/kquant-tokens-bench.cpp): rows per wave, waves, blocks per lane per step.

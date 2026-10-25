@@ -17,6 +17,9 @@
 // given for T <= 8. KQT_DUMP=path writes the layer-0 output (f32 [T][N]) there, for bit-for-bit comparisons
 // between builds and between the 8- and 16-token kernels. KQT_CODE_OBJECT=x.hsaco loads a hand-built code object
 // instead of the embedded one; its symbols must name their geometry (_r<RPW>w<WAVES>u<U>) or KQT_GEOMETRY must.
+// Ternary rows: PQ2_0 tensors go up as they are (kqt_*_pq2); Q4_0 tensors are taken as exact ternary and go up as
+// ggml-hrx's format-90 copy (kqt_*_t2), packed here the way the upload packs them; the reference stays the GGUF
+// Q4_0 rows.
 
 #include "ggml.h"
 #include "gguf.h"
@@ -122,8 +125,58 @@ const char * fmt_name(ggml_type t) {
         case GGML_TYPE_IQ4_NL: return "iq4nl";
         case GGML_TYPE_Q3_K: return "q3k";
         case GGML_TYPE_Q8_0: return "q80";
+        case GGML_TYPE_PQ2_0: return "pq2";
+        case GGML_TYPE_Q4_0: return "t2";
         default: return nullptr;
     }
+}
+
+// Exact-ternary Q4_0 rows (K a multiple of 256) to format 90: per 256 values d0, d1 (the scales of the two
+// 128-value groups) and 64 bytes of codes nibble - 7, value i at bits 2 (i % 4) of byte i / 4. Exits on a nibble
+// outside 7..9 or on two nonzero blocks of a group with different scales (the upload refuses those too).
+std::vector<uint8_t> pack_t2(const std::vector<uint8_t> & q40) {
+    const size_t         units = q40.size() / (8 * 18);
+    std::vector<uint8_t> out(units * 68, 0);
+    for (size_t u = 0; u < units; ++u) {
+        const uint8_t * in = q40.data() + u * 8 * 18;
+        uint8_t *       o  = out.data() + u * 68;
+        for (int g = 0; g < 2; ++g) {
+            uint16_t d = 0;
+            bool     have = false;
+            for (int b = 0; b < 4; ++b) {
+                const uint8_t * blk = in + (4 * g + b) * 18;
+                bool            nz  = false;
+                for (int j = 0; j < 16; ++j) {
+                    const int lo = blk[2 + j] & 15, hi = blk[2 + j] >> 4;
+                    if (lo < 7 || lo > 9 || hi < 7 || hi > 9) {
+                        std::fprintf(stderr, "Q4_0 tensor is not exact ternary\n");
+                        std::exit(1);
+                    }
+                    nz           = nz || lo != 8 || hi != 8;
+                    const int il = 128 * g + 32 * b + j, ih = il + 16;
+                    o[4 + il / 4] |= (uint8_t) ((lo - 7) << (2 * (il % 4)));
+                    o[4 + ih / 4] |= (uint8_t) ((hi - 7) << (2 * (ih % 4)));
+                }
+                uint16_t bd;
+                std::memcpy(&bd, blk, 2);
+                if (nz && have && bd != d) {
+                    std::fprintf(stderr, "Q4_0 tensor has differing scales in a 128-value group\n");
+                    std::exit(1);
+                }
+                if (nz) {
+                    d    = bd;
+                    have = true;
+                }
+            }
+            std::memcpy(o + 2 * g, &d, 2);
+        }
+    }
+    return out;
+}
+
+// The bytes the kernel reads for a tensor.
+std::vector<uint8_t> device_bytes(const Tensor & t) {
+    return t.type == GGML_TYPE_Q4_0 ? pack_t2(t.bytes) : t.bytes;
 }
 
 // One row dotted with the dequantized q8 activation, plus the Q4_K/Q5_K min term taken from the q8_1 s
@@ -350,12 +403,17 @@ int main(int argc, char ** argv) {
     CHECK(hrx_stream_create(device, 0, &stream));
 
     std::vector<hrx_buffer_t> b0(layer_count), b1(layer_count);
+    std::vector<size_t>       n0(layer_count), n1(layer_count);
     for (int l = 0; l < layer_count; ++l) {
-        b0[l] = device_buffer(device, w0[l].bytes.size());
-        CHECK(hrx_synchronous_h2d(device, w0[l].bytes.data(), b0[l], 0, w0[l].bytes.size()));
+        const std::vector<uint8_t> d0 = device_bytes(w0[l]);
+        n0[l]                         = d0.size();
+        b0[l]                         = device_buffer(device, d0.size());
+        CHECK(hrx_synchronous_h2d(device, d0.data(), b0[l], 0, d0.size()));
         if (!mm) {
-            b1[l] = device_buffer(device, w1[l].bytes.size());
-            CHECK(hrx_synchronous_h2d(device, w1[l].bytes.data(), b1[l], 0, w1[l].bytes.size()));
+            const std::vector<uint8_t> d1 = device_bytes(w1[l]);
+            n1[l]                         = d1.size();
+            b1[l]                         = device_buffer(device, d1.size());
+            CHECK(hrx_synchronous_h2d(device, d1.data(), b1[l], 0, d1.size()));
         }
     }
     hrx_buffer_t ab = device_buffer(device, act.size());
@@ -372,12 +430,12 @@ int main(int argc, char ** argv) {
     auto dispatch = [&](int l) {
         if (mm) {
             hrx_buffer_ref_t refs[4] = {
-                { ab, 0, act.size() }, { b0[l], 0, w0[l].bytes.size() }, { eb, 0, out_bytes }, { ob, 0, out_bytes },
+                { ab, 0, act.size() }, { b0[l], 0, n0[l] }, { eb, 0, out_bytes }, { ob, 0, out_bytes },
             };
             CHECK(hrx_stream_dispatch(stream, exe, fn, &config, &constants, sizeof(constants), refs, 4, 0));
         } else {
             hrx_buffer_ref_t refs[4] = {
-                { ab, 0, act.size() }, { b0[l], 0, w0[l].bytes.size() }, { b1[l], 0, w1[l].bytes.size() }, { ob, 0, out_bytes },
+                { ab, 0, act.size() }, { b0[l], 0, n0[l] }, { b1[l], 0, n1[l] }, { ob, 0, out_bytes },
             };
             CHECK(hrx_stream_dispatch(stream, exe, fn, &config, &constants, 3 * sizeof(uint32_t), refs, 4, 0));
         }
@@ -443,7 +501,7 @@ int main(int argc, char ** argv) {
     }
     CHECK(hrx_stream_synchronize(stream));
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
-    const double mb = w0[0].bytes.size() + (mm ? 0 : w1[0].bytes.size());
+    const double mb = (double) n0[0] + (mm ? 0 : n1[0]);  // bytes the kernel reads (format 90 for Q4_0)
     std::printf("timing: %.2f us/dispatch wall (back-to-back, %d iters over %d layers), %.1f GB/s of weights\n", us,
                 iters, layer_count, mb / (us * 1e3));
 

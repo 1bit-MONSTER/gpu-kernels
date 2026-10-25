@@ -31,9 +31,14 @@
 // or SWA model as their own batch, to checkpoint before them.
 // 9..16-token batches had no K-quant token kernel before (Loom's kquant_*_decode_tokens_f32 stop at 8): they
 // went to the generic f32 WMMA matmuls (hip.dense_prefill starts at 32 tokens).
+// Ternary 2-bit weights (Ternary-Bonsai-2-27B): an exact-ternary Q4_0 file under GGML_HRX_TERNARY_Q4_0 binds the
+// same format-90 copy the one-token Loom decode reads (dispatch/ternary-q4-0.h, kqt_*_t2), and PrismML PQ2_0 rows
+// bind as they are (kqt_*_pq2); both pair only with themselves. Before, their 2..8-token batches took Loom's
+// kquant_*_decode_tokens_f32 and their 9..16-token batches the f32 WMMA matmuls.
 // GGML_HRX_DISABLE_DISPATCH=hip.kquant_tokens turns all three off; GGML_HRX_KQT_MAX_TOKENS=8 keeps the
 // 9..16-token batches off these kernels (the routing before the _t16 build, for A/B).
 
+#include "dispatch/ternary-q4-0.h"
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "graph/graph-matcher.h"
 #include "hip-hrx-addon.h"
@@ -81,17 +86,20 @@ const char * format_name(ggml_type type) {
         case GGML_TYPE_Q8_0: return "q80";
         case GGML_TYPE_NVFP4: return "nvfp4";
         case GGML_TYPE_Q2_0: return "q2_0";
+        case GGML_TYPE_PQ2_0: return "pq2";
+        // exact-ternary Q4_0 only through its format-90 copy (the upload verifies every value)
+        case GGML_TYPE_Q4_0: return ternary_q4_0_enabled() ? "t2" : nullptr;
         default: return nullptr;
     }
 }
 
-constexpr const char * kFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k", "nvfp4", "q2_0" };
+constexpr const char * kFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k", "nvfp4", "q2_0", "t2", "pq2" };
 // Plain projections also take Q8_0 (no Q8_0 gate/up kernels: swiglu_symbol finds none and declines).
-constexpr const char * kMmFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k", "q80", "nvfp4", "q2_0" };
+constexpr const char * kMmFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k", "q80", "nvfp4", "q2_0", "t2", "pq2" };
 
 // Formats built only as a gate/up pair with themselves (kernels/kquant_tokens_q8.hip has no mixed kernel).
 bool self_paired_only(const std::string & f) {
-    return f == "nvfp4" || f == "q2_0";
+    return f == "nvfp4" || f == "q2_0" || f == "t2" || f == "pq2";
 }
 
 // Largest batch taken: 16, or GGML_HRX_KQT_MAX_TOKENS (2..16).
@@ -119,8 +127,19 @@ int one_token_mode() {
     return mode;
 }
 
+// GGML_HRX_KQT_TERNARY_ONE=1 also takes one-token PQ2_0 / ternary Q4_0 projections (off by default: A/B switch).
+bool one_token_ternary() {
+    static const bool on = [] {
+        const char * env = std::getenv("GGML_HRX_KQT_TERNARY_ONE");
+        return env != nullptr && *env != '\0' && *env != '0';
+    }();
+    return on;
+}
+
 bool one_token_narrow(ggml_type type) {
-    return one_token_mode() != 0 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q2_0);
+    return one_token_mode() != 0 &&
+           (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q2_0 ||
+            (one_token_ternary() && (type == GGML_TYPE_PQ2_0 || (type == GGML_TYPE_Q4_0 && ternary_q4_0_enabled()))));
 }
 
 bool wide(int64_t tokens) {
@@ -190,6 +209,22 @@ const char * swiglu_symbol(ggml_type gate, ggml_type up, bool t16) {
         }
     }
     return nullptr;
+}
+
+// The weight as the kernels read it: GGUF rows, or for exact-ternary Q4_0 the format-90 copy (the binding the
+// Loom kquant decode matcher makes for the same weight, so both read one materialized copy).
+DispatchBinding weight_binding(const CommonMulMatMatch & m) {
+    if (m.weight->type == GGML_TYPE_Q4_0) {
+        return { m.weight->id,
+                 0,
+                 ternary_q4_0_k128_bytes(m.input_size, m.output_size),
+                 kTernaryQ40K128Layout,
+                 m.weight->type,
+                 m.input_size,
+                 m.output_size,
+                 m.weight->byte_count };
+    }
+    return { m.weight->id, 0, m.weight->byte_count };
 }
 
 bool launch_rows(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry, uint32_t rows,
@@ -339,8 +374,8 @@ bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
     dispatch.kernel.integer_parameters.emplace("output_size", root.output_size);
     dispatch.kernel.integer_parameters.emplace("token_count", root.token_count);
     dispatch.bindings.push_back(activation);
-    dispatch.bindings.push_back({ gate.weight->id, 0, gate.weight->byte_count });
-    dispatch.bindings.push_back({ up.weight->id, 0, up.weight->byte_count });
+    dispatch.bindings.push_back(weight_binding(gate));
+    dispatch.bindings.push_back(weight_binding(up));
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });
     match.dispatches.push_back(std::move(dispatch));
     return true;
@@ -400,10 +435,11 @@ bool match_mm_impl(const DispatchMatchContext & context, DispatchMatch & match, 
     dispatch.kernel.integer_parameters.emplace("token_count", root.token_count);
     dispatch.kernel.integer_parameters.emplace("has_add", addend != nullptr ? 1 : 0);
     dispatch.bindings.push_back(activation);
-    dispatch.bindings.push_back({ root.weight->id, 0, root.weight->byte_count });
+    dispatch.bindings.push_back(weight_binding(root));
     // Without an ADD the kernel never reads the addend; the weight (read-only) stands in.
-    const Value * addend_binding = addend != nullptr ? addend : root.weight;
-    dispatch.bindings.push_back({ addend_binding->id, 0, addend_binding->byte_count });
+    // (the weight binding itself: a second binding of the same weight in another layout would conflict with the
+    // format-90 copy a ternary Q4_0 weight is bound as)
+    dispatch.bindings.push_back(addend != nullptr ? DispatchBinding{ addend->id, 0, addend->byte_count } : weight_binding(root));
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });
     match.dispatches.push_back(std::move(dispatch));
     return true;
