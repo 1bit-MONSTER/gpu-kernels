@@ -130,3 +130,10 @@ target_link_libraries(ggml-hrx-fa-prompt-bench PRIVATE hrx::hrx ggml-base)
 target_include_directories(ggml-hrx-fa-prompt-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(ggml-hrx-fa-prompt-bench PRIVATE cxx_std_17)
 add_dependencies(ggml-hrx-fa-prompt-bench ggml-hrx-hip-code-objects)
+
+# ggml-hrx-dflash-select-check: known-answer + CPU-equality checks of the DFlash2 selector ops on HRX0
+# (TOP_K, FILL, I32 CONT/CPY, one-wide GET_ROWS; dispatch-hip-dflash-select.cpp).
+add_executable(ggml-hrx-dflash-select-check "${CMAKE_CURRENT_LIST_DIR}/tools/dflash-select-check.cpp")
+target_link_libraries(ggml-hrx-dflash-select-check PRIVATE ggml ggml-base ggml-cpu)
+target_include_directories(ggml-hrx-dflash-select-check PRIVATE ../../include)
+target_compile_features(ggml-hrx-dflash-select-check PRIVATE cxx_std_17)
