@@ -26,6 +26,6 @@
 #define KQT16_MM_RPW 4
 #define KQT16_MM_WAVES 4
 #define KQT16_MM_BLOCKS 1
-#define KQT16_SW_RPW 1
+#define KQT16_SW_RPW 2
 #define KQT16_SW_WAVES 8
 #define KQT16_SW_BLOCKS 1

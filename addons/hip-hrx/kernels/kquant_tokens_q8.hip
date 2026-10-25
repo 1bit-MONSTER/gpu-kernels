@@ -46,6 +46,7 @@
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include <type_traits>
 
 #include "kqt_geometry.h"
 #include "hrx_build_metadata.h"
@@ -95,6 +96,60 @@ __device__ __forceinline__ float wave_sum(float v) {
     v += __shfl_xor(v, 2, 32);
     v += __shfl_xor(v, 1, 32);
     return v;
+}
+
+// 9..16-token epilogue only: v from lane (lane ^ M) of the wave, via DPP (M < 16, row_xmask) or
+// v_permlanex16 (M = 16). Same values as __shfl_xor(v, M, 32), without the LDS round trip.
+template <int M> __device__ __forceinline__ float t16_xor(float v) {
+    const int x = __builtin_bit_cast(int, v);
+    int       y;
+    if constexpr (M == 16) {
+        y = __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xFEDCBA98u, false, false);
+    } else {
+        y = __builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false);
+    }
+    return __builtin_bit_cast(float, y);
+}
+
+// 9..16-token epilogue only: transposed butterfly over the wave. x[0..N) are N independent per-lane partial
+// sums. A stage with lane mask M that has more than G live values keeps the lower half on lanes with bit M
+// clear and the upper half on lanes with bit M set, adding the partner lane's copy of the same half, so the
+// live count halves (base records which half was kept); with G or fewer live values a stage is a plain xor
+// all-reduce (owner then drops the lanes with bit M set, which hold duplicates). After the five stages
+// x[0..n) hold the complete wave sums of the values base .. base + n - 1. The order of the adds is fixed.
+template <int N, int G, int M>
+__device__ __forceinline__ void t16_bfly(float * x, uint32_t lane, uint32_t & base, bool & owner) {
+    if constexpr (M > 0) {
+        if constexpr (N > G) {
+            constexpr int H  = N / 2;
+            const bool    hi = (lane & (uint32_t) M) != 0u;
+#pragma unroll
+            for (int k = 0; k < H; ++k) {
+                const float keep = hi ? x[k + H] : x[k];
+                const float send = hi ? x[k] : x[k + H];
+                x[k]             = keep + t16_xor<M>(send);
+            }
+            base += hi ? (uint32_t) H : 0u;
+            t16_bfly<H, G, M / 2>(x, lane, base, owner);
+        } else {
+#pragma unroll
+            for (int k = 0; k < N; ++k) {
+                x[k] += t16_xor<M>(x[k]);
+            }
+            owner = owner && (lane & (uint32_t) M) == 0u;
+            t16_bfly<N, G, M / 2>(x, lane, base, owner);
+        }
+    }
+}
+
+template <int N, int G, int M> constexpr int t16_bfly_live() {
+    if constexpr (M == 0) {
+        return N;
+    } else if constexpr (N > G) {
+        return t16_bfly_live<N / 2, G, M / 2>();
+    } else {
+        return t16_bfly_live<N, G, M / 2>();
+    }
 }
 
 // 8 bytes at a 2-byte aligned address (Q6_K, IQ4_NL). gfx1151 under KFD runs with unaligned access on;
@@ -387,6 +442,20 @@ __device__ __forceinline__ Act load_act(const uint8_t * grp, uint32_t vlo, uint3
     return a;
 }
 
+// 9..16-token copy of load_act: raw buffer loads with the token row offset in soffset (an SGPR) and the lane's
+// offset in voffset, so a token's loads take no per-token 64-bit address VALU.
+__device__ __forceinline__ Act load_act_t16(__amdgpu_buffer_rsrc_t rsrc, uint32_t row, uint32_t off, uint32_t vlo,
+                                            uint32_t vhi) {
+    Act            a;
+    const auto     lo = __builtin_amdgcn_raw_buffer_load_b128(rsrc, (int) (off + 16u + vlo), (int) row, 0);
+    const auto     hi = __builtin_amdgcn_raw_buffer_load_b128(rsrc, (int) (off + 16u + vhi), (int) row, 0);
+    a.lo    = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+    a.hi    = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+    a.ds_lo = __builtin_amdgcn_raw_buffer_load_b32(rsrc, (int) (off + 4u * (vlo >> 5)), (int) row, 0);
+    a.ds_hi = __builtin_amdgcn_raw_buffer_load_b32(rsrc, (int) (off + 4u * (vhi >> 5)), (int) row, 0);
+    return a;
+}
+
 template <int F> __device__ __forceinline__ float lane_dot(const Lane & l, const Act & a) {
     const uint32_t alo[4] = { a.lo.x, a.lo.y, a.lo.z, a.lo.w };
     const uint32_t ahi[4] = { a.hi.x, a.hi.y, a.hi.z, a.hi.w };
@@ -402,6 +471,52 @@ template <int F> __device__ __forceinline__ float lane_dot(const Lane & l, const
         v -= 0.5f * (l.mlo * half_hi(a.ds_lo) + l.mhi * half_hi(a.ds_hi));
     }
     return v;
+}
+
+// 9..16-token copy of lane_dot: accumulates into acc as one fma chain. lane_t16 has already folded -0.5 into
+// mlo/mhi. Formats whose two segments share one weight scale and one q8_1 block (IQ4_XS/NL, Q8_0, Q2_0) add
+// the two integer dot products before the single conversion.
+template <int F> constexpr bool t16_one_scale() {
+    return F == kIQ4XS || F == kIQ4NL || F == kQ80 || F == kQ2_0 || F == kT2 || F == kPQ2;
+}
+
+template <int F> __device__ __forceinline__ Lane lane_t16(Lane l) {
+    if constexpr (!is_signed<F>()) {
+        l.mlo *= -0.5f;
+        l.mhi *= -0.5f;
+    }
+    return l;
+}
+
+template <int F> __device__ __forceinline__ float lane_dot_t16(const Lane & l, const Act & a, float acc) {
+    const uint32_t alo[4] = { a.lo.x, a.lo.y, a.lo.z, a.lo.w };
+    const uint32_t ahi[4] = { a.hi.x, a.hi.y, a.hi.z, a.hi.w };
+    if constexpr (t16_one_scale<F>()) {
+        int i = 0;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            i = __builtin_amdgcn_sudot4(true, (int) alo[w], is_signed<F>(), (int) l.lo[w], i, false);
+        }
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            i = __builtin_amdgcn_sudot4(true, (int) ahi[w], is_signed<F>(), (int) l.hi[w], i, false);
+        }
+        return __builtin_fmaf(l.slo * half_lo(a.ds_lo), (float) i, acc);
+    } else {
+        int i_lo = 0, i_hi = 0;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            i_lo = __builtin_amdgcn_sudot4(true, (int) alo[w], is_signed<F>(), (int) l.lo[w], i_lo, false);
+            i_hi = __builtin_amdgcn_sudot4(true, (int) ahi[w], is_signed<F>(), (int) l.hi[w], i_hi, false);
+        }
+        acc = __builtin_fmaf(l.slo * half_lo(a.ds_lo), (float) i_lo, acc);
+        acc = __builtin_fmaf(l.shi * half_lo(a.ds_hi), (float) i_hi, acc);
+        if constexpr (!is_signed<F>()) {
+            acc = __builtin_fmaf(l.mlo, half_hi(a.ds_lo), acc);
+            acc = __builtin_fmaf(l.mhi, half_hi(a.ds_hi), acc);
+        }
+        return acc;
+    }
 }
 
 // RPW rows of format F per wave (and, for swiglu, RPW rows of format UF of the up weight), WAVES waves
@@ -497,7 +612,21 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
             // dynamic register indexing of the accumulators. Kept apart from the <= 8 loop so that the 8-token
             // kernels compile to the code they had before the 16-token build was added.
             constexpr uint32_t TG = KQT16_TOKEN_GROUP;
+            // the T activation rows as one raw buffer (gfx11 resource word 3); every access is in range
+            const __amdgpu_buffer_rsrc_t act_rsrc =
+                __builtin_amdgcn_make_buffer_rsrc((void *) act, (short) 0, (int) (T * (uint32_t) act_row), 0x31004000);
             static_assert(TM % TG == 0, "token groups must tile TM");
+            Lane m0[U][RPW], m1[U][RPW];
+#pragma unroll
+            for (int k = 0; k < U; ++k) {
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    m0[k][r] = lane_t16<F>(l0[k][r]);
+                    if constexpr (G == 2) {
+                        m1[k][r] = lane_t16<UF>(l1[k][r]);
+                    }
+                }
+            }
 #pragma unroll
             for (uint32_t t0 = 0; t0 < TM; t0 += TG) {
                 if (t0 >= T) {
@@ -509,26 +638,30 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
                         continue;
                     }
                     Act a0[TG], a1[TG];
+                    // the token row base is wave-uniform (SGPR) and the lane's offset inside the row fits 32
+                    // bits, so each load is one saddr + voffset access with no per-token 64-bit address VALU
+                    const uint32_t off0 = 2u * bs[k] * 144u + (vlo0 >> 7) * 144u;
+                    const uint32_t off1 = 2u * bs[k] * 144u + (vlo1 >> 7) * 144u;
 #pragma unroll
                     for (uint32_t j = 0; j < TG; ++j) {
-                        const uint32_t  t   = t0 + j < T ? t0 + j : T - 1u;
-                        const uint8_t * grp = act + t * act_row + (size_t) (2u * bs[k]) * 144u;
-                        a0[j]               = load_act(grp + (vlo0 >> 7) * 144u, vlo0 & 127u, vhi0 & 127u);
+                        const uint32_t  t     = t0 + j < T ? t0 + j : T - 1u;
+                        const uint32_t  row   = __builtin_amdgcn_readfirstlane(t * (uint32_t) act_row);
+                        a0[j]                 = load_act_t16(act_rsrc, row, off0, vlo0 & 127u, vhi0 & 127u);
                         if constexpr (G == 2 && seg_class<F>() != seg_class<UF>()) {
-                            a1[j] = load_act(grp + (vlo1 >> 7) * 144u, vlo1 & 127u, vhi1 & 127u);
+                            a1[j] = load_act_t16(act_rsrc, row, off1, vlo1 & 127u, vhi1 & 127u);
                         }
                     }
 #pragma unroll
                     for (uint32_t j = 0; j < TG; ++j) {
 #pragma unroll
                         for (int r = 0; r < RPW; ++r) {
-                            acc0[r][t0 + j] += lane_dot<F>(l0[k][r], a0[j]);
+                            acc0[r][t0 + j] = lane_dot_t16<F>(m0[k][r], a0[j], acc0[r][t0 + j]);
                         }
                         if constexpr (G == 2) {
                             const Act & b = seg_class<F>() != seg_class<UF>() ? a1[j] : a0[j];
 #pragma unroll
                             for (int r = 0; r < RPW; ++r) {
-                                acc1[r][t0 + j] += lane_dot<UF>(l1[k][r], b);
+                                acc1[r][t0 + j] = lane_dot_t16<UF>(m1[k][r], b, acc1[r][t0 + j]);
                             }
                         }
                     }
@@ -537,6 +670,44 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
         }
     }
 
+    if constexpr (TM > 8) {
+        // 9..16 tokens: one transposed butterfly over all RPW * TM * G sums (value (t * RPW + r) * G + g)
+        // instead of a five-step wave_sum per sum, then each owning lane stores its own outputs.
+        constexpr int V = (int) TM * RPW * G;
+        static_assert((V & (V - 1)) == 0, "t16 butterfly needs a power-of-two value count");
+        float x[V];
+#pragma unroll
+        for (uint32_t t = 0; t < TM; ++t) {
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                x[((int) t * RPW + r) * G] = acc0[r][t];
+                if constexpr (G == 2) {
+                    x[((int) t * RPW + r) * G + 1] = acc1[r][t];
+                }
+            }
+        }
+        uint32_t base  = 0u;
+        bool     owner = true;
+        t16_bfly<V, G, 16>(x, lane, base, owner);
+        constexpr int NL = t16_bfly_live<V, G, 16>();
+        static_assert(NL % G == 0, "gate and up of one output must end in the same lane");
+#pragma unroll
+        for (int e = 0; e < NL; e += G) {
+            const uint32_t tr = (base + (uint32_t) e) / (uint32_t) G;
+            const uint32_t t  = tr / (uint32_t) RPW;
+            const uint32_t r  = tr % (uint32_t) RPW;
+            if (owner && t < T) {
+                const size_t idx = (size_t) t * N + row0 + r;
+                if constexpr (G == 2) {
+                    const float v = x[e], u = x[e + 1];
+                    out[idx]      = v / (1.0f + __expf(-v)) * u;
+                } else {
+                    out[idx] = has_add ? x[e] + addend[idx] : x[e];
+                }
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
 #pragma unroll
@@ -560,6 +731,553 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
             }
         }
     }
+}
+
+// ---- 9..16-token gate/up + SwiGLU on WMMA (v_wmma_i32_16x16x16_iu8, gfx11 wave32) -----------------------------
+//
+// A workgroup owns 16 weight rows (RPW * WAVES == 16); its waves split K into 128-value half blocks (one
+// block_q8_1_x4 group each, sub-blocks 4h..4h+3), so every wave computes a 16-token x 16-row tile of partial
+// sums. Per 32-value sub-block: two chained WMMAs (A = 16 tokens x 16 int8 activations, B = 16 rows x 16 int8
+// weight codes, both in natural value order) give the exact integer dot of every (token, row); the f32
+// accumulator then takes i32 * (weight scale * activation d) minus the min term (Q4_K/Q5_K: dmin * m * s).
+// gfx11 rule: lanes 16..31 carry copies of the A/B operands of lanes 0..15. D layout: lane l, VGPR i holds
+// token 2i + l/16, row l%16. The waves' tiles are summed through LDS in wave order (deterministic) and the
+// SwiGLU is applied once per output. Formats: Q4_K, Q5_K, IQ4_XS, IQ4_NL (32-value sub-blocks with one scale);
+// other pairs keep kq_tokens.
+typedef int kqt_v4i __attribute__((ext_vector_type(4)));
+typedef int kqt_v8i __attribute__((ext_vector_type(8)));
+
+template <int F> constexpr bool wmma16_ok() {
+    return F == kQ4K || F == kQ5K || F == kIQ4XS || F == kIQ4NL;
+}
+
+// One row's half block in WMMA operand order: b[q][p] = values 32q + 16p .. +15 of the half block.
+struct WHalf {
+    uint4 b[4][2];
+    float ws[4];  // weight scale per sub-block
+    float wm[4];  // dmin * min per sub-block (Q4_K/Q5_K)
+};
+
+template <int F> __device__ __forceinline__ void load_whalf(const uint8_t * blk, uint32_t hh, WHalf & w) {
+    if constexpr (F == kQ4K || F == kQ5K) {
+        constexpr uint32_t qoff = F == kQ4K ? 16u : 48u;
+        const uint4        hdr  = *(const uint4 *) blk;
+        uint4              qs[2][2], qh[2];
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                qs[jj][p] = *(const uint4 *) (blk + qoff + 32u * (2u * hh + jj) + 16u * p);
+            }
+        }
+        if constexpr (F == kQ5K) {
+            qh[0] = *(const uint4 *) (blk + 16u);
+            qh[1] = *(const uint4 *) (blk + 32u);
+        }
+        const float d = half_lo(hdr.x), dmin = half_hi(hdr.x);
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {
+            const uint32_t j = 2u * hh + jj;
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint32_t q[4] = { qs[jj][p].x, qs[jj][p].y, qs[jj][p].z, qs[jj][p].w };
+                uint32_t       lo[4], hi[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    lo[k] = q[k] & 0x0F0F0F0Fu;
+                    hi[k] = (q[k] >> 4) & 0x0F0F0F0Fu;
+                    if constexpr (F == kQ5K) {
+                        const uint32_t h[4] = { qh[p].x, qh[p].y, qh[p].z, qh[p].w };
+                        lo[k] |= ((h[k] >> (2u * j)) & 0x01010101u) << 4;
+                        hi[k] |= ((h[k] >> (2u * j + 1u)) & 0x01010101u) << 4;
+                    }
+                }
+                w.b[2 * jj][p]     = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+                w.b[2 * jj + 1][p] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+            }
+            float sc0, m0, sc1, m1;
+            kq_scale_min(hdr.y, hdr.z, hdr.w, 2u * j, sc0, m0);
+            kq_scale_min(hdr.y, hdr.z, hdr.w, 2u * j + 1u, sc1, m1);
+            w.ws[2 * jj]     = d * sc0;
+            w.ws[2 * jj + 1] = d * sc1;
+            w.wm[2 * jj]     = dmin * m0;
+            w.wm[2 * jj + 1] = dmin * m1;
+        }
+    } else if constexpr (F == kIQ4XS) {
+        const uint2 hdr = *(const uint2 *) blk;
+        const float d   = half_lo(hdr.x);
+        const uint32_t sh = hdr.x >> 16;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t s  = 4u * hh + q;
+            const uint4    v  = *(const uint4 *) (blk + 8u + 16u * s);
+            const uint32_t c[4] = { v.x, v.y, v.z, v.w };
+            uint32_t       lo[4], hi[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                lo[k] = iq4_lookup(c[k] & 0x0F0F0F0Fu);
+                hi[k] = iq4_lookup((c[k] >> 4) & 0x0F0F0F0Fu);
+            }
+            w.b[q][0]         = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+            w.b[q][1]         = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+            const uint32_t sl = (hdr.y >> (8u * (s >> 1))) & 0xFFu;
+            const int32_t  ls = (int32_t) (((sl >> (4u * (s & 1u))) & 15u) | (((sh >> (2u * s)) & 3u) << 4));
+            w.ws[q]           = d * (float) (ls - 32);
+            w.wm[q]           = 0.0f;
+        }
+    } else {  // IQ4_NL: eight 18-byte blocks per 256 values
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint8_t * nl = blk + 18u * (4u * hh + q);
+            const uint4     v  = load16_a2(nl + 2u);
+            const uint32_t  c[4] = { v.x, v.y, v.z, v.w };
+            uint32_t        lo[4], hi[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                lo[k] = iq4_lookup(c[k] & 0x0F0F0F0Fu);
+                hi[k] = iq4_lookup((c[k] >> 4) & 0x0F0F0F0Fu);
+            }
+            w.b[q][0] = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+            w.b[q][1] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+            w.ws[q]   = half_lo(*(const uint16_t *) nl);
+            w.wm[q]   = 0.0f;
+        }
+    }
+}
+
+// 9..16-token WMMA path only (the shared iq4_lookup above stays as it is for the <= 8-token kernels): four
+// 4-bit indices, taken from the low nibble of each byte of t (the high nibble is ignored), to four code-book
+// bytes with no integer multiply: two v_perm read both table halves with the low three index bits, a third
+// picks per byte between them with bit 3 (selector i or i + 4).
+__device__ __forceinline__ uint32_t iq4_lookup_t16(uint32_t t) {
+    const uint32_t sel  = t & 0x07070707u;
+    const uint32_t lo   = __builtin_amdgcn_perm(kIQ4T1, kIQ4T0, sel);
+    const uint32_t hi   = __builtin_amdgcn_perm(kIQ4T3, kIQ4T2, sel);
+    const uint32_t sel2 = ((t >> 1) & 0x04040404u) | 0x03020100u;
+    return __builtin_amdgcn_perm(hi, lo, sel2);
+}
+
+// The other half-wave's copy of v (lane l gets lane l ^ 16).
+__device__ __forceinline__ uint32_t t16_xchg(uint32_t v) {
+    return (uint32_t) __builtin_amdgcn_permlanex16((int) v, (int) v, 0x76543210u, 0xFEDCBA98u, false, false);
+}
+__device__ __forceinline__ uint4 t16_xchg(uint4 v) {
+    return make_uint4(t16_xchg(v.x), t16_xchg(v.y), t16_xchg(v.z), t16_xchg(v.w));
+}
+
+// Weight-byte sources for load_whalf_t16: v = the lane's (divergent) byte offset, s = a wave-uniform offset.
+// WBuf issues raw buffer loads with s in soffset (an SGPR) and constant parts folded into the immediate offset,
+// so the per-step weight addressing costs no 64-bit VALU; WPtr is a plain global pointer (2-byte aligned IQ4_NL).
+struct WBuf {
+    __amdgpu_buffer_rsrc_t rsrc;
+    uint32_t               vrow;  // lane row base inside the workgroup's 16-row weight slab
+    __device__ __forceinline__ uint4 ld16(uint32_t v, uint32_t s) const {
+        const auto x = __builtin_amdgcn_raw_buffer_load_b128(rsrc, (int) (vrow + v), (int) s, 0);
+        return make_uint4(x[0], x[1], x[2], x[3]);
+    }
+    __device__ __forceinline__ uint2 ld8(uint32_t v, uint32_t s) const {
+        const auto x = __builtin_amdgcn_raw_buffer_load_b64(rsrc, (int) (vrow + v), (int) s, 0);
+        return make_uint2(x[0], x[1]);
+    }
+};
+struct WPtr {
+    const uint8_t * p;
+    __device__ __forceinline__ uint4 ld16(uint32_t v, uint32_t s) const { return *(const uint4 *) (p + s + v); }
+    __device__ __forceinline__ uint2 ld8(uint32_t v, uint32_t s) const { return *(const uint2 *) (p + s + v); }
+};
+
+// De-duplicated half block for the WMMA kernel. Each sub-block of 32 values is two 16-value WMMA slices p = 0, 1.
+// Lane half h (lane / 16) loads and decodes only slice p = h of every sub-block into b[q][0], and receives
+// slice 1 - h from the other half-wave into b[q][1] (v_permlanex16), so every weight byte is decoded once per
+// wave. The upper half-wave therefore sees the two slices of each sub-block swapped; its A operand is loaded
+// with the same swap (a[q][p] = slice p ^ h), so each half-wave's 32-value integer dot is unchanged (exact).
+// src + sblk addresses the block (sblk wave-uniform).
+// IQ4_XS raw half block (header + the four 16-byte code runs of sub-blocks 4 hh .. 4 hh + 3), kept in vector
+// registers so the next half block can be fetched while the current one is decoded (a struct of uint4 arrays went
+// to scratch here before).
+typedef uint32_t kqt_v2u __attribute__((ext_vector_type(2)));
+typedef uint32_t kqt_v16u __attribute__((ext_vector_type(16)));
+struct IQ4Raw {
+    kqt_v2u  hdr;
+    kqt_v16u c;
+};
+
+template <class L> __device__ __forceinline__ IQ4Raw load_iq4raw_t16(const L & src, uint32_t sblk, uint32_t hh) {
+    IQ4Raw         x;
+    const uint2    hd = src.ld8(0u, sblk);
+    x.hdr.x           = hd.x;
+    x.hdr.y           = hd.y;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const uint4 v = src.ld16(8u + 16u * q, sblk + 64u * hh);
+        x.c[4 * q]     = v.x;
+        x.c[4 * q + 1] = v.y;
+        x.c[4 * q + 2] = v.z;
+        x.c[4 * q + 3] = v.w;
+    }
+    return x;
+}
+
+__device__ __forceinline__ void decode_iq4raw_t16(const IQ4Raw & x, uint32_t hh, uint32_t h, WHalf & w) {
+    const float    d  = half_lo(x.hdr.x);
+    const uint32_t sh = x.hdr.x >> 16;
+    const uint32_t ns = 4u * h;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const uint32_t s = 4u * hh + q;
+        w.b[q][0]        = make_uint4(iq4_lookup_t16(x.c[4 * q] >> ns), iq4_lookup_t16(x.c[4 * q + 1] >> ns),
+                                      iq4_lookup_t16(x.c[4 * q + 2] >> ns), iq4_lookup_t16(x.c[4 * q + 3] >> ns));
+        w.b[q][1]         = t16_xchg(w.b[q][0]);
+        const uint32_t sl = (x.hdr.y >> (8u * (s >> 1))) & 0xFFu;
+        const int32_t  ls = (int32_t) (((sl >> (4u * (s & 1u))) & 15u) | (((sh >> (2u * s)) & 3u) << 4));
+        w.ws[q]           = d * (float) (ls - 32);
+        w.wm[q]           = 0.0f;
+    }
+}
+
+// SW = false (pairs of K-quants only): natural slice order in both half-waves, h is ignored.
+template <int F, bool SW, class L>
+__device__ __forceinline__ void load_whalf_t16(const L & src, uint32_t sblk, uint32_t hh, uint32_t h_, WHalf & w) {
+    const uint32_t h = SW ? h_ : 0u;
+    if constexpr (F == kQ4K || F == kQ5K) {
+        // K-quants are bandwidth-bound and their unpack is cheap: both half-waves decode both slices (no
+        // exchange latency on the critical path), only the slice order follows the lane half.
+        constexpr uint32_t qoff = F == kQ4K ? 16u : 48u;
+        const uint4        hdr  = src.ld16(0u, sblk);
+        uint4              qs[2][2], qh[2] = {};
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint32_t vp = p == 0 ? 16u * h : 16u - 16u * h;
+                qs[jj][p]         = src.ld16(vp + qoff + 32u * jj, sblk + 64u * hh);
+            }
+        }
+        if constexpr (F == kQ5K) {
+            qh[0] = src.ld16(16u * h + 16u, sblk);
+            qh[1] = src.ld16(32u - 16u * h, sblk);
+        }
+        const float d = half_lo(hdr.x), dmin = half_hi(hdr.x);
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {
+            const uint32_t j = 2u * hh + jj;
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint32_t q[4]  = { qs[jj][p].x, qs[jj][p].y, qs[jj][p].z, qs[jj][p].w };
+                const uint32_t hb[4] = { qh[p].x, qh[p].y, qh[p].z, qh[p].w };
+                uint32_t       lo[4], hi[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    lo[k] = q[k] & 0x0F0F0F0Fu;
+                    hi[k] = (q[k] >> 4) & 0x0F0F0F0Fu;
+                    if constexpr (F == kQ5K) {
+                        lo[k] |= ((hb[k] >> (2u * j)) & 0x01010101u) << 4;
+                        hi[k] |= ((hb[k] >> (2u * j + 1u)) & 0x01010101u) << 4;
+                    }
+                }
+                w.b[2 * jj][p]     = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+                w.b[2 * jj + 1][p] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+            }
+            float sc0, m0, sc1, m1;
+            kq_scale_min(hdr.y, hdr.z, hdr.w, 2u * j, sc0, m0);
+            kq_scale_min(hdr.y, hdr.z, hdr.w, 2u * j + 1u, sc1, m1);
+            w.ws[2 * jj]     = d * sc0;
+            w.ws[2 * jj + 1] = d * sc1;
+            w.wm[2 * jj]     = dmin * m0;
+            w.wm[2 * jj + 1] = dmin * m1;
+        }
+    } else if constexpr (F == kIQ4XS) {
+        const uint2    hdr = src.ld8(0u, sblk);
+        const float    d   = half_lo(hdr.x);
+        const uint32_t sh  = hdr.x >> 16;
+        const uint32_t ns  = 4u * h;  // slice 0 = low nibbles, slice 1 = high nibbles
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t s = 4u * hh + q;
+            const uint4    v = src.ld16(8u + 16u * q, sblk + 64u * hh);
+            w.b[q][0]        = make_uint4(iq4_lookup_t16(v.x >> ns), iq4_lookup_t16(v.y >> ns),
+                                          iq4_lookup_t16(v.z >> ns), iq4_lookup_t16(v.w >> ns));
+            w.b[q][1]        = t16_xchg(w.b[q][0]);
+            const uint32_t sl = (hdr.y >> (8u * (s >> 1))) & 0xFFu;
+            const int32_t  ls = (int32_t) (((sl >> (4u * (s & 1u))) & 15u) | (((sh >> (2u * s)) & 3u) << 4));
+            w.ws[q]           = d * (float) (ls - 32);
+            w.wm[q]           = 0.0f;
+        }
+    } else {  // IQ4_NL: eight 18-byte blocks per 256 values
+        const uint32_t ns = 4u * h;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint8_t * nl = src.p + sblk + 18u * (4u * hh + q);
+            const uint4     v  = load16_a2(nl + 2u);
+            w.b[q][0]          = make_uint4(iq4_lookup_t16(v.x >> ns), iq4_lookup_t16(v.y >> ns),
+                                            iq4_lookup_t16(v.z >> ns), iq4_lookup_t16(v.w >> ns));
+            w.b[q][1]          = t16_xchg(w.b[q][0]);
+            w.ws[q]            = half_lo(*(const uint16_t *) nl);
+            w.wm[q]            = 0.0f;
+        }
+    }
+}
+
+__device__ __forceinline__ kqt_v4i as_v4i(uint4 v) {
+    kqt_v4i r;
+    r.x = (int) v.x;
+    r.y = (int) v.y;
+    r.z = (int) v.z;
+    r.w = (int) v.w;
+    return r;
+}
+
+template <int F> __device__ __forceinline__ kqt_v8i wmma_sb(const uint4 (&a)[2], const uint4 (&b)[2]) {
+    const kqt_v8i z = {};
+    kqt_v8i       d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, as_v4i(a[0]), is_signed<F>(), as_v4i(b[0]), z,
+                                                                 false);
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, as_v4i(a[1]), is_signed<F>(), as_v4i(b[1]), d, false);
+}
+
+template <int F> __device__ __forceinline__ void wmma_scale(float (&acc)[8], const kqt_v8i & D, float ws, float wm,
+                                                            const float (&ad)[8], const float (&as)[8]) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        acc[i] += (float) D[i] * (ws * ad[i]);
+        if constexpr (!is_signed<F>()) {
+            acc[i] -= wm * as[i];
+        }
+    }
+}
+
+template <int GF, int UF, int RPW, int WAVES>
+__device__ __forceinline__ void kq16_swiglu_wmma_x(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w0,
+                                                 const uint8_t * __restrict__ w1, float * __restrict__ out, uint32_t K,
+                                                 uint32_t N, uint32_t T) {
+    static_assert(RPW * WAVES == 16, "the WMMA t16 swiglu kernel owns one 16-row tile per workgroup");
+    __shared__ float red[WAVES][2][256];
+
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t wave    = threadIdx.x >> 5;
+    const uint32_t h       = lane >> 4;
+    const uint32_t r       = lane & 15u;
+    const uint32_t nb      = K >> 8;
+    const uint32_t row0    = blockIdx.x * 16u;
+    const uint32_t act_row = (K >> 7) * 144u;
+
+    // Weights: one buffer resource per workgroup slab of 16 rows (IQ4_NL keeps 64-bit pointers: 2-byte aligned).
+    constexpr uint32_t kRsrcFlags = 0x31004000u;
+    const uint32_t     gslab = nb * block_bytes<GF>(), uslab = nb * block_bytes<UF>();
+    using GL = typename std::conditional<GF == kIQ4NL, WPtr, WBuf>::type;
+    using UL = typename std::conditional<UF == kIQ4NL, WPtr, WBuf>::type;
+    GL gsrc;
+    UL usrc;
+    if constexpr (GF == kIQ4NL) {
+        gsrc.p = w0 + (size_t) (row0 + r) * gslab;
+    } else {
+        gsrc.rsrc = __builtin_amdgcn_make_buffer_rsrc((void *) (w0 + (size_t) row0 * gslab), (short) 0,
+                                                      (int) (16u * gslab), kRsrcFlags);
+        gsrc.vrow = r * gslab;
+    }
+    if constexpr (UF == kIQ4NL) {
+        usrc.p = w1 + (size_t) (row0 + r) * uslab;
+    } else {
+        usrc.rsrc = __builtin_amdgcn_make_buffer_rsrc((void *) (w1 + (size_t) row0 * uslab), (short) 0,
+                                                      (int) (16u * uslab), kRsrcFlags);
+        usrc.vrow = r * uslab;
+    }
+    // Activations: one buffer resource; the half block's group offset hb * 144 goes in soffset.
+    const __amdgpu_buffer_rsrc_t ars =
+        __builtin_amdgcn_make_buffer_rsrc((void *) act, (short) 0, (int) (T * act_row), kRsrcFlags);
+    // A operand: token r (tokens past T read the last token; their sums are never stored)
+    constexpr bool SW    = !(GF == kQ4K || GF == kQ5K) || !(UF == kQ4K || UF == kQ5K);
+    const uint32_t hs    = SW ? h : 0u;
+    const uint32_t a_off = (r < T ? r : T - 1u) * act_row + 16u + 16u * hs;
+    // D layout tokens of this lane: 2i + h
+    uint32_t        ds_off[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t t = 2u * i + h;
+        ds_off[i]        = (t < T ? t : T - 1u) * act_row;
+    }
+
+    float accg[8] = {}, accu[8] = {};
+
+    const uint32_t wave_u = __builtin_amdgcn_readfirstlane(wave);
+    // IQ4_XS sides are software-pipelined: the next half block's raw bytes are fetched before this one is decoded.
+    constexpr bool PG = GF == kIQ4XS, PU = false;
+    IQ4Raw         rg = {}, ru = {};
+    if (wave_u < 2u * nb) {
+        if constexpr (PG) {
+            rg = load_iq4raw_t16(gsrc, (wave_u >> 1) * block_bytes<GF>(), wave_u & 1u);
+        }
+        if constexpr (PU) {
+            ru = load_iq4raw_t16(usrc, (wave_u >> 1) * block_bytes<UF>(), wave_u & 1u);
+        }
+    }
+    for (uint32_t hb = wave_u; hb < 2u * nb; hb += WAVES) {
+        const uint32_t b = hb >> 1, hh = hb & 1u;
+        WHalf          wg, wu;
+        if constexpr (!PG) {
+            load_whalf_t16<GF, SW>(gsrc, b * block_bytes<GF>(), hh, h, wg);
+        }
+        if constexpr (!PU) {
+            load_whalf_t16<UF, SW>(usrc, b * block_bytes<UF>(), hh, h, wu);
+        }
+        const uint32_t sa = hb * 144u;
+        uint4          a[4][2];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                // slice p ^ h of sub-block q (a_off already holds 16 h)
+                const uint32_t v = p == 0 ? a_off + 32u * q : a_off + 32u * q + 16u - 32u * hs;
+                const auto     x = __builtin_amdgcn_raw_buffer_load_b128(ars, (int) v, (int) sa, 0);
+                a[q][p] = make_uint4(x[0], x[1], x[2], x[3]);
+            }
+        }
+        uint4 ds[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const auto x = __builtin_amdgcn_raw_buffer_load_b128(ars, (int) ds_off[i], (int) sa, 0);
+            ds[i]        = make_uint4(x[0], x[1], x[2], x[3]);
+        }
+        if constexpr (PG || PU) {
+            const IQ4Raw   cg = rg, cu = ru;
+            const uint32_t nx = hb + WAVES;
+            if (nx < 2u * nb) {
+                if constexpr (PG) {
+                    rg = load_iq4raw_t16(gsrc, (nx >> 1) * block_bytes<GF>(), nx & 1u);
+                }
+                if constexpr (PU) {
+                    ru = load_iq4raw_t16(usrc, (nx >> 1) * block_bytes<UF>(), nx & 1u);
+                }
+            }
+            if constexpr (PG) {
+                decode_iq4raw_t16(cg, hh, h, wg);
+            }
+            if constexpr (PU) {
+                decode_iq4raw_t16(cu, hh, h, wu);
+            }
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            float ad[8], as[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t v = q == 0 ? ds[i].x : q == 1 ? ds[i].y : q == 2 ? ds[i].z : ds[i].w;
+                ad[i]            = half_lo(v);
+                as[i]            = half_hi(v);
+            }
+            const kqt_v8i Dg = wmma_sb<GF>(a[q], wg.b[q]);
+            const kqt_v8i Du = wmma_sb<UF>(a[q], wu.b[q]);
+            wmma_scale<GF>(accg, Dg, wg.ws[q], wg.wm[q], ad, as);
+            wmma_scale<UF>(accu, Du, wu.ws[q], wu.wm[q], ad, as);
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        red[wave][0][(2u * i + h) * 16u + r] = accg[i];
+        red[wave][1][(2u * i + h) * 16u + r] = accu[i];
+    }
+    __syncthreads();
+    for (uint32_t o = threadIdx.x; o < 256u; o += 32u * WAVES) {
+        const uint32_t t = o >> 4;
+        float          v = 0.0f, u = 0.0f;
+#pragma unroll
+        for (int wv = 0; wv < WAVES; ++wv) {
+            v += red[wv][0][o];
+            u += red[wv][1][o];
+        }
+        if (t < T) {
+            out[(size_t) t * N + row0 + (o & 15u)] = v / (1.0f + __expf(-v)) * u;
+        }
+    }
+}
+
+template <int GF, int UF, int RPW, int WAVES>
+__device__ __forceinline__ void kq16_swiglu_wmma(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w0,
+                                                 const uint8_t * __restrict__ w1, float * __restrict__ out, uint32_t K,
+                                                 uint32_t N, uint32_t T) {
+    static_assert(RPW * WAVES == 16, "the WMMA t16 swiglu kernel owns one 16-row tile per workgroup");
+    __shared__ float red[WAVES][2][256];
+
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t wave    = threadIdx.x >> 5;
+    const uint32_t h       = lane >> 4;
+    const uint32_t r       = lane & 15u;
+    const uint32_t nb      = K >> 8;
+    const uint32_t row0    = blockIdx.x * 16u;
+    const uint32_t act_row = (K >> 7) * 144u;
+
+    const uint8_t * grow = w0 + (size_t) (row0 + r) * nb * block_bytes<GF>();
+    const uint8_t * urow = w1 + (size_t) (row0 + r) * nb * block_bytes<UF>();
+    // A operand: token r (tokens past T read the last token; their sums are never stored)
+    const uint8_t * act_a = act + (size_t) (r < T ? r : T - 1u) * act_row;
+    // D layout tokens of this lane: 2i + h
+    uint32_t        ds_off[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t t = 2u * i + h;
+        ds_off[i]        = (t < T ? t : T - 1u) * act_row;
+    }
+
+    float accg[8] = {}, accu[8] = {};
+
+    for (uint32_t hb = wave; hb < 2u * nb; hb += WAVES) {
+        const uint32_t b = hb >> 1, hh = hb & 1u;
+        WHalf          wg, wu;
+        load_whalf<GF>(grow + (size_t) b * block_bytes<GF>(), hh, wg);
+        load_whalf<UF>(urow + (size_t) b * block_bytes<UF>(), hh, wu);
+        const uint8_t * ga = act_a + (size_t) hb * 144u;
+        uint4           a[4][2];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                a[q][p] = *(const uint4 *) (ga + 16u + 32u * q + 16u * p);
+            }
+        }
+        uint4 ds[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            ds[i] = *(const uint4 *) (act + ds_off[i] + (size_t) hb * 144u);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            float ad[8], as[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t v = q == 0 ? ds[i].x : q == 1 ? ds[i].y : q == 2 ? ds[i].z : ds[i].w;
+                ad[i]            = half_lo(v);
+                as[i]            = half_hi(v);
+            }
+            const kqt_v8i Dg = wmma_sb<GF>(a[q], wg.b[q]);
+            const kqt_v8i Du = wmma_sb<UF>(a[q], wu.b[q]);
+            wmma_scale<GF>(accg, Dg, wg.ws[q], wg.wm[q], ad, as);
+            wmma_scale<UF>(accu, Du, wu.ws[q], wu.wm[q], ad, as);
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        red[wave][0][(2u * i + h) * 16u + r] = accg[i];
+        red[wave][1][(2u * i + h) * 16u + r] = accu[i];
+    }
+    __syncthreads();
+    for (uint32_t o = threadIdx.x; o < 256u; o += 32u * WAVES) {
+        const uint32_t t = o >> 4;
+        float          v = 0.0f, u = 0.0f;
+#pragma unroll
+        for (int wv = 0; wv < WAVES; ++wv) {
+            v += red[wv][0][o];
+            u += red[wv][1][o];
+        }
+        if (t < T) {
+            out[(size_t) t * N + row0 + (o & 15u)] = v / (1.0f + __expf(-v)) * u;
+        }
+    }
+}
+
+// Pairs with an IQ4 side take the de-duplicated / buffer-load kernel; K-quant-only pairs keep kq16_swiglu_wmma.
+template <int GF, int UF> constexpr bool wmma16_t2() {
+    return !(GF == kQ4K || GF == kQ5K) || !(UF == kQ4K || UF == kQ5K);
 }
 
 }  // namespace
@@ -619,7 +1337,23 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
 #define KQT_MM_(NAME, F, G) KQT_MM(NAME, F, G)
 #define KQT_SWIGLU_(NAME, GF, UF, G) KQT_SWIGLU(NAME, GF, UF, G)
 #define KQT16_MM_(NAME, F, G) KQT_MM_T(NAME, F, 16u, G)
-#define KQT16_SWIGLU_(NAME, GF, UF, G) KQT_SWIGLU_T(NAME, GF, UF, 16u, G)
+// 9..16-token swiglu: the WMMA tile kernel when both formats have one scale per 32-value sub-block, else
+// kq_tokens at the same geometry.
+#define KQT16_SWIGLU_W(NAME, GF, UF, RPW, WAVES, U)                                                             \
+    extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                    \
+    NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,  \
+         float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T) {                                        \
+        if constexpr (wmma16_ok<GF>() && wmma16_ok<UF>() && RPW * WAVES == 16) {                                \
+            if constexpr (wmma16_t2<GF, UF>()) {                                                              \
+                kq16_swiglu_wmma_x<GF, UF, RPW, WAVES>(act, gate, up, out, K, N, T);                            \
+            } else {                                                                                            \
+                kq16_swiglu_wmma<GF, UF, RPW, WAVES>(act, gate, up, out, K, N, T);                              \
+            }                                                                                                   \
+        } else {                                                                                                \
+            kq_tokens<GF, UF, 2, RPW, WAVES, U, 16u>(act, gate, up, nullptr, out, K, N, T, 0u);                 \
+        }                                                                                                       \
+    }
+#define KQT16_SWIGLU_(NAME, GF, UF, G) KQT16_SWIGLU_W(NAME, GF, UF, G)
 
 KQT_MM_(kqt_mm_q4k, kQ4K, KQT_MM_GEOMETRY)
 KQT_MM_(kqt_mm_q5k, kQ5K, KQT_MM_GEOMETRY)
