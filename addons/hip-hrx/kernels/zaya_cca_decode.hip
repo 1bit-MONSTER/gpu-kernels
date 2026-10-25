@@ -20,6 +20,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace zaya_cca {
 
@@ -57,7 +58,7 @@ __device__ __forceinline__ float h2f(uint32_t w, int hi) {
 // Parameters: n_head, n_kv, n_dims, mode (0 normal, 2 neox), k_row, theta_scale, freq_scale,
 // mscale, eps (f32 bits). Grid n_head + n_kv workgroups of 512 threads.
 extern "C" __global__ void __launch_bounds__(512)
-zaya_cca_decode_f32(const float * __restrict__ qraw, const float * __restrict__ kraw, const float * __restrict__ state,
+HRX_SYM(zaya_cca_decode_f32)(const float * __restrict__ qraw, const float * __restrict__ kraw, const float * __restrict__ state,
                     const float * __restrict__ dw, const float * __restrict__ dw_bias, const uint32_t * __restrict__ wgrp,
                     const float * __restrict__ grp_bias, const float * __restrict__ k_scale, const int32_t * __restrict__ pos,
                     const int64_t * __restrict__ k_idx, float * __restrict__ new_state, float * __restrict__ q_out,

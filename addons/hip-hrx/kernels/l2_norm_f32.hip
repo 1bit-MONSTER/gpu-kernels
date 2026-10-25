@@ -28,6 +28,7 @@
 
 #include <hip/hip_runtime.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 constexpr uint32_t kThreads = 256;
@@ -47,7 +48,7 @@ __device__ __forceinline__ size_t row_offset(uint32_t row, uint32_t ne1, uint32_
 }
 
 extern "C" __global__ void __launch_bounds__(kThreads)
-l2_norm_f32(const float * __restrict__ x, float * __restrict__ y, uint32_t hidden, uint32_t rows, uint32_t ne1,
+HRX_SYM(l2_norm_f32)(const float * __restrict__ x, float * __restrict__ y, uint32_t hidden, uint32_t rows, uint32_t ne1,
             uint32_t ne2, uint32_t x_nb1, uint32_t x_nb2, uint32_t x_nb3, uint32_t y_nb1, uint32_t y_nb2,
             uint32_t y_nb3, uint32_t eps_bits) {
     const uint32_t wave = threadIdx.x >> 5;

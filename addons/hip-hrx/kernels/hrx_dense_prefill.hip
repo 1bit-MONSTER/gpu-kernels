@@ -27,6 +27,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 #include "nvfp4_decode.h"
 
@@ -805,7 +806,7 @@ static __device__ __forceinline__ void dense_gemm(const _Float16 * __restrict__ 
 // read only when has_bias / has_residual.
 #define DP_MM_RF(NAME, FMT, MT, NW, NF, SB, RF)                                                                  \
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                    \
-    NAME(const _Float16 * __restrict__ x, const uint8_t * __restrict__ w, const float * bias,                \
+    HRX_SYM(NAME)(const _Float16 * __restrict__ x, const uint8_t * __restrict__ w, const float * bias,                \
          const float * residual, float * out, DP_ARGS, uint32_t has_bias, uint32_t has_residual,            \
          uint32_t group_m) {                                                                                 \
         const DpParams p = { K, N, T, in_nb_t, out_nb_t, w_nb_n, group_m };                                  \
@@ -833,7 +834,7 @@ static constexpr int dp_rf_m128_sb(int fmt) {
 
 #define DP_SWIGLU(NAME, FMT, MT, NW, NF, SB)                                                                        \
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                    \
-    NAME(const _Float16 * __restrict__ x, const uint8_t * __restrict__ w_gate,                               \
+    HRX_SYM(NAME)(const _Float16 * __restrict__ x, const uint8_t * __restrict__ w_gate,                               \
          const uint8_t * __restrict__ w_up, float * __restrict__ out, _Float16 * __restrict__ out16, DP_ARGS, \
          uint32_t group_m) {                                                                                 \
         const DpParams p = { K, N, T, in_nb_t, out_nb_t, w_nb_n, group_m };                                  \
@@ -891,7 +892,7 @@ DP_INST_M128_SB(q5_k, DP_Q5_K)
 DP_INST_M128_SB(q6_k, DP_Q6_K)
 
 // x (f32, n elements) -> f16, for the matmuls' shared f16 activation copy. Four elements per thread; any n.
-extern "C" __global__ void __launch_bounds__(256) hrx_dp_f32_to_f16(const float * __restrict__ x, _Float16 * __restrict__ y,
+extern "C" __global__ void __launch_bounds__(256) HRX_SYM(hrx_dp_f32_to_f16)(const float * __restrict__ x, _Float16 * __restrict__ y,
                                                                     uint32_t n) {
     const uint32_t i = (blockIdx.x * 256 + threadIdx.x) * 4;
     if (i + 4 <= n) {

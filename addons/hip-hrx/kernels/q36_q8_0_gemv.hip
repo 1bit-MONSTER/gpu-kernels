@@ -14,6 +14,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -141,7 +142,7 @@ __device__ inline void gemv_lds(const uint32_t * __restrict__ weight, const floa
 
 // flags bit 0: add addend[r]
 extern "C" __global__ void __launch_bounds__(256)
-q36_q8_0_gemv_f32(const uint32_t * __restrict__ weight, const float * __restrict__ x,
+HRX_SYM(q36_q8_0_gemv_f32)(const uint32_t * __restrict__ weight, const float * __restrict__ x,
                   const float * __restrict__ addend, float * __restrict__ y, uint32_t k, uint32_t n,
                   uint32_t flags) {
     gemv_lds<8, 2>(weight, x, addend, y, k, n, flags);

@@ -10,6 +10,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -50,13 +51,13 @@ __device__ __forceinline__ void rows_gemv(const W * __restrict__ w, const float 
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(128)
-hip_mul_mat_rows_f32_f32(const float * w, const float * x, float * out, uint32_t k, uint32_t n, uint32_t t_count,
+HRX_SYM(hip_mul_mat_rows_f32_f32)(const float * w, const float * x, float * out, uint32_t k, uint32_t n, uint32_t t_count,
                          uint32_t w_s1, uint32_t x_s1) {
     rows_gemv<float>(w, x, out, k, n, t_count, w_s1, x_s1);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
-hip_mul_mat_rows_f16_f32(const _Float16 * w, const float * x, float * out, uint32_t k, uint32_t n, uint32_t t_count,
+HRX_SYM(hip_mul_mat_rows_f16_f32)(const _Float16 * w, const float * x, float * out, uint32_t k, uint32_t n, uint32_t t_count,
                          uint32_t w_s1, uint32_t x_s1) {
     rows_gemv<_Float16>(w, x, out, k, n, t_count, w_s1, x_s1);
 }

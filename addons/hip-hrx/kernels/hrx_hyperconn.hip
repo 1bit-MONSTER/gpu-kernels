@@ -13,6 +13,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace hyperconn {
 constexpr uint32_t kThreads = 256;
@@ -21,7 +22,7 @@ __device__ __forceinline__ float sigmoid(float v) { return 1.0f / (1.0f + __expf
 }  // namespace hyperconn
 
 extern "C" __global__ void __launch_bounds__(hyperconn::kThreads)
-hrx_hc_pre_gated(const float * __restrict__ x, const float * __restrict__ g, float * __restrict__ out,
+HRX_SYM(hrx_hc_pre_gated)(const float * __restrict__ x, const float * __restrict__ g, float * __restrict__ out,
                  uint32_t n_embd, uint32_t hc, uint32_t x_s1, uint32_t x_s2, uint32_t g_s1, uint32_t g_s2,
                  uint32_t out_s1, uint32_t scale_bits) {
     const uint32_t i = blockIdx.x * hyperconn::kThreads + threadIdx.x;
@@ -59,13 +60,13 @@ __device__ __forceinline__ void hc_post(const float * __restrict__ x, const floa
 }
 
 extern "C" __global__ void __launch_bounds__(hyperconn::kThreads)
-hrx_hc_post(const float * x, const float * residual, const float * post, float * out, uint32_t n_embd, uint32_t hc,
+HRX_SYM(hrx_hc_post)(const float * x, const float * residual, const float * post, float * out, uint32_t n_embd, uint32_t hc,
             uint32_t x_s1, uint32_t r_s1, uint32_t r_s2, uint32_t p_s1, uint32_t out_s1, uint32_t out_s2) {
     hc_post<false>(x, residual, post, out, n_embd, hc, x_s1, r_s1, r_s2, p_s1, out_s1, out_s2, 1.0f, 1.0f);
 }
 
 extern "C" __global__ void __launch_bounds__(hyperconn::kThreads)
-hrx_hc_post_inject(const float * x, const float * residual, const float * inject, float * out, uint32_t n_embd,
+HRX_SYM(hrx_hc_post_inject)(const float * x, const float * residual, const float * inject, float * out, uint32_t n_embd,
                    uint32_t hc, uint32_t x_s1, uint32_t r_s1, uint32_t r_s2, uint32_t p_s1, uint32_t out_s1,
                    uint32_t out_s2, uint32_t post_scale_bits, uint32_t post_mul_bits) {
     hc_post<true>(x, residual, inject, out, n_embd, hc, x_s1, r_s1, r_s2, p_s1, out_s1, out_s2,

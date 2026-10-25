@@ -15,6 +15,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace zaya_attn {
 
@@ -65,7 +66,7 @@ __device__ __forceinline__ float block_sum(float v, float * s_red) {
 // Parameters: n_keys (<= 1024), n_head, n_kv, k_row, k_head, v_row, v_head (element strides),
 // scale (f32 bits). Grid n_head workgroups of 1024 threads.
 extern "C" __global__ void __launch_bounds__(1024)
-zaya_attn_decode_f16(const float * __restrict__ q, const _Float16 * __restrict__ k, const _Float16 * __restrict__ v,
+HRX_SYM(zaya_attn_decode_f16)(const float * __restrict__ q, const _Float16 * __restrict__ k, const _Float16 * __restrict__ v,
                      const _Float16 * __restrict__ mask, float * __restrict__ out, uint32_t n_keys, uint32_t n_head,
                      uint32_t n_kv, uint32_t k_row, uint32_t k_head, uint32_t v_row, uint32_t v_head,
                      uint32_t scale_bits) {

@@ -51,6 +51,7 @@
 
 #include "kqt_geometry.h"
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 #include "nvfp4_decode.h"
 #include "q2_0_decode.h"
 
@@ -1809,7 +1810,7 @@ template <int GF, int UF> constexpr bool wmma16_t2() {
 // has_add (0/1).
 #define KQT_MM_T(NAME, F, TM, RPW, WAVES, U)                                                                    \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                    \
-    NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w, const float * __restrict__ addend,   \
+    HRX_SYM(NAME)(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w, const float * __restrict__ addend,   \
          float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T, uint32_t has_add) {                      \
         kq_tokens<F, F, 1, RPW, WAVES, U, TM>(act, w, w, addend, out, K, N, T, has_add);                        \
     }
@@ -1819,7 +1820,7 @@ template <int GF, int UF> constexpr bool wmma16_t2() {
 // Parameters: K, N, T.
 #define KQT_SWIGLU_T(NAME, GF, UF, TM, RPW, WAVES, U)                                                           \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                    \
-    NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,  \
+    HRX_SYM(NAME)(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,  \
          float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T) {                                        \
         kq_tokens<GF, UF, 2, RPW, WAVES, U, TM>(act, gate, up, nullptr, out, K, N, T, 0u);                      \
     }
@@ -1860,7 +1861,7 @@ template <int GF, int UF> constexpr bool wmma16_t2() {
 // kq_tokens at the same geometry.
 #define KQT16_SWIGLU_W(NAME, GF, UF, RPW, WAVES, U)                                                             \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                    \
-    NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,  \
+    HRX_SYM(NAME)(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,  \
          float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T) {                                        \
         if constexpr (wmma16_ok<GF>() && wmma16_ok<UF>() && RPW * WAVES == 16) {                                \
             if constexpr (wmma16_t2<GF, UF>()) {                                                              \

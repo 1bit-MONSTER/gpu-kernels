@@ -7,6 +7,7 @@
 // same code object through HRX).
 // usage: gemv-harness <code object> <f32|q8_0> K N T group_log2 [iters] [copies]
 #include <hip/hip_runtime.h>
+#include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
 
 #include <cmath>
 #include <cstdio>
@@ -49,7 +50,7 @@ int main(int argc, char ** argv) {
     }
     hipModule_t mod; hipFunction_t fn;
     CHECK(hipModuleLoad(&mod, co.c_str()));
-    CHECK(hipModuleGetFunction(&fn, mod, (std::string("hrx_gemv_small_") + fmt).c_str()));
+    CHECK(hipModuleGetFunction(&fn, mod, ::ggml::hrx::addon_kernel_id((std::string("hrx_gemv_small_") + fmt).c_str())));
     uint8_t * dw; float *dx, *dy;
     const size_t pitch = std::max(raw.size(), spacing_mb << 20);
     CHECK(hipMalloc(&dw, pitch * copies));

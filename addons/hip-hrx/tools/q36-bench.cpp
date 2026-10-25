@@ -12,6 +12,7 @@
 // dequantized row and the time per dispatch (stream of back-to-back dispatches, one sync).
 
 #include "hip/hip-code-objects.h"
+#include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
 #include "hrx_runtime.h"
 
 #include "ggml.h"
@@ -111,7 +112,7 @@ int gemv(int argc, char ** argv) {
     CHECK(hrx_executable_load_data(device, code, size, "amdgpu", arch, &exe));
     uint32_t fn = 0;
     const char * sym = std::getenv("Q36_SYM") ? std::getenv("Q36_SYM") : "q36_q8_0_gemv_f32";
-    CHECK(hrx_executable_lookup_export_by_name(exe, sym, &fn));
+    CHECK(hrx_executable_lookup_export_by_name(exe, ::ggml::hrx::addon_kernel_id(sym), &fn));
 
     std::vector<hrx_buffer_t> wbuf;
     for (const Tensor & t : weights) wbuf.push_back(upload(t.bytes.data(), t.bytes.size()));

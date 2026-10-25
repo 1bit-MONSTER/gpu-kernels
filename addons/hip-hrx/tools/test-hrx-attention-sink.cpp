@@ -14,6 +14,7 @@
 // IREE_HAL_AMDGPU_LIBHSA_PATH pointing at the TheRock libhsa-runtime64.so.1.
 
 #include "ggml.h"
+#include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
 #include "hrx_runtime.h"
 
 #include <algorithm>
@@ -94,7 +95,7 @@ int main(int argc, char ** argv) {
     char kname[64];
     snprintf(kname, sizeof(kname), "hrx_attention_sink_d%u", D);
     uint32_t ord = 0;
-    CHECK(hrx_executable_lookup_export_by_name(exe, kname, &ord));
+    CHECK(hrx_executable_lookup_export_by_name(exe, ::ggml::hrx::addon_kernel_id(kname), &ord));
     hrx_stream_t st = nullptr;
     CHECK(hrx_stream_create(dev, 0, &st));
     auto alloc = [&](size_t bytes) {

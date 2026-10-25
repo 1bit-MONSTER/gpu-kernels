@@ -29,6 +29,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 typedef int      int2v  __attribute__((ext_vector_type(2)));
 typedef int      int8v  __attribute__((ext_vector_type(8)));
@@ -66,7 +67,7 @@ struct W4a4Params {
 // One thread per (token, 32-element block): x[token][block] -> signed-nibble payload + f32 scale.
 // qs gets 16 bytes per block (element 2i low nibble, 2i+1 high nibble), ds one f32.
 extern "C" __global__ void __launch_bounds__(W4A4_QUANT_THREADS)
-hrx_w4a4_quantize_qs(const float * __restrict__ x, uint8_t * __restrict__ qs, float * __restrict__ ds,
+HRX_SYM(hrx_w4a4_quantize_qs)(const float * __restrict__ x, uint8_t * __restrict__ qs, float * __restrict__ ds,
                      uint32_t T, uint32_t x_nb_t, uint32_t qs_nb_t, uint32_t ds_nb_t, uint32_t groups) {
     const uint32_t gidx = blockIdx.x * (uint32_t) W4A4_QUANT_THREADS + threadIdx.x;
     if (gidx >= T * groups) {
@@ -344,7 +345,7 @@ static __device__ __forceinline__ void prefill_w4a4(const uint8_t * __restrict__
 
 #define HRX_W4A4_MMID(NAME, MT, NW, PF)                                                                        \
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                      \
-    NAME(const uint8_t * __restrict__ qact, const float * __restrict__ dact, const int32_t * __restrict__ table, \
+    HRX_SYM(NAME)(const uint8_t * __restrict__ qact, const float * __restrict__ dact, const int32_t * __restrict__ table, \
          const uint8_t * __restrict__ w, float * __restrict__ out, HRX_W4A4_ARGS) {                            \
         const W4a4Params p = HRX_W4A4_PARAMS;                                                                  \
         prefill_w4a4<MT, NW, true, false, PF>(qact, dact, table, w, nullptr, out, p);                          \
@@ -352,7 +353,7 @@ static __device__ __forceinline__ void prefill_w4a4(const uint8_t * __restrict__
 
 #define HRX_W4A4_MMID_SWIGLU(NAME, MT, NW, PF)                                                                 \
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                      \
-    NAME(const uint8_t * __restrict__ qact, const float * __restrict__ dact, const int32_t * __restrict__ table, \
+    HRX_SYM(NAME)(const uint8_t * __restrict__ qact, const float * __restrict__ dact, const int32_t * __restrict__ table, \
          const uint8_t * __restrict__ w_gate, const uint8_t * __restrict__ w_up, float * __restrict__ out,     \
          HRX_W4A4_ARGS) {                                                                                      \
         const W4a4Params p = HRX_W4A4_PARAMS;                                                                  \
@@ -361,7 +362,7 @@ static __device__ __forceinline__ void prefill_w4a4(const uint8_t * __restrict__
 
 #define HRX_W4A4_MM(NAME, MT, NW, PF)                                                                          \
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                      \
-    NAME(const uint8_t * __restrict__ qact, const float * __restrict__ dact, const uint8_t * __restrict__ w,   \
+    HRX_SYM(NAME)(const uint8_t * __restrict__ qact, const float * __restrict__ dact, const uint8_t * __restrict__ w,   \
          const float * bias, const float * residual, float * out, HRX_W4A4_ARGS, uint32_t has_bias,            \
          uint32_t has_residual) {                                                                              \
         const W4a4Params p = HRX_W4A4_PARAMS;                                                                  \

@@ -10,6 +10,8 @@
 #include "hip-abi-check.h"
 #include "hip/hip-dispatches.h"
 
+#include "hrx-kernel-ids.h"  // kernel-name shims: after the fork's registry declarations
+
 #include <cstdint>
 
 namespace ggml::hrx {

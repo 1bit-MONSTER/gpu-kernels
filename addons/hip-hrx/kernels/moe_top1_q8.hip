@@ -20,6 +20,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 #include "zaya_fmt.h"
 
 namespace moe_top1 {
@@ -336,7 +337,7 @@ __device__ __forceinline__ void top1_down_res(const uint8_t * __restrict__ act, 
 // [gate; up] tensor), expert_rows (rows per expert = 2 N), publish_q8. Grid N / (RPW * WAVES).
 #define MOE_TOP1_SWIGLU(NAME, F, RPW, WAVES, U)                                                                     \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                      \
-    NAME(const uint8_t * act, const uint8_t * w, const int32_t * ids, float * out, uint8_t * out_q8, uint32_t K,  \
+    HRX_SYM(NAME)(const uint8_t * act, const uint8_t * w, const int32_t * ids, float * out, uint8_t * out_q8, uint32_t K,  \
          uint32_t N, uint32_t expert_count, uint32_t up_offset_rows, uint32_t expert_rows, uint32_t publish_q8) {  \
         moe_top1::top1_swiglu<moe_top1::F, RPW, WAVES, U>(act, w, ids, out, out_q8, K, N, expert_count,          \
                                                           up_offset_rows, expert_rows, publish_q8);               \
@@ -346,7 +347,7 @@ __device__ __forceinline__ void top1_down_res(const uint8_t * __restrict__ act, 
 // Parameters: K, N, expert_count, use_scale. Grid N / (RPW * WAVES).
 #define MOE_TOP1_DOWN(NAME, F, RPW, WAVES, U)                                                                       \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                      \
-    NAME(const uint8_t * act, const uint8_t * w, const int32_t * ids, const float * scale, float * out,          \
+    HRX_SYM(NAME)(const uint8_t * act, const uint8_t * w, const int32_t * ids, const float * scale, float * out,          \
          uint32_t K, uint32_t N, uint32_t expert_count, uint32_t use_scale) {                                     \
         moe_top1::top1_down<moe_top1::F, RPW, WAVES, U>(act, w, ids, scale, out, K, N, expert_count, use_scale);  \
     }
@@ -356,7 +357,7 @@ __device__ __forceinline__ void top1_down_res(const uint8_t * __restrict__ act, 
 // already holds (res + b2) * s2; b2, s2 unread), with_next (write rr3). Grid N / (RPW * WAVES).
 #define MOE_TOP1_DOWN_RES(NAME, F, RPW, WAVES, U)                                                                   \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                      \
-    NAME(const uint8_t * act, const uint8_t * w, const int32_t * ids, const float * scale, const float * keep,    \
+    HRX_SYM(NAME)(const uint8_t * act, const uint8_t * w, const int32_t * ids, const float * scale, const float * keep,    \
          const float * b1, const float * s1, const float * res, const float * b2, const float * s2, float * out,  \
          const float * b3, const float * s3, float * rr3, uint32_t K, uint32_t N, uint32_t expert_count,          \
          uint32_t rr_ready, uint32_t with_next) {                                                                 \

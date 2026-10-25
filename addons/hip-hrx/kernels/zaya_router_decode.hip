@@ -25,6 +25,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 #include "zaya_fmt.h"
 
 
@@ -340,7 +341,7 @@ __device__ __forceinline__ void router_body(const float * __restrict__ down, con
 }  // namespace zaya_router
 
 extern "C" __global__ void __launch_bounds__(1024)
-zaya_router_decode_q4k(const float * __restrict__ down, const float * __restrict__ eda, const float * __restrict__ norm_w,
+HRX_SYM(zaya_router_decode_q4k)(const float * __restrict__ down, const float * __restrict__ eda, const float * __restrict__ norm_w,
                        const uint8_t * __restrict__ w0, const float * __restrict__ b0, const uint8_t * __restrict__ w2,
                        const float * __restrict__ b2, const uint8_t * __restrict__ w4, const float * __restrict__ bias,
                        float * __restrict__ v_out, int32_t * __restrict__ order, float * __restrict__ weight,
@@ -352,7 +353,7 @@ zaya_router_decode_q4k(const float * __restrict__ down, const float * __restrict
 // The same router with W0, W2, W4 in a zaya_fmt.h format.
 #define ZAYA_ROUTER_FMT(NAME, F)                                                                                    \
     extern "C" __global__ void __launch_bounds__(1024)                                                             \
-    NAME(const float * __restrict__ down, const float * __restrict__ eda, const float * __restrict__ norm_w,       \
+    HRX_SYM(NAME)(const float * __restrict__ down, const float * __restrict__ eda, const float * __restrict__ norm_w,       \
          const uint8_t * __restrict__ w0, const float * __restrict__ b0, const uint8_t * __restrict__ w2,          \
          const float * __restrict__ b2, const uint8_t * __restrict__ w4, const float * __restrict__ bias,          \
          float * __restrict__ v_out, int32_t * __restrict__ order, float * __restrict__ weight,                    \

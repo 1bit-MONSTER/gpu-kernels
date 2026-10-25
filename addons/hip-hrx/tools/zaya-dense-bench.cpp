@@ -12,6 +12,7 @@
 // timing cycles over all layers.
 
 #include "ggml.h"
+#include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
 #include "gguf.h"
 #include "hip/hip-code-objects.h"
 #include "hrx_runtime.h"
@@ -121,7 +122,7 @@ int run_router(int argc, char ** argv, bool fused) {
     hrx_executable_t exe = nullptr;
     CHECK(hrx_executable_load_data(device, co, co_size, "amdgpu", gpu, &exe));
     uint32_t fn = 0;
-    CHECK(hrx_executable_lookup_export_by_name(exe, symbol.c_str(), &fn));
+    CHECK(hrx_executable_lookup_export_by_name(exe, ::ggml::hrx::addon_kernel_id(symbol.c_str()), &fn));
     hrx_stream_t stream = nullptr;
     CHECK(hrx_stream_create(device, 0, &stream));
     const int nl = (int) L.size();
@@ -321,7 +322,7 @@ int main(int argc, char ** argv) {
     hrx_executable_t exe = nullptr;
     CHECK(hrx_executable_load_data(device, co, co_size, "amdgpu", gpu, &exe));
     uint32_t fn = 0;
-    CHECK(hrx_executable_lookup_export_by_name(exe, symbol.c_str(), &fn));
+    CHECK(hrx_executable_lookup_export_by_name(exe, ::ggml::hrx::addon_kernel_id(symbol.c_str()), &fn));
     hrx_stream_t stream = nullptr;
     CHECK(hrx_stream_create(device, 0, &stream));
 

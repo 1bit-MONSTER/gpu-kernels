@@ -6,6 +6,7 @@
 // shapes, random data; HIP module API, test tool only).
 // usage: gptoss-attn-harness <router hsaco> <qkv hsaco> <qkv groups> [iters]
 #include <hip/hip_runtime.h>
+#include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
 
 #include <algorithm>
 #include <cmath>
@@ -34,8 +35,8 @@ int main(int argc, char ** argv) {
     std::vector<float> a = randv(K, 3), b = randv(K, 3), nw = randv(K, 0.3f), rw = randv((size_t) E * K, 0.05f), rb = randv(E, 0.5f);
     for (auto & x : nw) x += 1.0f;
     hipModule_t mr, mq; hipFunction_t fr, fq;
-    CHECK(hipModuleLoad(&mr, argv[1])); CHECK(hipModuleGetFunction(&fr, mr, "gptoss_router_f32"));
-    CHECK(hipModuleLoad(&mq, argv[2])); CHECK(hipModuleGetFunction(&fq, mq, "gptoss_qkv_q8_0_f32"));
+    CHECK(hipModuleLoad(&mr, argv[1])); CHECK(hipModuleGetFunction(&fr, mr, ::ggml::hrx::addon_kernel_id("gptoss_router_f32")));
+    CHECK(hipModuleLoad(&mq, argv[2])); CHECK(hipModuleGetFunction(&fq, mq, ::ggml::hrx::addon_kernel_id("gptoss_qkv_q8_0_f32")));
 
     // ---- router
     float *da = dev(a), *db = dev(b), *dnw = dev(nw), *drw = dev(rw), *drb = dev(rb), *dsum, *dxn, *dwt; int32_t * dord;

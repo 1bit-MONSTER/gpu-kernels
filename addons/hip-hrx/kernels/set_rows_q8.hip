@@ -20,6 +20,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 constexpr uint32_t kThreads    = 256u;
@@ -28,7 +29,7 @@ constexpr uint32_t kBlockBytes = 34u;  // half scale + 32 int8
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(kThreads)
-set_rows_q8(const float * __restrict__ rows, const void * __restrict__ indices, uint8_t * __restrict__ cache,
+HRX_SYM(set_rows_q8)(const float * __restrict__ rows, const void * __restrict__ indices, uint8_t * __restrict__ cache,
             uint32_t hidden, uint32_t n_rows, uint32_t rows_stride, uint32_t idx_bytes) {
     const uint32_t blocks = hidden / kBlockElems;
     const uint32_t stride = gridDim.x * blockDim.x;

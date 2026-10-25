@@ -20,6 +20,7 @@
 
 #include <hip/hip_runtime.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 constexpr uint32_t kThreads = 256;
@@ -27,7 +28,7 @@ constexpr uint32_t kColumns = 1024;  // four per thread
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(kThreads)
-pad_f32(const float * __restrict__ x, float * __restrict__ y, uint32_t ne0, uint32_t ne1, uint32_t ne2,
+HRX_SYM(pad_f32)(const float * __restrict__ x, float * __restrict__ y, uint32_t ne0, uint32_t ne1, uint32_t ne2,
         uint32_t ne3, uint32_t lp0, uint32_t lp1, uint32_t lp2, uint32_t lp3, uint32_t rp0, uint32_t rp1,
         uint32_t rp2, uint32_t rp3) {
     const uint32_t row  = blockIdx.y;

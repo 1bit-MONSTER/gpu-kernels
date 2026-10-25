@@ -14,6 +14,7 @@
 // caches). Run with HRX_PROFILE_MODE=dispatch HRX_PROFILE_FILE=x.prof for per-dispatch times.
 
 #include "ggml.h"
+#include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
 #include "gguf.h"
 #include "hip/hip-code-objects.h"
 #include "hrx_runtime.h"
@@ -197,7 +198,7 @@ int main(int argc, char ** argv) {
     const char * symbol = symbol_arg ? symbol_arg :
                           g5 ? (u5 ? "dense_q5k_swiglu_q8_decode" : "dense_q5k_q4k_swiglu_q8_decode") :
                                (u5 ? "dense_q4k_q5k_swiglu_q8_decode" : "dense_q4k_swiglu_q8_decode");
-    CHECK(hrx_executable_lookup_export_by_name(exe, symbol, &fn));
+    CHECK(hrx_executable_lookup_export_by_name(exe, ::ggml::hrx::addon_kernel_id(symbol), &fn));
     // Workgroup size from the variant name: rows per wave rN -> 32 / N waves.
     uint32_t threads = 1024;  // dense_q4k_swiglu_q8_decode: 32 waves
     if (const char * r = std::strstr(symbol, "_r")) {

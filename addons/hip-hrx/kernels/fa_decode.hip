@@ -17,6 +17,7 @@
 
 #include "kq_dot.h"
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -40,7 +41,7 @@ __device__ __forceinline__ float h2f(uint16_t h) {
 // Parameters: n_kv, Hq, Hkv, scale (f32 bits), k row stride and v row stride (elements between
 // tokens; heads are 128 elements apart), chunk C (multiple of 64, <= 256), splits S = ceil(n_kv / C).
 extern "C" __global__ void __launch_bounds__(kThreads)
-fa_decode_d128(const float * __restrict__ q, const uint16_t * __restrict__ k, const uint16_t * __restrict__ v,
+HRX_SYM(fa_decode_d128)(const float * __restrict__ q, const uint16_t * __restrict__ k, const uint16_t * __restrict__ v,
                const uint16_t * __restrict__ mask, float * out, uint8_t * __restrict__ q8, float * partial_ml,
                float * partial_o, uint32_t * counters, uint32_t n_kv, uint32_t Hq, uint32_t Hkv,
                uint32_t scale_bits, uint32_t k_row_stride, uint32_t v_row_stride, uint32_t C, uint32_t S) {
@@ -392,7 +393,7 @@ __device__ __forceinline__ void fa_v2(const float * __restrict__ q, const uint16
 
 #define FA_V2(NAME, U)                                                                                              \
     extern "C" __global__ void __launch_bounds__(kThreads)                                                          \
-    NAME(const float * __restrict__ q, const uint16_t * __restrict__ k, const uint16_t * __restrict__ v,            \
+    HRX_SYM(NAME)(const float * __restrict__ q, const uint16_t * __restrict__ k, const uint16_t * __restrict__ v,            \
          const uint16_t * __restrict__ mask, float * out, uint8_t * __restrict__ q8, float * partial_ml,            \
          float * partial_o, uint32_t * counters, uint32_t n_kv, uint32_t Hq, uint32_t Hkv, uint32_t scale_bits,     \
          uint32_t k_row_stride, uint32_t v_row_stride, uint32_t C, uint32_t S) {                                    \

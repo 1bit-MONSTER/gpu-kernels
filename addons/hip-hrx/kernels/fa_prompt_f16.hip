@@ -34,6 +34,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 typedef _Float16 fp_half16 __attribute__((ext_vector_type(16)));
 typedef _Float16 fp_half8 __attribute__((ext_vector_type(8)));
@@ -289,6 +290,6 @@ __device__ __forceinline__ void fa_prompt_f16_body(const float * __restrict__ q,
 // fa-prompt-bench, Hq 32 Hkv 8, causal, gfx1151 performance mode, 2026-10-21 (us per dispatch; 4 waves / 8 waves with the
 // mask double-buffered / 16 waves): n_q 2048 n_kv 4096: 8093 / 6370 / 6514 -> 5604 (this one); n_q 4096 n_kv 4096:
 // 12056 / 9415 / 10199 -> 8147; n_q 512 n_kv 4096: 2606 / 2176 / 2071 -> 1944.
-extern "C" __global__ void __launch_bounds__(256) fa_prompt_f16_d128(FP_ARGS) {
+extern "C" __global__ void __launch_bounds__(256) HRX_SYM(fa_prompt_f16_d128)(FP_ARGS) {
     fa_prompt_f16_body<128, 8, 32>(FP_PASS);
 }

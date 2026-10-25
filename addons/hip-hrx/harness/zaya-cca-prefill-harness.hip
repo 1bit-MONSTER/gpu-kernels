@@ -10,6 +10,7 @@
 
 #include "../kernels/zaya_cca_prefill_qk_f32.hip"
 #include "../kernels/hip_concat_f32.hip"
+#include "../kernels/hrx_kernel_aliases.h"  // readable kernel names -> the ids they are compiled under
 
 #include <algorithm>
 #include <cmath>

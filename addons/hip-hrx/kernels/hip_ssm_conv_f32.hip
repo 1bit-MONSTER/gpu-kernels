@@ -11,9 +11,10 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 extern "C" __global__ void __launch_bounds__(256)
-hip_ssm_conv_f32(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ out,
+HRX_SYM(hip_ssm_conv_f32)(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ out,
                  uint32_t channels, uint32_t tokens, uint32_t d_conv, uint32_t x_nb1, uint32_t x_nb2) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t t = blockIdx.y;

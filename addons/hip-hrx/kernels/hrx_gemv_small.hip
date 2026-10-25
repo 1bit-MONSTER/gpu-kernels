@@ -17,6 +17,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace gemv_small {
 
@@ -182,12 +183,12 @@ __device__ __forceinline__ void gemv(const uint8_t * __restrict__ w, const float
 
 #define GEMV_SMALL_ENTRIES(tag, fmt)                                                                               \
     extern "C" __global__ void __launch_bounds__(gemv_small::kThreads)                                              \
-        hrx_gemv_small_##tag(const uint8_t * w, const float * x, float * out, uint32_t k, uint32_t n,               \
+        HRX_SYM(hrx_gemv_small_##tag)(const uint8_t * w, const float * x, float * out, uint32_t k, uint32_t n,               \
                              uint32_t t_count, uint32_t w_s1, uint32_t x_s1, uint32_t group_log2) {                 \
         gemv_small::gemv<fmt, false>(w, x, nullptr, out, k, n, t_count, w_s1, x_s1, group_log2);                    \
     }                                                                                                               \
     extern "C" __global__ void __launch_bounds__(gemv_small::kThreads)                                              \
-        hrx_gemv_small_add_##tag(const uint8_t * w, const float * x, const float * residual, float * out,           \
+        HRX_SYM(hrx_gemv_small_add_##tag)(const uint8_t * w, const float * x, const float * residual, float * out,           \
                                  uint32_t k, uint32_t n, uint32_t t_count, uint32_t w_s1, uint32_t x_s1,            \
                                  uint32_t group_log2) {                                                             \
         gemv_small::gemv<fmt, true>(w, x, residual, out, k, n, t_count, w_s1, x_s1, group_log2);                    \

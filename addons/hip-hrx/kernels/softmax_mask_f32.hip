@@ -21,6 +21,7 @@
 
 #include <hip/hip_runtime.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 constexpr uint32_t kThreads = 256;
@@ -48,7 +49,7 @@ __device__ __forceinline__ float alibi_slope(uint32_t h, uint32_t n_head_log2, f
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(kThreads)
-softmax_mask_f32(const float * __restrict__ x, const float * __restrict__ mask, float * __restrict__ y,
+HRX_SYM(softmax_mask_f32)(const float * __restrict__ x, const float * __restrict__ mask, float * __restrict__ y,
                  uint32_t cols, uint32_t rows, uint32_t x_rs, uint32_t m_rs, uint32_t y_rs, uint32_t ne1,
                  uint32_t ne2, uint32_t m_rs2, uint32_t m_rs3, uint32_t scale_bits, uint32_t max_bias_bits,
                  uint32_t n_head) {

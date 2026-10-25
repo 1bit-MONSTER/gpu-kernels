@@ -18,6 +18,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace gptoss_qkv {
 
@@ -75,7 +76,7 @@ __device__ inline float pair_dot(const uint32_t (&w)[kPairWords], const float (&
 // flags bit 0: RMS-normalize x with norm_w. Grid: groups workgroups, each taking 16-row tiles
 // blockIdx.x, blockIdx.x + groups, ... of the [0, nq + nk + nv) row space.
 extern "C" __global__ void __launch_bounds__(gptoss_qkv::kThreads)
-gptoss_qkv_q8_0_f32(const uint32_t * __restrict__ wq, const uint32_t * __restrict__ wk,
+HRX_SYM(gptoss_qkv_q8_0_f32)(const uint32_t * __restrict__ wq, const uint32_t * __restrict__ wk,
                     const uint32_t * __restrict__ wv, const float * __restrict__ bq, const float * __restrict__ bk,
                     const float * __restrict__ bv, const float * __restrict__ x, const float * __restrict__ norm_w,
                     float * __restrict__ yq, float * __restrict__ yk, float * __restrict__ yv, uint32_t k, uint32_t nq,

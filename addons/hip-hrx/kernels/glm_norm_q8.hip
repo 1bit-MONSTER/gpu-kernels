@@ -9,9 +9,10 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 extern "C" __global__ void __launch_bounds__(256)
-glm_norm_q8_f32(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ y,
+HRX_SYM(glm_norm_q8_f32)(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ y,
                 uint8_t * __restrict__ q8, uint32_t n, uint32_t eps_bits) {
     __shared__ float red[8];
     const uint32_t   tid = threadIdx.x;

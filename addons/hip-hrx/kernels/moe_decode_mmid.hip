@@ -26,6 +26,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace moe_decode {
 
@@ -1259,7 +1260,7 @@ __device__ __forceinline__ void mmid_decode(const uint8_t * __restrict__ w, cons
 // GLM-4.7-Flash / gpt-oss-20b / Qwen3.6-35B-A3B shapes).
 #define MOE_DECODE_ENTRIES(tag, fmt, rows)                                                                         \
     extern "C" __global__ void __launch_bounds__(moe_decode::kThreads)                                              \
-        moe_decode_mmid_##tag(const uint8_t * w, const float * x, const int32_t * ids, float * dst, uint32_t k,     \
+        HRX_SYM(moe_decode_mmid_##tag)(const uint8_t * w, const float * x, const int32_t * ids, float * dst, uint32_t k,     \
                               uint32_t n, uint32_t expert_count, uint32_t route_count, uint32_t route_stride,       \
                               uint32_t input_rows, uint32_t lanes_per_row_log2) {                                   \
         moe_decode::mmid_decode<moe_decode::fmt, rows, false>(w, nullptr, x, ids, dst, k, n, expert_count,          \
@@ -1267,7 +1268,7 @@ __device__ __forceinline__ void mmid_decode(const uint8_t * __restrict__ w, cons
                                                               lanes_per_row_log2);                                  \
     }                                                                                                               \
     extern "C" __global__ void __launch_bounds__(moe_decode::kThreads)                                              \
-        moe_decode_swiglu_##tag(const uint8_t * w_gate, const uint8_t * w_up, const float * x, const int32_t * ids,  \
+        HRX_SYM(moe_decode_swiglu_##tag)(const uint8_t * w_gate, const uint8_t * w_up, const float * x, const int32_t * ids,  \
                                 float * dst, uint32_t k, uint32_t n, uint32_t expert_count, uint32_t route_count,   \
                                 uint32_t route_stride, uint32_t input_rows, uint32_t lanes_per_row_log2) {          \
         moe_decode::mmid_decode<moe_decode::fmt, rows, true>(w_gate, w_up, x, ids, dst, k, n, expert_count,         \

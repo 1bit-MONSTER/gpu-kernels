@@ -13,6 +13,7 @@
 
 #include "kq_dot.h"
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace gemv_wide {
 
@@ -100,7 +101,7 @@ __device__ __forceinline__ void gemv(const uint8_t * __restrict__ act, const uin
 // Grid: ceil(N / (RPW * WAVES)) workgroups of 32 * WAVES threads.
 #define GEMV_WIDE(NAME, F, RPW, WAVES, U)                                                                      \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                   \
-    NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w, float * __restrict__ out, uint32_t K, \
+    HRX_SYM(NAME)(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w, float * __restrict__ out, uint32_t K, \
          uint32_t N) {                                                                                         \
         gemv_wide::gemv<F, RPW, WAVES, U>(act, w, out, K, N);                                                  \
     }

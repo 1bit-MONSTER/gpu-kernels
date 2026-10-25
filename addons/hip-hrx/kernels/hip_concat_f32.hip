@@ -13,9 +13,10 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 extern "C" __global__ void __launch_bounds__(256)
-hip_concat_f32(const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ dst,
+HRX_SYM(hip_concat_f32)(const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ dst,
                uint32_t ne0, uint32_t ne1, uint32_t ne2, uint32_t ne3, uint32_t dim, uint32_t a_ne_dim,
                uint32_t a_nb0, uint32_t a_nb1, uint32_t a_nb2, uint32_t a_nb3, uint32_t b_nb0, uint32_t b_nb1,
                uint32_t b_nb2, uint32_t b_nb3, uint32_t vec4) {

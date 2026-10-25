@@ -18,6 +18,7 @@
 #include "zaya_decode_dense.hip"
 #include "moe_top1_q8.hip"
 #include "zaya_router_decode.hip"
+#include "hrx_kernel_aliases.h"  // readable kernel names -> the ids they are compiled under
 
 #include <algorithm>
 #include <cmath>

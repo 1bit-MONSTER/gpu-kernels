@@ -27,6 +27,7 @@
 // IREE_HAL_AMDGPU_LIBHSA_PATH pointing at the TheRock libhsa-runtime64.so.1.
 
 #include "ggml.h"
+#include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
 #include "gguf.h"
 #include "hrx_runtime.h"
 
@@ -306,7 +307,7 @@ int main(int argc, char ** argv) {
     snprintf(kname, sizeof(kname), "hrx_prefill_%s_%s_m%u_w%u", swiglu ? "mmid_swiglu" : mmid ? "mmid" : "bmm", fmt, MT, NW);
     if (getenv("KERNEL")) snprintf(kname, sizeof(kname), "%s", getenv("KERNEL"));
     uint32_t ord = 0;
-    CHECK(hrx_executable_lookup_export_by_name(exe, kname, &ord));
+    CHECK(hrx_executable_lookup_export_by_name(exe, ::ggml::hrx::addon_kernel_id(kname), &ord));
     hrx_stream_t st = nullptr;
     CHECK(hrx_stream_create(dev, 0, &st));
     auto alloc = [&](size_t bytes) {

@@ -19,6 +19,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 typedef _Float16 half16 __attribute__((ext_vector_type(16)));
 typedef float    float8 __attribute__((ext_vector_type(8)));
@@ -142,7 +143,7 @@ __device__ __forceinline__ void attention_sink(const float * __restrict__ query,
 // Arguments: query, key, mask, sinks, output; then tokens, key_count, heads, kv_heads, dv, scale (f32 bits).
 #define HRX_ATTENTION_SINK(NAME, D)                                                                             \
     extern "C" __global__ void __launch_bounds__(128)                                                          \
-    NAME(const float * __restrict__ query, const _Float16 * __restrict__ key, const _Float16 * __restrict__ mask, \
+    HRX_SYM(NAME)(const float * __restrict__ query, const _Float16 * __restrict__ key, const _Float16 * __restrict__ mask, \
          const float * __restrict__ sinks, float * __restrict__ output, uint32_t tokens, uint32_t key_count,     \
          uint32_t heads, uint32_t kv_heads, uint32_t dv, uint32_t scale_bits) {                                 \
         attention_sink<D>(query, key, mask, sinks, output, tokens, key_count, heads, kv_heads, dv,               \

@@ -20,13 +20,14 @@
 
 #include <hip/hip_runtime.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 constexpr uint32_t kLanes = 32;
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(kLanes)
-mul_mat_batched_f32(const float * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,
+HRX_SYM(mul_mat_batched_f32)(const float * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,
                     uint32_t k, uint32_t n, uint32_t t, uint32_t nb, uint32_t column_blocks, uint32_t w_r,
                     uint32_t w_b, uint32_t x_c, uint32_t x_b, uint32_t y_r, uint32_t y_c, uint32_t y_b) {
     const uint32_t gid  = blockIdx.x;

@@ -24,6 +24,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 #include "nvfp4_decode.h"
 #include "q2_0_decode.h"
@@ -446,7 +447,7 @@ __device__ __forceinline__ void kq_swiglu_q2_decode(const uint8_t * __restrict__
 // of 128 when publish_q8), publish_q8 (0/1). Grid: N / 32 workgroups of 32 * WAVES threads.
 #define DENSE_KQ_SWIGLU(NAME, GF, UF, RPW, WAVES, W, U)                                                             \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                \
-    NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up, \
+    HRX_SYM(NAME)(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up, \
          float * __restrict__ out, uint8_t * __restrict__ out_q8, uint32_t K, uint32_t N, uint32_t publish_q8) { \
         kq_swiglu_q8_decode<GF, UF, RPW, WAVES, W, U>(act, gate, up, out, out_q8, K, N, publish_q8);               \
     }
@@ -454,7 +455,7 @@ __device__ __forceinline__ void kq_swiglu_q2_decode(const uint8_t * __restrict__
 // NVFP4 (gate and up of the same model are both NVFP4): same shape as the K-quant kernels below.
 #define DENSE_NV_SWIGLU(NAME, RPW, WAVES, U)                                                                        \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                        \
-    NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,        \
+    HRX_SYM(NAME)(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,        \
          float * __restrict__ out, uint8_t * __restrict__ out_q8, uint32_t K, uint32_t N, uint32_t publish_q8) {     \
         kq_swiglu_nv_decode<RPW, WAVES, U>(act, gate, up, out, out_q8, K, N, publish_q8);                            \
     }
@@ -462,7 +463,7 @@ __device__ __forceinline__ void kq_swiglu_q2_decode(const uint8_t * __restrict__
 // Q2_0 (gate and up both Q2_0): the NVFP4 shape.
 #define DENSE_Q2_SWIGLU(NAME, RPW, WAVES, U)                                                                        \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                        \
-    NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,        \
+    HRX_SYM(NAME)(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,        \
          float * __restrict__ out, uint8_t * __restrict__ out_q8, uint32_t K, uint32_t N, uint32_t publish_q8) {     \
         kq_swiglu_q2_decode<RPW, WAVES, U>(act, gate, up, out, out_q8, K, N, publish_q8);                            \
     }

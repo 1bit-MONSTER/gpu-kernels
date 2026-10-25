@@ -29,6 +29,7 @@
 #include <stdint.h>
 
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 #include "nvfp4_decode.h"
 #include "q2_0_decode.h"
 
@@ -1425,7 +1426,7 @@ static __device__ __forceinline__ void iq2s_mmid(const float * __restrict__ x, c
 // Arguments: bindings (pointers) first, then the uint32 launch parameters, as HRX packs them.
 #define HRX_PREFILL_MMID(NAME, FMT, MT, NW, PF, ...)                                                                 \
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                      \
-    NAME(const float * __restrict__ x, const int32_t * __restrict__ table, const uint8_t * __restrict__ w,     \
+    HRX_SYM(NAME)(const float * __restrict__ x, const int32_t * __restrict__ table, const uint8_t * __restrict__ w,     \
          float * __restrict__ out, HRX_PREFILL_ARGS) {                                                          \
         const PrefillGemmParams p = HRX_PREFILL_PARAMS;                                                        \
         prefill_gemm<FMT, MT, NW, true, false, PF __VA_OPT__(,) __VA_ARGS__>(x, table, w, nullptr, out, p);                              \
@@ -1433,7 +1434,7 @@ static __device__ __forceinline__ void iq2s_mmid(const float * __restrict__ x, c
 
 #define HRX_PREFILL_MMID_SWIGLU(NAME, FMT, MT, NW, PF)                                                          \
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                      \
-    NAME(const float * __restrict__ x, const int32_t * __restrict__ table, const uint8_t * __restrict__ w_gate, \
+    HRX_SYM(NAME)(const float * __restrict__ x, const int32_t * __restrict__ table, const uint8_t * __restrict__ w_gate, \
          const uint8_t * __restrict__ w_up, float * __restrict__ out, HRX_PREFILL_ARGS) {                      \
         const PrefillGemmParams p = HRX_PREFILL_PARAMS;                                                        \
         prefill_gemm<FMT, MT, NW, true, true, PF>(x, table, w_gate, w_up, out, p);                             \
@@ -1441,7 +1442,7 @@ static __device__ __forceinline__ void iq2s_mmid(const float * __restrict__ x, c
 
 #define HRX_PREFILL_BMM(NAME, FMT, MT, NW, PF)                                                                  \
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                      \
-    NAME(const float * __restrict__ x, const uint8_t * __restrict__ w, float * __restrict__ out,              \
+    HRX_SYM(NAME)(const float * __restrict__ x, const uint8_t * __restrict__ w, float * __restrict__ out,              \
          HRX_PREFILL_ARGS) {                                                                                   \
         const PrefillGemmParams p = HRX_PREFILL_PARAMS;                                                        \
         prefill_gemm<FMT, MT, NW, false, false, PF>(x, nullptr, w, nullptr, out, p);                           \
@@ -1451,7 +1452,7 @@ static __device__ __forceinline__ void iq2s_mmid(const float * __restrict__ x, c
 // residual are bound in every dispatch; has_bias / has_residual say whether to read them.
 #define HRX_PREFILL_MM(NAME, FMT, MT, NW, PF)                                                                   \
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                      \
-    NAME(const float * __restrict__ x, const uint8_t * __restrict__ w, const float * bias, const float * residual, \
+    HRX_SYM(NAME)(const float * __restrict__ x, const uint8_t * __restrict__ w, const float * bias, const float * residual, \
          float * out, HRX_PREFILL_ARGS, uint32_t has_bias, uint32_t has_residual) {                             \
         const PrefillGemmParams p = HRX_PREFILL_PARAMS;                                                        \
         prefill_gemm<FMT, MT, NW, false, false, PF>(x, nullptr, w, nullptr, out, p, has_bias ? bias : nullptr,   \
@@ -1471,13 +1472,13 @@ HRX_PREFILL_MMID(hrx_prefill_mmid_iq3_s_m64_w4, HRX_FMT_IQ3_S, 64, 4, true)
 HRX_PREFILL_MMID_SWIGLU(hrx_prefill_mmid_swiglu_iq3_s_m64_w4, HRX_FMT_IQ3_S, 64, 4, true)
 // IQ2_S: same exports / ABI; the row tile is picked per expert at runtime (iq2s_mmid above)
 extern "C" __global__ void __launch_bounds__(128)
-hrx_prefill_mmid_iq2_s_m64_w4(const float * __restrict__ x, const int32_t * __restrict__ table,
+HRX_SYM(hrx_prefill_mmid_iq2_s_m64_w4)(const float * __restrict__ x, const int32_t * __restrict__ table,
                               const uint8_t * __restrict__ w, float * __restrict__ out, HRX_PREFILL_ARGS) {
     const PrefillGemmParams p = HRX_PREFILL_PARAMS;
     iq2s_mmid<false>(x, table, w, nullptr, out, p);
 }
 extern "C" __global__ void __launch_bounds__(128)
-hrx_prefill_mmid_swiglu_iq2_s_m64_w4(const float * __restrict__ x, const int32_t * __restrict__ table,
+HRX_SYM(hrx_prefill_mmid_swiglu_iq2_s_m64_w4)(const float * __restrict__ x, const int32_t * __restrict__ table,
                                      const uint8_t * __restrict__ w_gate, const uint8_t * __restrict__ w_up,
                                      float * __restrict__ out, HRX_PREFILL_ARGS) {
     const PrefillGemmParams p = HRX_PREFILL_PARAMS;

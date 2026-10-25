@@ -24,6 +24,7 @@
 
 #include "kq_dot.h"
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -382,7 +383,7 @@ __device__ __forceinline__ void fa_gqa(const float * __restrict__ q, const uint1
 
 #define FA_GQA(NAME, G, U)                                                                                          \
     extern "C" __global__ void __launch_bounds__(kThreads)                                                          \
-    NAME(const float * __restrict__ q, const uint16_t * __restrict__ k, const uint16_t * __restrict__ v,            \
+    HRX_SYM(NAME)(const float * __restrict__ q, const uint16_t * __restrict__ k, const uint16_t * __restrict__ v,            \
          const uint16_t * __restrict__ mask, float * out, uint8_t * __restrict__ q8, float * partial_ml,            \
          float * partial_o, uint32_t * counters, uint32_t n_kv, uint32_t Hq, uint32_t Hkv, uint32_t scale_bits,     \
          uint32_t k_row_stride, uint32_t v_row_stride, uint32_t C, uint32_t S) {                                    \

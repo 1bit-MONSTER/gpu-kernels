@@ -3,7 +3,7 @@
 // FA_KERNEL_NAME (the exported symbol). Everything else, including the helper functions, lives in the
 // .hip so it is compiled once.
 extern "C" __global__ void __launch_bounds__(FA_T)
-FA_KERNEL_NAME(const float * __restrict__ q, const uint8_t * __restrict__ k, const uint8_t * __restrict__ v,
+HRX_SYM(FA_KERNEL_NAME)(const float * __restrict__ q, const uint8_t * __restrict__ k, const uint8_t * __restrict__ v,
                   const uint16_t * __restrict__ mask, float * __restrict__ out, uint32_t n_kv, uint32_t n_q,
                   uint32_t Hq, uint32_t Hkv, uint32_t scale_bits, uint32_t q_row_stride, uint32_t q_head_stride, uint32_t k_row_blocks,
                   uint32_t k_head_blocks, uint32_t v_row_blocks, uint32_t v_head_blocks, uint32_t mask_row_stride,

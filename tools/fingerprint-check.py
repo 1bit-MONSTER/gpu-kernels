@@ -3,7 +3,8 @@
 # Proprietary and confidential. Distributed only as compiled binaries under the
 # 1bit Binary License (LICENSE-BINARY).
 
-"""fingerprint-check: verifies the build metadata constants of this tree in built artifacts.
+"""fingerprint-check: verifies the build metadata constants and the opaque kernel names of this tree in built
+artifacts.
 
 Build metadata is a 16-byte constant emitted into .rodata of every shipped artifact so a build can be told
 apart later (kernels/hrx_build_metadata.h for each HIP code object, hrx-build-metadata.h for the add-on
@@ -12,12 +13,22 @@ value could ever be printed by `strings` (as raw bytes or as its hex text).
 
   tools/fingerprint-check.py <artifact>...      # .hsaco / .so / .o; a directory is scanned recursively
 
-Exit 0 when every artifact is clean, 1 when one is missing the value, holds more than one copy, or carries it
-as text. tools/check.sh builds the artifacts and runs this.
+Per code object it also checks the kernel names: the AMDGPU metadata and the symbol table must carry only the
+opaque ids from kernels/hrx_kernel_ids.h, no readable kernel name from kernels/hrx_kernel_names.txt may appear,
+and each code object's id set must equal the manifest rows for its stem (a kernel compiled under a stale id, a
+manifest entry with no kernel, or a kernel moved to another file without its manifest line fails here).
+
+Exit 0 when every artifact is clean, 1 when one is missing the value, holds more than one copy, carries it as
+text, or exposes a readable kernel name. tools/check.sh builds the artifacts and runs this.
 """
 
 import os
+import re
 import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+IDS_HEADER = os.path.join(HERE, "..", "addons", "hip-hrx", "kernels", "hrx_kernel_ids.h")
+NAME_MANIFEST = os.path.join(HERE, "..", "addons", "hip-hrx", "kernels", "hrx_kernel_names.txt")
 
 # Component -> (16-byte value, artifact suffixes). Keep in sync with addons/hip-hrx/hrx-build-metadata.h and
 # addons/hip-hrx/kernels/hrx_build_metadata.h.
@@ -66,6 +77,93 @@ def collect(argv):
         else:
             print(f"FAIL: no such artifact {arg}")
     return out
+
+
+OPAQUE_ID = re.compile(r"^k_[0-9a-f]{12}$")
+
+
+def load_kernel_ids(path=IDS_HEADER):
+    """name -> id from the generated header (the same table the kernels are compiled with)."""
+    ids = {}
+    with open(path) as f:
+        for line in f:
+            m = re.match(r"#define HRX_ID_(\S+) (k_[0-9a-f]{12})$", line.strip())
+            if m:
+                ids[m.group(1)] = m.group(2)
+    return ids
+
+
+def load_kernel_rows(path=NAME_MANIFEST):
+    """[(name, code object stem)] from the manifest (tools/gen-kernel-ids.py owns the format)."""
+    rows = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                parts = line.split()
+                rows.append((parts[0], parts[1] if len(parts) > 1 else None))
+    return rows
+
+
+def metadata_symbols(data: bytes):
+    """The kernel names and symbols in the amdhsa metadata (msgpack: ".name"/".symbol" + a fixstr/str8 value)."""
+    out = []
+    for key in (b"\xa5.name", b"\xa7.symbol"):
+        for m in re.finditer(re.escape(key), data):
+            p = m.end()
+            b = data[p]
+            if 0xA0 <= b <= 0xBF:
+                n, p = b & 0x1F, p + 1
+            elif b == 0xD9:
+                n, p = data[p + 1], p + 2
+            else:
+                continue
+            out.append(data[p:p + n].decode("latin-1"))
+    return out
+
+
+def check_kernel_names(files, ids):
+    """Every code object must expose only opaque ids - exactly the ones the manifest assigns to it - and no
+    readable kernel name may appear anywhere in it (metadata, symbol table, any section)."""
+    rows = load_kernel_rows() if os.path.exists(NAME_MANIFEST) else []
+    names = sorted({n for n, _ in rows}, key=len, reverse=True)
+    failures = 0
+    hsacos = [f for f in files if f.endswith(".hsaco")]
+    seen_ids = set()
+    stems_seen = set()
+    for path in hsacos:
+        stem = os.path.basename(path).split(".")[0]
+        stems_seen.add(stem)
+        with open(path, "rb") as f:
+            data = f.read()
+        for name in names:
+            if name.encode() in data:
+                print(f"FAIL {path}: readable kernel name {name!r} is still in the object")
+                failures += 1
+        here = set()
+        for sym in metadata_symbols(data):
+            base = sym[:-3] if sym.endswith(".kd") else sym
+            if not OPAQUE_ID.match(base):
+                print(f"FAIL {path}: metadata carries the readable symbol {sym!r}")
+                failures += 1
+            else:
+                here.add(base)
+        seen_ids |= here
+        if rows:
+            want = {ids[n] for n, s in rows if s == stem}
+            if here != want:
+                print(f"FAIL {path}: ids {len(here)} vs manifest {len(want)} for {stem}: "
+                      f"missing {sorted(want - here)[:3]}, not in the manifest {sorted(here - want)[:3]}")
+                failures += 1
+    if rows:
+        unbuilt = sorted({s for _, s in rows} - stems_seen)
+        if unbuilt:
+            print(f"FAIL: manifest code objects not among the checked artifacts: {unbuilt[:5]}")
+            failures += 1
+        if failures == 0:
+            print(f"ok   kernels  {len(hsacos)} code objects expose {len(seen_ids)} opaque ids "
+                  f"({len(rows)} manifest rows), each object exactly its manifest ids, no readable kernel name")
+    return failures
 
 
 def main(argv):
@@ -127,6 +225,9 @@ def main(argv):
                     if form in data:
                         print(f"FAIL {path}: the value appears as text")
                         failures += 1
+
+    if any(f.endswith(".hsaco") for f in files):
+        failures += check_kernel_names(files, load_kernel_ids())
 
     print(f"{checked} artifact(s) checked, {failures} failure(s)")
     return 0 if failures == 0 else 1

@@ -17,6 +17,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 #include "zaya_fmt.h"
 
 namespace zaya_qkv {
@@ -500,7 +501,7 @@ __device__ __forceinline__ void qkv_f(const float * __restrict__ hin, const floa
 // cache row; 0: no cache write). Grid (nq + nk + nv1 + nv2) / (RPW * WAVES).
 #define ZAYA_QKV(NAME, RPW, WAVES)                                                                                    \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                        \
-    NAME(const float * h, const float * norm_w, const float * prev, const uint8_t * wq, const uint8_t * wk,         \
+    HRX_SYM(NAME)(const float * h, const float * norm_w, const float * prev, const uint8_t * wq, const uint8_t * wk,         \
          const uint8_t * wv1, const uint8_t * wv2, float * x_out, float * state_out, float * q, float * k, float * v, \
          const int64_t * v_idx, _Float16 * v_cache, uint32_t K, uint32_t nq, uint32_t nk, uint32_t nv1, uint32_t nv2, \
          uint32_t eps_bits, uint32_t v_row) {                                                                       \
@@ -511,7 +512,7 @@ __device__ __forceinline__ void qkv_f(const float * __restrict__ hin, const floa
 // The same projections with Wq, Wk, Wv1, Wv2 in a zaya_fmt.h format (Q8_0 / Q4_0 / IQ4_XS).
 #define ZAYA_QKV_FMT(NAME, F, RPW, WAVES)                                                                             \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                        \
-    NAME(const float * h, const float * norm_w, const float * prev, const uint8_t * wq, const uint8_t * wk,         \
+    HRX_SYM(NAME)(const float * h, const float * norm_w, const float * prev, const uint8_t * wq, const uint8_t * wk,         \
          const uint8_t * wv1, const uint8_t * wv2, float * x_out, float * state_out, float * q, float * k, float * v, \
          const int64_t * v_idx, _Float16 * v_cache, uint32_t K, uint32_t nq, uint32_t nk, uint32_t nv1, uint32_t nv2, \
          uint32_t eps_bits, uint32_t v_row) {                                                                       \

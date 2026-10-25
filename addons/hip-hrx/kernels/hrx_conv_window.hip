@@ -14,6 +14,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace convwin {
 constexpr uint32_t kC       = 64;
@@ -23,7 +24,7 @@ constexpr uint32_t kThreads = 256;
 }  // namespace convwin
 
 extern "C" __global__ void __launch_bounds__(convwin::kThreads)
-hrx_conv_window_silu(const float * __restrict__ state, const float * __restrict__ x, const float * __restrict__ w,
+HRX_SYM(hrx_conv_window_silu)(const float * __restrict__ state, const float * __restrict__ x, const float * __restrict__ w,
                      float * __restrict__ window, float * __restrict__ out, uint32_t channels, uint32_t tokens,
                      uint32_t taps, uint32_t s_c, uint32_t x_t, uint32_t x_c) {
     using namespace convwin;

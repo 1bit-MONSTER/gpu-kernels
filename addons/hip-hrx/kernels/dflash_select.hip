@@ -24,6 +24,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -161,33 +162,33 @@ __device__ __forceinline__ void topk_merge(const uint64_t * __restrict__ scratch
 // x: f32 rows (element strides nb1..nb3, unit column stride), dst: I32 [k, rows] contiguous, scratch: u64 keys
 // (rows * chunks * k; unused when final_pass). k <= 8 / k <= 16.
 extern "C" __global__ void __launch_bounds__(kThreads)
-topk_f32_chunks_k8(const float * __restrict__ x, int32_t * __restrict__ dst, uint64_t * __restrict__ scratch,
+HRX_SYM(topk_f32_chunks_k8)(const float * __restrict__ x, int32_t * __restrict__ dst, uint64_t * __restrict__ scratch,
                    uint32_t ne0, uint32_t ne1, uint32_t ne2, uint32_t nb1, uint32_t nb2, uint32_t nb3, uint32_t k,
                    uint32_t chunk, uint32_t final_pass) {
     topk_chunks<8>(x, dst, scratch, ne0, ne1, ne2, nb1, nb2, nb3, k, chunk, final_pass);
 }
 
 extern "C" __global__ void __launch_bounds__(kThreads)
-topk_f32_chunks_k16(const float * __restrict__ x, int32_t * __restrict__ dst, uint64_t * __restrict__ scratch,
+HRX_SYM(topk_f32_chunks_k16)(const float * __restrict__ x, int32_t * __restrict__ dst, uint64_t * __restrict__ scratch,
                     uint32_t ne0, uint32_t ne1, uint32_t ne2, uint32_t nb1, uint32_t nb2, uint32_t nb3, uint32_t k,
                     uint32_t chunk, uint32_t final_pass) {
     topk_chunks<16>(x, dst, scratch, ne0, ne1, ne2, nb1, nb2, nb3, k, chunk, final_pass);
 }
 
 extern "C" __global__ void __launch_bounds__(kThreads)
-topk_merge_k8(const uint64_t * __restrict__ scratch, int32_t * __restrict__ dst, uint32_t chunks, uint32_t k) {
+HRX_SYM(topk_merge_k8)(const uint64_t * __restrict__ scratch, int32_t * __restrict__ dst, uint32_t chunks, uint32_t k) {
     topk_merge<8>(scratch, dst, chunks, k);
 }
 
 extern "C" __global__ void __launch_bounds__(kThreads)
-topk_merge_k16(const uint64_t * __restrict__ scratch, int32_t * __restrict__ dst, uint32_t chunks, uint32_t k) {
+HRX_SYM(topk_merge_k16)(const uint64_t * __restrict__ scratch, int32_t * __restrict__ dst, uint32_t chunks, uint32_t k) {
     topk_merge<16>(scratch, dst, chunks, k);
 }
 
 // FILL (ggml_compute_forward_fill_f32): every element of a contiguous f32 tensor of n elements = the bits
 // `value` (the op's f32 parameter). One element per thread, grid ceil(n / 256).
 extern "C" __global__ void __launch_bounds__(kThreads)
-fill_f32(float * __restrict__ y, uint32_t n, uint32_t value) {
+HRX_SYM(fill_f32)(float * __restrict__ y, uint32_t n, uint32_t value) {
     const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
     if (i < n) {
         y[i] = __uint_as_float(value);
@@ -199,7 +200,7 @@ fill_f32(float * __restrict__ y, uint32_t n, uint32_t value) {
 // over the destination shape. mode 0 = bit copy (I32 -> I32, F32 -> F32), 1 = I32 -> F32 (the int value
 // converted, as ggml-cpu's i32 -> f32 copy). Grid ceil(n / 256).
 extern "C" __global__ void __launch_bounds__(kThreads)
-copy4_strided(const uint32_t * __restrict__ x, uint32_t * __restrict__ y, uint32_t n, uint32_t sne0,
+HRX_SYM(copy4_strided)(const uint32_t * __restrict__ x, uint32_t * __restrict__ y, uint32_t n, uint32_t sne0,
               uint32_t sne1, uint32_t sne2, uint32_t snb0, uint32_t snb1, uint32_t snb2, uint32_t snb3,
               uint32_t dne0, uint32_t dne1, uint32_t dne2, uint32_t dnb0, uint32_t dnb1, uint32_t dnb2,
               uint32_t dnb3, uint32_t mode) {
@@ -233,7 +234,7 @@ copy4_strided(const uint32_t * __restrict__ x, uint32_t * __restrict__ y, uint32
 // strides inb0..inb2, dst contiguous [ne0, ne10, ne11, ne12]. A row index outside [0, ne01) reads nothing and
 // writes zeros (ggml-cpu asserts instead). Grid (ceil(ne0 / 256), ne10 * ne11 * ne12).
 extern "C" __global__ void __launch_bounds__(kThreads)
-get_rows4(const uint32_t * __restrict__ x, const int32_t * __restrict__ ids, uint32_t * __restrict__ y,
+HRX_SYM(get_rows4)(const uint32_t * __restrict__ x, const int32_t * __restrict__ ids, uint32_t * __restrict__ y,
           uint32_t ne0, uint32_t ne01, uint32_t snb1, uint32_t snb2, uint32_t snb3, uint32_t ne10, uint32_t ne11,
           uint32_t inb0, uint32_t inb1, uint32_t inb2) {
     const uint32_t r   = blockIdx.y;

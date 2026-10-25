@@ -19,6 +19,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 #include "zaya_fmt.h"
 
 namespace zaya_dense {
@@ -288,7 +289,7 @@ __device__ __forceinline__ void norm_gemv(const float * __restrict__ res, const 
 // Parameters: K (multiple of 256, <= 4096), N (multiple of RPW * WAVES), with_rr2.
 #define ZAYA_ATTN_OUT_RES(NAME, RPW, WAVES)                                                                          \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                       \
-    NAME(const float * x, const uint8_t * w, const float * b_hs, const float * s_hs, const float * rr,             \
+    HRX_SYM(NAME)(const float * x, const uint8_t * w, const float * b_hs, const float * s_hs, const float * rr,             \
          const float * b2, const float * s2, float * res, float * rr2, uint32_t K, uint32_t N, uint32_t with_rr2) { \
         zaya_dense::attn_out_res<RPW, WAVES>(x, w, b_hs, s_hs, rr, b2, s2, res, rr2, K, N, with_rr2);             \
     }
@@ -297,7 +298,7 @@ __device__ __forceinline__ void norm_gemv(const float * __restrict__ res, const 
 // Parameters: K (multiple of 128 * WAVES / ROWS, <= 4096), N, eps (f32 bits). Grid ceil(N / ROWS).
 #define ZAYA_NORM_GEMV(NAME, WAVES, ROWS)                                                                            \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                       \
-    NAME(const float * res, const float * norm_w, const float * w, const float * bias, float * h, uint8_t * h_q8,  \
+    HRX_SYM(NAME)(const float * res, const float * norm_w, const float * w, const float * bias, float * h, uint8_t * h_q8,  \
          float * down, uint32_t K, uint32_t N, uint32_t eps_bits) {                                                \
         zaya_dense::norm_gemv<WAVES, ROWS>(res, norm_w, w, bias, h, h_q8, down, K, N, eps_bits);                  \
     }
@@ -305,7 +306,7 @@ __device__ __forceinline__ void norm_gemv(const float * __restrict__ res, const 
 // The attention output projection with Wo in a zaya_fmt.h format (Q8_0 / Q4_0 / IQ4_XS).
 #define ZAYA_ATTN_OUT_RES_FMT(NAME, F, RPW, WAVES)                                                                   \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                       \
-    NAME(const float * x, const uint8_t * w, const float * b_hs, const float * s_hs, const float * rr,             \
+    HRX_SYM(NAME)(const float * x, const uint8_t * w, const float * b_hs, const float * s_hs, const float * rr,             \
          const float * b2, const float * s2, float * res, float * rr2, uint32_t K, uint32_t N, uint32_t with_rr2) { \
         zaya_dense::attn_out_res_f<F, RPW, WAVES>(x, w, b_hs, s_hs, rr, b2, s2, res, rr2, K, N, with_rr2);        \
     }

@@ -15,6 +15,7 @@
 
 #include "kq_dot.h"
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -107,7 +108,7 @@ __device__ __forceinline__ void gemv_add_norm(const uint8_t * __restrict__ act, 
 // Parameters: K (multiple of 256), N (multiple of ROWS and of 128), fmt (0 Q4_K, 1 Q6_K), rms eps
 // (f32 bit pattern). Grid: N / (WAVES RPW) workgroups of 32 WAVES threads.
 #define GEMV_ADD_NORM(NAME, WAVES, RPW, U)                                                                      \
-    extern "C" __global__ void __launch_bounds__(32 * WAVES) NAME(                                              \
+    extern "C" __global__ void __launch_bounds__(32 * WAVES) HRX_SYM(NAME)(                                              \
         const uint8_t * __restrict__ act, const uint8_t * __restrict__ w, const float * residual, float * y,    \
         const float * __restrict__ norm_w, float * normed, uint8_t * __restrict__ q8, uint32_t * counter,       \
         uint32_t K, uint32_t N, uint32_t fmt, uint32_t eps_bits) {                                              \

@@ -10,6 +10,7 @@
 // hole; report whether each output is bitwise identical to the first (independent of KV-cell
 // placement and of what masked cells hold).
 #include <hip/hip_runtime.h>
+#include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
 
 #include <algorithm>
 #include <cmath>
@@ -31,7 +32,7 @@ int main(int argc, char ** argv) {
     for (auto & x : k) x = (_Float16) nd(rng); for (auto & x : v) x = (_Float16) nd(rng);
     for (uint32_t t = 0; t < CAP; ++t) mask[t] = (_Float16) (t < n - n / 3 || t + 7 > n ? 0.0f : -INFINITY);  // a masked hole
     const float scale = 0.125f; uint32_t sb; memcpy(&sb, &scale, 4);
-    hipModule_t m; hipFunction_t f; CHECK(hipModuleLoad(&m, argv[1])); CHECK(hipModuleGetFunction(&f, m, "gptoss_attn_sink_decode_d64"));
+    hipModule_t m; hipFunction_t f; CHECK(hipModuleLoad(&m, argv[1])); CHECK(hipModuleGetFunction(&f, m, ::ggml::hrx::addon_kernel_id("gptoss_attn_sink_decode_d64")));
     float *dq, *ds, *dout, *dpart; _Float16 *dk, *dv, *dm; uint32_t * dc; int64_t * danc; int64_t anc = n - 1;
     CHECK(hipMalloc(&dq, q.size() * 4)); CHECK(hipMemcpy(dq, q.data(), q.size() * 4, hipMemcpyHostToDevice));
     CHECK(hipMalloc(&ds, H * 4)); CHECK(hipMemcpy(ds, sinks.data(), H * 4, hipMemcpyHostToDevice));

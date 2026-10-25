@@ -8,10 +8,14 @@
 
 #include "ggml-impl.h"
 #include "hip/hip-code-objects.h"
+#include "kernels/hrx_kernel_ids.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <set>
 #include <utility>
 
 #ifndef GGML_HRX_HIP_ADDON_TARGETS
@@ -307,7 +311,78 @@ void check_one(const RecordedKernel & kernel, const char * target, std::vector<s
     }
 }
 
+// The kernel names of one embedded code object's AMDGPU metadata (.name, and .symbol without ".kd").
+std::string code_object_kernel_names(const char * stem, const char * target, std::set<std::string> & names) {
+    size_t       size = 0;
+    const void * data = hip_code_object_data(stem, target, &size);
+    if (data == nullptr) {
+        return "no embedded code object";
+    }
+    Msg               metadata;
+    const std::string error = read_amdgpu_metadata(static_cast<const uint8_t *>(data), size, metadata);
+    if (!error.empty()) {
+        return error;
+    }
+    const Msg * kernels = map_get(metadata, "amdhsa.kernels");
+    if (kernels != nullptr && kernels->kind == Msg::Array) {
+        for (const Msg & k : kernels->items) {
+            const Msg * name   = map_get(k, ".name");
+            const Msg * symbol = map_get(k, ".symbol");
+            if (name != nullptr && name->kind == Msg::Str) {
+                names.insert(name->s);
+            }
+            if (symbol != nullptr && symbol->kind == Msg::Str && symbol->s.size() > 3 &&
+                symbol->s.compare(symbol->s.size() - 3, 3, ".kd") == 0) {
+                names.insert(symbol->s.substr(0, symbol->s.size() - 3));
+            }
+        }
+    }
+    return {};
+}
+
 }  // namespace
+
+std::vector<std::string> hip_kernel_id_mismatches() {
+    // kernels/hrx_kernel_ids.h: the id of every manifest row (kernels/hrx_kernel_names.txt) - what
+    // addon_kernel_id() returns for that kernel's readable name - must be a kernel of its own code object, for
+    // every target the build embeds. A row whose code object is not embedded at all is skipped: the dispatcher
+    // never registers its kernels (the matchers test hip_code_object_embedded first).
+    std::vector<std::string>                                             errors;
+    const std::vector<std::string>                                       list = targets();
+    std::map<std::pair<std::string, std::string>, std::set<std::string>> cache;
+    for (size_t i = 0; i < detail::kKernelIdCount; ++i) {
+        const detail::KernelId & row = detail::kKernelIds[i];
+        if (i > 0 && detail::kKernelIds[i - 1].key > row.key) {
+            errors.push_back(std::string("kernel id table not sorted at ") + row.id);
+        }
+        if (!hip_code_object_embedded(row.code_object)) {
+            continue;
+        }
+        std::vector<std::string> wanted = list;
+        if (wanted.empty()) {
+            wanted.emplace_back();
+        }
+        for (const std::string & target : wanted) {
+            const auto key = std::make_pair(std::string(row.code_object), target);
+            auto       it  = cache.find(key);
+            if (it == cache.end()) {
+                std::set<std::string> names;
+                const std::string     error =
+                    code_object_kernel_names(row.code_object, target.empty() ? nullptr : target.c_str(), names);
+                if (!error.empty()) {
+                    errors.push_back(std::string("code object ") + row.code_object + " (" +
+                                     (target.empty() ? "any target" : target) + "): " + error);
+                }
+                it = cache.emplace(key, std::move(names)).first;
+            }
+            if (it->second.count(row.id) == 0) {
+                errors.push_back(std::string("kernel id ") + row.id + " (" + row.code_object + ", " +
+                                 (target.empty() ? "any target" : target) + "): not in the code object");
+            }
+        }
+    }
+    return errors;
+}
 
 void register_checked_hip_kernel(const HipKernel & kernel) {
     {
@@ -351,8 +426,20 @@ void check_hip_kernel_abis() {
             std::lock_guard<std::mutex> lock(g_mutex);
             count = g_recorded.size();
         }
+        const auto                     t0        = std::chrono::steady_clock::now();
+        const std::vector<std::string> id_errors = hip_kernel_id_mismatches();
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        if (!id_errors.empty()) {
+            for (const std::string & error : id_errors) {
+                GGML_LOG_ERROR("ggml_hrx: HIP add-on kernel id: %s\n", error.c_str());
+            }
+            GGML_ABORT("ggml_hrx: %zu HIP add-on kernel name(s) do not resolve to a symbol of their code object "
+                       "(see above): kernels/hrx_kernel_ids.h and the embedded code objects disagree",
+                       id_errors.size());
+        }
         if (errors.empty()) {
-            GGML_LOG_INFO("ggml_hrx: HIP add-on ABI check: %zu kernels match their code objects\n", count);
+            GGML_LOG_INFO("ggml_hrx: HIP add-on ABI check: %zu kernels match their code objects; "
+                          "%zu kernel ids resolve (%.0f us)\n", count, detail::kKernelIdCount, us);
             return;
         }
         for (const std::string & error : errors) {

@@ -12,13 +12,14 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace moe_combine {
 constexpr uint32_t kThreads = 256;
 }
 
 extern "C" __global__ void __launch_bounds__(moe_combine::kThreads)
-hrx_moe_weighted_sum(const float * __restrict__ y, const float * __restrict__ w, float * __restrict__ out,
+HRX_SYM(hrx_moe_weighted_sum)(const float * __restrict__ y, const float * __restrict__ w, float * __restrict__ out,
                      uint32_t n, uint32_t routes, uint32_t y_s1, uint32_t y_s2, uint32_t w_s1, uint32_t w_s2,
                      uint32_t out_s1) {
     const uint32_t i = blockIdx.x * moe_combine::kThreads + threadIdx.x;
@@ -36,7 +37,7 @@ hrx_moe_weighted_sum(const float * __restrict__ y, const float * __restrict__ w,
 }
 
 extern "C" __global__ void __launch_bounds__(moe_combine::kThreads)
-hrx_shexp_gate_add(const float * __restrict__ moe, const float * __restrict__ shexp, const float * __restrict__ g,
+HRX_SYM(hrx_shexp_gate_add)(const float * __restrict__ moe, const float * __restrict__ shexp, const float * __restrict__ g,
                    float * __restrict__ out, uint32_t n, uint32_t moe_s1, uint32_t shexp_s1, uint32_t g_s1,
                    uint32_t out_s1) {
     const uint32_t i = blockIdx.x * moe_combine::kThreads + threadIdx.x;

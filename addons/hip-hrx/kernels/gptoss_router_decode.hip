@@ -19,6 +19,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace gptoss_router {
 
@@ -62,7 +63,7 @@ __device__ __forceinline__ void load_row(const float * __restrict__ router_w, ui
 }  // namespace gptoss_router
 
 extern "C" __global__ void __launch_bounds__(gptoss_router::kThreads)
-gptoss_router_f32(const float * __restrict__ a, const float * __restrict__ b, const float * __restrict__ norm_w,
+HRX_SYM(gptoss_router_f32)(const float * __restrict__ a, const float * __restrict__ b, const float * __restrict__ norm_w,
                   const float * __restrict__ router_w, const float * __restrict__ router_b, float * __restrict__ sum,
                   float * __restrict__ xn, int32_t * __restrict__ order, float * __restrict__ weights, uint32_t k,
                   uint32_t experts, uint32_t used, uint32_t flags, uint32_t eps_bits) {

@@ -15,6 +15,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -30,7 +31,7 @@ __device__ inline float as_f(uint32_t bits) {
 //   logits f32 [n_expert]; order i32 [n_expert]; weights f32 [n_used]
 // clamp_lo / clamp_hi / scale / scale_bias are f32 bit patterns.
 extern "C" __global__ void __launch_bounds__(256)
-glm_moe_router_f32(const float * __restrict__ x, const float * __restrict__ w_r, const float * __restrict__ bias,
+HRX_SYM(glm_moe_router_f32)(const float * __restrict__ x, const float * __restrict__ w_r, const float * __restrict__ bias,
                    uint32_t * __restrict__ counter, float * __restrict__ logits, int32_t * __restrict__ order,
                    float * __restrict__ weights, uint32_t k, uint32_t n_expert, uint32_t n_used, uint32_t clamp_lo,
                    uint32_t clamp_hi, uint32_t scale_bits, uint32_t scale_bias_bits) {
@@ -194,7 +195,7 @@ __device__ inline void norm_q8_rows(const float * src, const float * __restrict_
 //   residual f32 [n_embd]; out f32 [n_embd]
 // flags bit 0: multiply experts by route_w; bit 1: add residual; bit 2: see the end of the kernel.
 extern "C" __global__ void __launch_bounds__(256)
-glm_moe_tail_q6_k(const float * __restrict__ experts, const float * __restrict__ route_w,
+HRX_SYM(glm_moe_tail_q6_k)(const float * __restrict__ experts, const float * __restrict__ route_w,
                   const float * __restrict__ act, const uint8_t * __restrict__ w_d,
                   const float * __restrict__ residual, float * __restrict__ out, const float * __restrict__ w_norm,
                   uint32_t * __restrict__ counter, float * __restrict__ y, uint8_t * __restrict__ y_q8, uint32_t n_embd,
@@ -292,7 +293,7 @@ glm_moe_tail_q6_k(const float * __restrict__ experts, const float * __restrict__
 // rounding of the unfused graph). Grid ceil(n / 256), one row per thread. flags bit 0: residual;
 // bit 2: the last workgroup also writes y = rmsnorm(out) * w_norm and its block_q8_1_x4 copy.
 extern "C" __global__ void __launch_bounds__(256)
-glm_moe_sum_f32(const float * __restrict__ experts, const float * __restrict__ route_w,
+HRX_SYM(glm_moe_sum_f32)(const float * __restrict__ experts, const float * __restrict__ route_w,
                 const float * __restrict__ shared, const float * __restrict__ residual, float * __restrict__ out,
                 const float * __restrict__ w_norm, uint32_t * __restrict__ counter, float * __restrict__ y,
                 uint8_t * __restrict__ y_q8, uint32_t n_embd, uint32_t n_used, uint32_t flags, uint32_t eps_bits) {

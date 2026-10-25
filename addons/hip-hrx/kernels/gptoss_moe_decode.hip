@@ -24,6 +24,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace gptoss_moe {
 
@@ -321,7 +322,7 @@ __device__ __forceinline__ void down_sum(const uint8_t * __restrict__ w, const f
 
 #define GPTOSS_MOE_ENTRIES(K)                                                                                       \
     extern "C" __global__ void __launch_bounds__(128)                                                               \
-        gptoss_moe_gate_up_oai_mxfp4_k##K(const uint8_t * gate_w, const uint8_t * up_w, const float * gate_b,       \
+        HRX_SYM(gptoss_moe_gate_up_oai_mxfp4_k##K)(const uint8_t * gate_w, const uint8_t * up_w, const float * gate_b,       \
                                           const float * up_b, const float * x, const int32_t * ids, float * dst,    \
                                           uint32_t n, uint32_t expert_count, uint32_t chunks_per_group,             \
                                           uint32_t alpha_bits, uint32_t limit_bits) {                               \
@@ -329,7 +330,7 @@ __device__ __forceinline__ void down_sum(const uint8_t * __restrict__ w, const f
                                    __builtin_bit_cast(float, alpha_bits), __builtin_bit_cast(float, limit_bits));   \
     }                                                                                                               \
     extern "C" __global__ void __launch_bounds__(128)                                                               \
-        gptoss_moe_down_sum_mxfp4_k##K(const uint8_t * w, const float * bias, const float * h, const int32_t * ids, \
+        HRX_SYM(gptoss_moe_down_sum_mxfp4_k##K)(const uint8_t * w, const float * bias, const float * h, const int32_t * ids, \
                                        const float * weights, const float * residual, float * dst, uint32_t n,      \
                                        uint32_t expert_count, uint32_t route_count, uint32_t chunks_per_group,      \
                                        uint32_t flags) {                                                            \

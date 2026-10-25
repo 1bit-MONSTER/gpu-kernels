@@ -34,6 +34,10 @@ CATALOG_INC=$(find "${CATALOG_DIR:-$FORK}" -maxdepth 4 -name kernel-corpus-catal
 
 mkdir -p "$OUT/kernels" "$OUT/addon"
 
+echo "== kernel ids (manifest -> header + this build's map)"
+python3 "$HERE/gen-kernel-ids.py" --check || exit 1
+python3 "$HERE/gen-kernel-ids.py" --map "$OUT/KERNEL-IDS.map" >/dev/null || exit 1
+
 echo "== code objects ($TARGET, $(ls "$ADDON"/kernels/*.hip | wc -l) files)"
 ls "$ADDON"/kernels/*.hip | xargs -P "$JOBS" -I{} sh -c '
   f={}; n=$(basename "$f" .hip)

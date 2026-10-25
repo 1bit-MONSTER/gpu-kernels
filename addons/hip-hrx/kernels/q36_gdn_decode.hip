@@ -20,6 +20,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -42,7 +43,7 @@ __device__ inline float dot4(const float4 a, const float4 b) {
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(256)
-q36_gdn_decode_f32(const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
+HRX_SYM(q36_gdn_decode_f32)(const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
                    const float * __restrict__ alpha, const float * __restrict__ dt_bias,
                    const float * __restrict__ ssm_a, const float * __restrict__ beta_raw,
                    const float * __restrict__ state_in, float * __restrict__ state_out,

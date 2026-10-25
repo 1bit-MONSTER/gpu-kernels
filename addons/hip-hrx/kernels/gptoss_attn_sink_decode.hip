@@ -22,6 +22,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace gptoss_fa {
 
@@ -54,7 +55,7 @@ __device__ __forceinline__ float half_sum(float v) {
 }  // namespace gptoss_fa
 
 extern "C" __global__ void __launch_bounds__(gptoss_fa::kThreads)
-gptoss_attn_sink_decode_d64(const float * __restrict__ q, const _Float16 * __restrict__ k,
+HRX_SYM(gptoss_attn_sink_decode_d64)(const float * __restrict__ q, const _Float16 * __restrict__ k,
                             const _Float16 * __restrict__ v, const _Float16 * __restrict__ mask,
                             const float * __restrict__ sinks, float * __restrict__ out, float * __restrict__ partial,
                             uint32_t * __restrict__ counter, const int64_t * __restrict__ anchor,

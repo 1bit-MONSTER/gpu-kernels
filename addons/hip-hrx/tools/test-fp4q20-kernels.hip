@@ -29,6 +29,9 @@
 #include "kqt_geometry.h"
 #include "nvfp4_decode.h"
 #include "q2_0_decode.h"
+// The kernels are compiled under opaque ids (kernels/hrx_kernel_ids.h): the aliases map the readable names used
+// below onto them.
+#include "hrx_kernel_aliases.h"
 
 #include <hip/hip_runtime.h>
 

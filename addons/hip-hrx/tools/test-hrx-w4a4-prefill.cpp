@@ -36,6 +36,7 @@
 // with IREE_HAL_AMDGPU_LIBHSA_PATH pointing at the TheRock libhsa-runtime64.so.1.
 
 #include "ggml.h"
+#include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
 #include "hrx_runtime.h"
 
 #include <algorithm>
@@ -196,7 +197,7 @@ int main(int argc, char ** argv) {
         hrx_executable_t exe = nullptr;
         CHECK(hrx_executable_load_file(dev, co_path, "amdgpu", arch, &exe));
         uint32_t ord = 0;
-        CHECK(hrx_executable_lookup_export_by_name(exe, "hrx_w4a4_quantize_qs", &ord));
+        CHECK(hrx_executable_lookup_export_by_name(exe, ::ggml::hrx::addon_kernel_id("hrx_w4a4_quantize_qs"), &ord));
         Buffers b;
         CHECK(hrx_stream_create(dev, 0, &b.st));
         hrx_buffer_t bx  = b.alloc(x.size() * 4);
@@ -443,7 +444,7 @@ int main(int argc, char ** argv) {
         snprintf(kname, sizeof(kname), "hrx_prefill_w4a4_mm_q4_0_m%u_w%u", MT, NW);
     }
     uint32_t ord = 0;
-    CHECK(hrx_executable_lookup_export_by_name(exe, kname, &ord));
+    CHECK(hrx_executable_lookup_export_by_name(exe, ::ggml::hrx::addon_kernel_id(kname), &ord));
 
     hrx_dispatch_config_t cfg = { { (N + COLS - 1) / COLS, mmid ? E : 1u, mmid ? 1u : (T + MT - 1) / MT },
                                   { 32 * NW, 1, 1 }, 32 };

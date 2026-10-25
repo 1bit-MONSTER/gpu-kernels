@@ -16,6 +16,7 @@
 // all; the reference is O(T N K) on the CPU). Exit 0 when every token count matches.
 
 #include "ggml.h"
+#include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
 #include "gguf.h"
 #include "hrx_runtime.h"
 
@@ -189,7 +190,7 @@ int main(int argc, char ** argv) {
     snprintf(kname, sizeof(kname), "hrx_dp_%s_%s%s_m%u_w%u_f%u", swiglu ? "swiglu" : "mm", fmt, r64 ? "_r64" : "", MT, NW, NFW);
     if (getenv("KERNEL")) snprintf(kname, sizeof(kname), "%s", getenv("KERNEL"));
     uint32_t ord = 0;
-    CHECK(hrx_executable_lookup_export_by_name(exe, kname, &ord));
+    CHECK(hrx_executable_lookup_export_by_name(exe, ::ggml::hrx::addon_kernel_id(kname), &ord));
     hrx_stream_t st = nullptr;
     CHECK(hrx_stream_create(dev, 0, &st));
     auto alloc = [&](size_t bytes) {

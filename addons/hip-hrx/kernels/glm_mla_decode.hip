@@ -21,6 +21,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 typedef _Float16 half16 __attribute__((ext_vector_type(16)));
 typedef float    float8 __attribute__((ext_vector_type(8)));
@@ -121,7 +122,7 @@ __device__ inline void rope_pair(float x0, float x1, float pos, float freq, floa
 //   qcur    f32 [heads][576] out; cache f16 [cache_rows][576] (row row_index written)
 // flags bit 0: NEOX rope (pairs i, i + 32), else NORMAL (pairs 2i, 2i + 1)
 extern "C" __global__ void __launch_bounds__(256)
-glm_mla_prep_f32(const float * __restrict__ q, const float * __restrict__ kv, const uint32_t * __restrict__ w_kb,
+HRX_SYM(glm_mla_prep_f32)(const float * __restrict__ q, const float * __restrict__ kv, const uint32_t * __restrict__ w_kb,
                  const float * __restrict__ kv_norm, const int32_t * __restrict__ positions,
                  const float * __restrict__ freq, const int64_t * __restrict__ row_index, float * __restrict__ qcur,
                  _Float16 * __restrict__ cache, uint32_t heads, uint32_t q_head_stride, uint32_t eps_bits,
@@ -233,7 +234,7 @@ __device__ inline half16 load_half16(const _Float16 * p) {
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(256)
-glm_mla_attn_partial_f32(const float * __restrict__ qcur, const _Float16 * __restrict__ key,
+HRX_SYM(glm_mla_attn_partial_f32)(const float * __restrict__ qcur, const _Float16 * __restrict__ key,
                          const _Float16 * __restrict__ mask, float * __restrict__ part_o,
                          float * __restrict__ part_ml, uint32_t heads, uint32_t key_count, uint32_t key_stride,
                          uint32_t tiles_per_chunk, uint32_t scale_bits) {
@@ -455,7 +456,7 @@ glm_mla_attn_partial_f32(const float * __restrict__ qcur, const _Float16 * __res
 // glm_mla_vb_combine_f32. Grid: heads * (256 / 32) workgroups with W_vb (flags bit 0), else heads.
 //   out f32: with W_vb, out[h * 256 + r] = W_vb[h][r] . o_h; without, out[h * 512 + d] = o_h[d]
 extern "C" __global__ void __launch_bounds__(256)
-glm_mla_vb_combine_f32(const float * __restrict__ part_o, const float * __restrict__ part_ml,
+HRX_SYM(glm_mla_vb_combine_f32)(const float * __restrict__ part_o, const float * __restrict__ part_ml,
                        const uint32_t * __restrict__ w_vb, float * __restrict__ out, uint32_t heads,
                        uint32_t chunk_count, uint32_t flags) {
     constexpr uint32_t kRowsPerGroup = 32;
@@ -650,7 +651,7 @@ __device__ inline float q8_pair_dot_q8(const uint32_t (&w)[kPairWords], uint32_t
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(256)
-glm_mla_qkv_a_q8(const uint8_t * __restrict__ act_q8, const uint8_t * __restrict__ w_qa,
+HRX_SYM(glm_mla_qkv_a_q8)(const uint8_t * __restrict__ act_q8, const uint8_t * __restrict__ w_qa,
                  const uint32_t * __restrict__ w_kva, const float * __restrict__ w_qn, uint32_t * __restrict__ counter,
                  float * __restrict__ qa, float * __restrict__ kva, float * __restrict__ qn,
                  uint8_t * __restrict__ qn_q8, uint32_t qa_rows, uint32_t kv_rows, uint32_t qa_groups,

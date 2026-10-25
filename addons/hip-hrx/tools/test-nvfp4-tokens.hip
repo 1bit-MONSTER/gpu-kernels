@@ -16,6 +16,9 @@
 // 128 int8 per group, exactly the layout ggml-hrx's quantize_q8_1_x4 writes.
 
 #include "kqt_geometry.h"
+// The kernels are compiled under opaque ids (kernels/hrx_kernel_ids.h): the aliases map the readable names used
+// below onto them.
+#include "hrx_kernel_aliases.h"
 
 #include <hip/hip_runtime.h>
 

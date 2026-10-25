@@ -14,6 +14,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace gptoss_rope {
 constexpr uint32_t kD     = 64;
@@ -21,7 +22,7 @@ constexpr uint32_t kPairs = kD / 2;
 }  // namespace gptoss_rope
 
 extern "C" __global__ void __launch_bounds__(256)
-gptoss_rope_kv_decode_d64(const int32_t * __restrict__ pos, const int64_t * __restrict__ k_idx,
+HRX_SYM(gptoss_rope_kv_decode_d64)(const int32_t * __restrict__ pos, const int64_t * __restrict__ k_idx,
                           const int64_t * __restrict__ v_idx, const float * __restrict__ q, const float * __restrict__ k,
                           const float * __restrict__ v, float * __restrict__ q_out, _Float16 * __restrict__ k_cache,
                           _Float16 * __restrict__ v_cache, uint32_t hq, uint32_t hkv, uint32_t k_row_stride,

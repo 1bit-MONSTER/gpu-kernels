@@ -11,6 +11,7 @@
 
 #include "../kernels/glm_mla_decode.hip"
 #include "../kernels/glm_norm_q8.hip"
+#include "../kernels/hrx_kernel_aliases.h"  // readable kernel names -> the ids they are compiled under
 
 #include <algorithm>
 #include <cmath>

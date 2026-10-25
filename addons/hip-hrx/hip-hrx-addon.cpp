@@ -64,3 +64,9 @@ void ggml_hrx_hip_addon_register(DispatchRegistryBuilder & registry) {
 }
 
 }  // namespace ggml::hrx
+
+// The fork looks a few add-on kernels up by name in the embedded code objects itself (hip/hip-code-objects.h,
+// weak ggml_hrx_hip_addon_kernel_symbol); the code objects carry opaque ids, so it asks here.
+extern "C" const char * ggml_hrx_hip_addon_kernel_symbol(const char * name) {
+    return name != nullptr ? ::ggml::hrx::addon_kernel_id(name) : name;
+}

@@ -25,6 +25,7 @@
 
 #include "kq_dot.h"
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -185,7 +186,7 @@ __device__ __forceinline__ void qkv_rope_decode(
 // rms eps, rope theta_scale, rope freq_scale (f32 bit patterns), k/v cache row and head strides in
 // elements, flags. Grid: 128 (Hq + 2 Hkv) / (WAVES RPW) workgroups of 32 WAVES threads.
 #define QKV_ROPE_DECODE(NAME, WAVES, RPW, U)                                                                     \
-    extern "C" __global__ void __launch_bounds__(32 * WAVES) NAME(                                               \
+    extern "C" __global__ void __launch_bounds__(32 * WAVES) HRX_SYM(NAME)(                                               \
         const uint8_t * __restrict__ act, const uint8_t * __restrict__ wq, const uint8_t * __restrict__ wk,      \
         const uint8_t * __restrict__ wv, const float * __restrict__ q_norm, const float * __restrict__ k_norm,   \
         const int32_t * __restrict__ positions, const int32_t * __restrict__ k_index,                            \

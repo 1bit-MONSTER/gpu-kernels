@@ -12,6 +12,7 @@
 // trip of x (same activation quantization as the kernel; checks layout) and (b) times f32 x.
 // Timing: every launch takes a different random expert set, so the weights stream from DRAM.
 #include <hip/hip_runtime.h>
+#include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
 
 #include <algorithm>
 #include <cmath>
@@ -64,7 +65,7 @@ int main(int argc, char ** argv) {
 
     hipModule_t mod; hipFunction_t fn;
     CHECK(hipModuleLoad(&mod, co.c_str()));
-    CHECK(hipModuleGetFunction(&fn, mod, kname.c_str()));
+    CHECK(hipModuleGetFunction(&fn, mod, ::ggml::hrx::addon_kernel_id(kname.c_str())));
 
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.0f, 1.0f);

@@ -33,6 +33,10 @@ void register_checked_hip_kernel(const HipKernel & kernel);
 // One line per mismatch between a recorded registration and its code object(s); empty when all match.
 std::vector<std::string> hip_kernel_abi_mismatches();
 
+// One line per kernels/hrx_kernel_ids.h row whose id is missing from its embedded code object (any embedded
+// target); empty when every manifest name resolves. check_hip_kernel_abis runs it first.
+std::vector<std::string> hip_kernel_id_mismatches();
+
 // Logs every mismatch and aborts if there is one. Checks once per process; later calls return at once.
 void check_hip_kernel_abis();
 

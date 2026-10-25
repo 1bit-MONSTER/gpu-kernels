@@ -25,6 +25,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -43,7 +44,7 @@ typedef float    float8 __attribute__((ext_vector_type(8)));
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(256)
-zaya_cca_prefill_qk_f32(const float * __restrict__ qraw,       // [T*S rows] x q_stride, 128*n_head used
+HRX_SYM(zaya_cca_prefill_qk_f32)(const float * __restrict__ qraw,       // [T*S rows] x q_stride, 128*n_head used
                         const float * __restrict__ kraw,       // [T*S rows] x k_stride, 128*n_head_kv used
                         const float * __restrict__ state,      // [S][n_qk][2]
                         const float * __restrict__ w_dw,       // [n_qk][2]

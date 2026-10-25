@@ -11,6 +11,7 @@
 // round trip of the activation (the kernel's activation quantization) in double, then ADD_ID,
 // SWIGLU_OAI, weighting and the route sum in ggml order; also reported against f32 activations.
 #include <hip/hip_runtime.h>
+#include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
 
 #include <algorithm>
 #include <cmath>
@@ -88,8 +89,8 @@ int main(int argc, char ** argv) {
     hipModule_t mod; hipFunction_t f_gu, f_dn;
     CHECK(hipModuleLoad(&mod, co.c_str()));
     const std::string sfx = "_k" + std::to_string(k);
-    CHECK(hipModuleGetFunction(&f_gu, mod, ("gptoss_moe_gate_up_oai_mxfp4" + sfx).c_str()));
-    CHECK(hipModuleGetFunction(&f_dn, mod, ("gptoss_moe_down_sum_mxfp4" + sfx).c_str()));
+    CHECK(hipModuleGetFunction(&f_gu, mod, ::ggml::hrx::addon_kernel_id(("gptoss_moe_gate_up_oai_mxfp4" + sfx).c_str())));
+    CHECK(hipModuleGetFunction(&f_dn, mod, ::ggml::hrx::addon_kernel_id(("gptoss_moe_down_sum_mxfp4" + sfx).c_str())));
 
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.0f, 1.0f);

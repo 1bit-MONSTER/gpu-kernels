@@ -20,6 +20,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -44,7 +45,7 @@ __device__ inline float q8_half_block_dot(const uint8_t * block, uint32_t half, 
 
 // flags bit 0: E is unweighted (multiply by w); bit 1: add the residual R.
 extern "C" __global__ void __launch_bounds__(256)
-q36_moe_tail_q8_0_f32(const float * __restrict__ experts, const float * __restrict__ weights,
+HRX_SYM(q36_moe_tail_q8_0_f32)(const float * __restrict__ experts, const float * __restrict__ weights,
                       const float * __restrict__ shared_act, const uint8_t * __restrict__ shared_down,
                       const float * __restrict__ shared_gate, const float * __restrict__ residual,
                       float * __restrict__ out, uint32_t n_embd, uint32_t n_used, uint32_t k_shared,
