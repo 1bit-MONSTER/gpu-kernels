@@ -33,6 +33,7 @@ void register_hip_generic_dispatches(DispatchRegistryBuilder & registry);
 void register_hip_zaya_cca_prefill_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_qkv_rope_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_gemv_add_norm_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_gemv_wide_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_fa_decode_d256_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_fa_prompt_f16_dispatch(DispatchRegistryBuilder & registry);

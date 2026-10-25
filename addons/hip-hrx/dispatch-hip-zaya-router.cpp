@@ -18,6 +18,9 @@
 // Every covered node's output is consumed only inside the match, except v, the route view,
 // weight and keep. It also takes the next layer's EDA, MUL(v, scale), when that is still free.
 // GGML_HRX_DISABLE_DISPATCH=hip.zaya_router turns it off.
+//
+// Weights: Q4_K, and since 2026-10-24 Q8_0 / Q4_0 / IQ4_XS (kernels/zaya_fmt.h; ZAYA1-8B Q8_0, Q4_0 and IQ4_XS
+// files): before that those files ran their one-token layers on ~47 generic dispatches per layer instead of ~9.
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "graph/graph-matcher.h"
@@ -39,7 +42,8 @@
 namespace ggml::hrx {
 namespace {
 
-constexpr const char * kRouterKernel = "zaya_router_decode_q4k";
+constexpr const char * kRouterKernels[] = { "zaya_router_decode_q4k", "zaya_router_decode_q80", "zaya_router_decode_q40",
+                                            "zaya_router_decode_iq4xs" };  // zaya_weight_index order
 constexpr int64_t      kDim          = 256;
 
 bool trace_enabled() {
@@ -112,7 +116,7 @@ bool is_f32_vec(const Value * v, int64_t n) {
 }
 
 bool is_q4k_matrix(const Value * w, int64_t k, int64_t n) {
-    return w != nullptr && w->type == GGML_TYPE_Q4_K && w->contiguous && w->ne[0] == k && w->ne[1] == n &&
+    return w != nullptr && zaya_weight_index(w->type) >= 0 && w->contiguous && w->ne[0] == k && w->ne[1] == n &&
            w->ne[2] == 1 && w->ne[3] == 1;
 }
 
@@ -230,6 +234,9 @@ bool router_walk(const DispatchMatchContext & context, const GraphNode * root, D
     const int64_t experts = slots - 1;
     if (!is_q4k_matrix(w4, kDim, slots) || experts < 2 || slots > 32 || !is_f32_vec(w.value(mm4->output), slots)) {
         return decline("mlp4 shape");
+    }
+    if (l0.weight->type != w4->type || l2.weight->type != w4->type) {
+        return decline("mixed weight formats");
     }
     const GraphNode * sm = w.next(mm4->output, GGML_OP_SOFT_MAX);
     const SoftMaxParams * smp = sm != nullptr ? op_params_as<SoftMaxParams>(sm->params) : nullptr;
@@ -410,6 +417,7 @@ bool router_walk(const DispatchMatchContext & context, const GraphNode * root, D
     parts.has_eda      = v_out != nullptr ? 1 : 0;
     parts.has_next     = eda_next != nullptr ? 1 : 0;
     parts.eps_bits     = eps_bits;
+    parts.weight_index = zaya_weight_index(w4->type);
     parts.bindings.clear();
     const auto bind = [&](const Value * v) { parts.bindings.push_back({ v->id, 0, v->byte_count }); };
     bind(down);
@@ -453,7 +461,7 @@ bool match_router(const DispatchMatchContext & context, DispatchMatch & match) {
         return false;
     }
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kRouterKernel));
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kRouterKernels[parts.weight_index]));
     auto & p        = dispatch.kernel.integer_parameters;
     p.emplace("expert_count", parts.expert_count);
     p.emplace("has_eda", parts.has_eda);
@@ -475,6 +483,7 @@ void register_hip_zaya_router_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("zaya_router_decode")) {
         return;
     }
+    for (const char * kRouterKernel : kRouterKernels) {
     register_checked_hip_kernel({ kRouterKernel,
                           "zaya_router_decode",
                           { { "down", ResourceAccess::Read },
@@ -495,6 +504,7 @@ void register_hip_zaya_router_dispatch(DispatchRegistryBuilder & registry) {
                           { "expert_count", "has_eda", "has_next", "eps_bits" },
                           {},
                           launch_router });
+    }
     registry.add({ "hip.zaya_router.eda", GGML_OP_ADD, DispatchMatchKind::Fused, 800, DispatchSource::Common,
                    match_router });
     registry.add({ "hip.zaya_router.norm", GGML_OP_RMS_NORM, DispatchMatchKind::Fused, 800, DispatchSource::Common,

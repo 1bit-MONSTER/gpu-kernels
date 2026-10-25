@@ -22,6 +22,7 @@ struct ZayaRouterParts {
     int64_t                      has_eda      = 0;
     int64_t                      has_next     = 0;
     int64_t                      eps_bits     = 0;
+    int                          weight_index = 0;  // zaya_weight_index of W0, W2, W4 (one format)
 };
 
 // True when |value| is a graph input / weight, or its producer (through layout aliases) is already
@@ -37,5 +38,27 @@ void register_hip_zaya_dense_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_zaya_qkv_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_zaya_cca_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_zaya_attn_dispatch(DispatchRegistryBuilder & registry);
+
+// Index of a weight format in the ZAYA1 one-token kernel tables { q4k, q80, q40, iq4xs }, or -1.
+inline int zaya_weight_index(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_K: return 0;
+        case GGML_TYPE_Q8_0: return 1;
+        case GGML_TYPE_Q4_0: return 2;
+        case GGML_TYPE_IQ4_XS: return 3;
+        default: return -1;
+    }
+}
+
+// Weight format suffix of the ZAYA1 one-token kernels (Q4_K and the zaya_fmt.h formats), or nullptr.
+inline const char * zaya_weight_suffix(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_K: return "q4k";
+        case GGML_TYPE_Q8_0: return "q80";
+        case GGML_TYPE_Q4_0: return "q40";
+        case GGML_TYPE_IQ4_XS: return "iq4xs";
+        default: return nullptr;
+    }
+}
 
 }  // namespace ggml::hrx

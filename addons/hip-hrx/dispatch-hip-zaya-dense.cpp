@@ -4,7 +4,7 @@
 
 // ZAYA1 one-token matchers on kernels/zaya_decode_dense.hip:
 //
-//   hip.zaya_attn_out  res = ADD(MUL(ADD(MUL_MAT(Wo, x), b_hs), s_hs), rr)     (Wo Q4_K)
+//   hip.zaya_attn_out  res = ADD(MUL(ADD(MUL_MAT(Wo, x), b_hs), s_hs), rr)     (Wo Q4_K, Q8_0, Q4_0, IQ4_XS)
 //                      [+ rr2 = MUL(ADD(res, b2), s2), the post-MoE residual side, when still free]
 //   hip.zaya_norm_gemv h = MUL(RMS_NORM(res), w); down = ADD(MUL_MAT(W, h), bias)   (W F32)
 //                      h is also published as a block_q8_1_x4 alternate (the expert GEMVs read it)
@@ -28,7 +28,8 @@
 namespace ggml::hrx {
 namespace {
 
-constexpr const char * kAttnOutKernel  = "zaya_attn_out_res_q4k";
+constexpr const char * kAttnOutKernels[] = { "zaya_attn_out_res_q4k", "zaya_attn_out_res_q80", "zaya_attn_out_res_q40",
+                                             "zaya_attn_out_res_iq4xs" };  // zaya_weight_index order
 constexpr const char * kNormGemvKernel = "zaya_norm_gemv_f32";
 constexpr int64_t      kAttnOutRows    = 16;   // RPW * WAVES
 constexpr int64_t      kAttnOutThreads = 256;
@@ -82,7 +83,7 @@ bool match_attn_out(const DispatchMatchContext & context, DispatchMatch & match)
         return false;
     }
     const Value * w = common_graph_value(graph, mm->inputs[0]);
-    if (w == nullptr || w->type != GGML_TYPE_Q4_K || !w->contiguous || w->ne[2] != 1 || w->ne[3] != 1 ||
+    if (w == nullptr || zaya_weight_index(w->type) < 0 || !w->contiguous || w->ne[2] != 1 || w->ne[3] != 1 ||
         w->alias_source.value >= 0) {
         return false;
     }
@@ -139,7 +140,7 @@ bool match_attn_out(const DispatchMatchContext & context, DispatchMatch & match)
         return false;
     }
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kAttnOutKernel));
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kAttnOutKernels[zaya_weight_index(w->type)]));
     auto & p        = dispatch.kernel.integer_parameters;
     p.emplace("input_size", k);
     p.emplace("output_size", n);
@@ -260,6 +261,7 @@ void register_hip_zaya_dense_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("zaya_decode_dense")) {
         return;
     }
+    for (const char * kAttnOutKernel : kAttnOutKernels) {
     register_checked_hip_kernel({ kAttnOutKernel,
                           "zaya_decode_dense",
                           { { "x", ResourceAccess::Read },
@@ -274,6 +276,7 @@ void register_hip_zaya_dense_dispatch(DispatchRegistryBuilder & registry) {
                           { "input_size", "output_size", "with_rr2" },
                           { "output_size", "rows_per_workgroup", "threads" },
                           launch_rows });
+    }
     register_checked_hip_kernel({ kNormGemvKernel,
                           "zaya_decode_dense",
                           { { "res", ResourceAccess::Read },

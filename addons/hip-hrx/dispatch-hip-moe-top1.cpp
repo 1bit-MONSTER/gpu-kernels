@@ -5,15 +5,18 @@
 // One-token MUL_MAT_ID with one routed expert (top-1 MoE: ZAYA1) on the HIP kernels in
 // kernels/moe_top1_q8.hip, with block_q8_1_x4 activations:
 //
-//   hip.moe_top1.swiglu  MUL_MAT_ID(stacked gate_up, x) -> views gate | up -> SWIGLU   (Q4_K)
+//   hip.moe_top1.swiglu  MUL_MAT_ID(stacked gate_up, x) -> views gate | up -> SWIGLU   (Q4_K, Q8_0, Q4_0, IQ4_XS)
 //                        one dispatch; publishes the SWIGLU output as a q8_1_x4 alternate when a
 //                        Q4_K / Q6_K MUL_MAT_ID reads it
-//   hip.moe_top1.down    MUL_MAT_ID(w, x) [-> MUL(., routing weight [1])]               (Q4_K, Q6_K)
+//   hip.moe_top1.down    MUL_MAT_ID(w, x) [-> MUL(., routing weight [1])]               (Q4_K, Q6_K, Q8_0, Q4_0, IQ4_XS)
 //                        [-> ZAYA's skip-slot keep and post-MoE residual scale, see ResidualEpilogue,
 //                            and the next layer's attention residual side]
 //
 // The activation comes from common_prepare_q8_1_x4_input (a published alternate or a standalone
 // quantize). GGML_HRX_DISABLE_DISPATCH=hip.moe_top1 turns both off.
+//
+// Weights: Q4_K, and since 2026-10-24 Q8_0 / Q4_0 / IQ4_XS (kernels/zaya_fmt.h; ZAYA1-8B Q8_0, Q4_0 and IQ4_XS
+// files): before that those files ran their one-token layers on ~47 generic dispatches per layer instead of ~9.
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "dispatch_registration/common/dispatch-mul-mat-id-common.h"
@@ -36,6 +39,11 @@ constexpr const char * kDownQ4K   = "moe_top1_down_q4k";
 constexpr const char * kDownQ6K   = "moe_top1_down_q6k";
 constexpr const char * kDownResQ4K = "moe_top1_down_res_q4k";
 constexpr const char * kDownResQ6K = "moe_top1_down_res_q6k";
+// Q8_0 / Q4_0 / IQ4_XS experts (kernels/zaya_fmt.h), at the Q4_K geometry; zaya_weight_index order (1..3)
+constexpr const char * kSwiGLUFmt[]  = { kSwiGLUQ4K, "moe_top1_swiglu_q80", "moe_top1_swiglu_q40", "moe_top1_swiglu_iq4xs" };
+constexpr const char * kDownFmt[]    = { kDownQ4K, "moe_top1_down_q80", "moe_top1_down_q40", "moe_top1_down_iq4xs" };
+constexpr const char * kDownResFmt[] = { kDownResQ4K, "moe_top1_down_res_q80", "moe_top1_down_res_q40",
+                                         "moe_top1_down_res_iq4xs" };
 
 // Rows per workgroup and threads, as compiled in moe_top1_q8.hip (RPW * WAVES, 32 * WAVES).
 constexpr int64_t kSwiGLURows = 32, kSwiGLUThreads = 512;
@@ -77,6 +85,12 @@ const char * down_symbol(ggml_type type, int64_t & rows, int64_t & threads) {
         threads = kDownQ6KThreads;
         return kDownQ6K;
     }
+    const int f = zaya_weight_index(type);
+    if (f > 0) {
+        rows    = kDownQ4KRows;
+        threads = kDownQ4KThreads;
+        return kDownFmt[f];
+    }
     return nullptr;
 }
 
@@ -87,7 +101,7 @@ bool has_top1_q8_consumer(const Graph & graph, const Value & output) {
             continue;
         }
         const Value * weight = common_graph_value(graph, consumer->inputs[0]);
-        if (weight != nullptr && (weight->type == GGML_TYPE_Q4_K || weight->type == GGML_TYPE_Q6_K)) {
+        if (weight != nullptr && (weight->type == GGML_TYPE_Q6_K || zaya_weight_index(weight->type) >= 0)) {
             return true;
         }
     }
@@ -100,7 +114,7 @@ bool match_top1_swiglu(const DispatchMatchContext & context, DispatchMatch & mat
         return false;
     }
     const CommonMulMatIdMatch m = common_match_mul_mat_id_any_format(graph, context.root_node, context.plan);
-    if (!admit(m) || m.weight->type != GGML_TYPE_Q4_K || m.output_size % 2 != 0) {
+    if (!admit(m) || zaya_weight_index(m.weight->type) < 0 || m.output_size % 2 != 0) {
         return false;
     }
     const int64_t n = m.output_size / 2;
@@ -157,7 +171,7 @@ bool match_top1_swiglu(const DispatchMatchContext & context, DispatchMatch & mat
     const size_t q8_bytes   = ggml_row_size(GGML_TYPE_Q8_1, n);
 
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kSwiGLUQ4K));
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kSwiGLUFmt[zaya_weight_index(m.weight->type)]));
     auto & p        = dispatch.kernel.integer_parameters;
     p.emplace("input_size", m.input_size);
     p.emplace("output_size", n);
@@ -354,7 +368,7 @@ bool match_top1_down(const DispatchMatchContext & context, DispatchMatch & match
     if (with_epilogue) {
         Dispatch dispatch;
         dispatch.kernel = make_kernel_specialization(
-            hip_kernel_ref(m.weight->type == GGML_TYPE_Q4_K ? kDownResQ4K : kDownResQ6K));
+            hip_kernel_ref(m.weight->type == GGML_TYPE_Q6_K ? kDownResQ6K : kDownResFmt[zaya_weight_index(m.weight->type)]));
         auto & p = dispatch.kernel.integer_parameters;
         p.emplace("input_size", m.input_size);
         p.emplace("output_size", m.output_size);
@@ -422,7 +436,8 @@ void register_hip_moe_top1_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("moe_top1_q8")) {
         return;
     }
-    register_checked_hip_kernel({ kSwiGLUQ4K,
+    for (const char * symbol : kSwiGLUFmt) {
+    register_checked_hip_kernel({ symbol,
                           "moe_top1_q8",
                           { { "activation", ResourceAccess::Read },
                             { "weight", ResourceAccess::Read },
@@ -432,7 +447,8 @@ void register_hip_moe_top1_dispatch(DispatchRegistryBuilder & registry) {
                           { "input_size", "output_size", "expert_count", "up_offset_rows", "expert_rows", "publish_q8" },
                           { "output_size", "rows_per_workgroup", "threads" },
                           launch_top1 });
-    for (const char * symbol : { kDownQ4K, kDownQ6K }) {
+    }
+    for (const char * symbol : { kDownQ4K, kDownQ6K, kDownFmt[1], kDownFmt[2], kDownFmt[3] }) {
         register_checked_hip_kernel({ symbol,
                               "moe_top1_q8",
                               { { "activation", ResourceAccess::Read },
@@ -444,7 +460,7 @@ void register_hip_moe_top1_dispatch(DispatchRegistryBuilder & registry) {
                               { "output_size", "rows_per_workgroup", "threads" },
                               launch_top1 });
     }
-    for (const char * symbol : { kDownResQ4K, kDownResQ6K }) {
+    for (const char * symbol : { kDownResQ4K, kDownResQ6K, kDownResFmt[1], kDownResFmt[2], kDownResFmt[3] }) {
         register_checked_hip_kernel({ symbol,
                               "moe_top1_q8",
                               { { "activation", ResourceAccess::Read },

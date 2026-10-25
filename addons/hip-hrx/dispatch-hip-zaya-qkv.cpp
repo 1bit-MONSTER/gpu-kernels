@@ -10,6 +10,9 @@
 //   Vcur  = CONCAT(MUL_MAT(Wv1, x), MUL_MAT(Wv2, CONT(prev_hs)))  [-> SET_ROWS(V cache, row)]
 //
 // GGML_HRX_DISABLE_DISPATCH=hip.zaya_qkv turns it off.
+//
+// Weights: Q4_K, and since 2026-10-24 Q8_0 / Q4_0 / IQ4_XS (kernels/zaya_fmt.h; ZAYA1-8B Q8_0, Q4_0 and IQ4_XS
+// files): before that those files ran their one-token layers on ~47 generic dispatches per layer instead of ~9.
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "graph/graph-matcher.h"
@@ -30,7 +33,8 @@
 namespace ggml::hrx {
 namespace {
 
-constexpr const char * kQkvKernel = "zaya_qkv_q4k";
+// one kernel per weight format (all four projections share it): zaya_qkv_<suffix>
+constexpr const char * kQkvKernels[] = { "zaya_qkv_q4k", "zaya_qkv_q80", "zaya_qkv_q40", "zaya_qkv_iq4xs" };
 constexpr int64_t      kRows      = 16;  // RPW * WAVES
 constexpr int64_t      kThreads   = 256;
 
@@ -88,7 +92,7 @@ ValueId alias_sink(const Graph & graph, ValueId id) {
 
 const Value * q4k_weight(const Graph & graph, const GraphNode * mm, int64_t k) {
     const Value * w = common_graph_value(graph, mm->inputs[0]);
-    return w != nullptr && w->type == GGML_TYPE_Q4_K && w->contiguous && w->ne[0] == k && w->ne[2] == 1 &&
+    return w != nullptr && zaya_weight_suffix(w->type) != nullptr && w->contiguous && w->ne[0] == k && w->ne[2] == 1 &&
                    w->ne[3] == 1 && w->ne[1] % kRows == 0 && w->alias_source.value < 0 ?
                w :
                nullptr;
@@ -180,6 +184,7 @@ bool match_qkv(const DispatchMatchContext & context, DispatchMatch & match) {
     const Value * wq = q4k_weight(graph, q, k), * wk = q4k_weight(graph, kk, k), * wv1 = q4k_weight(graph, v1, k),
                 * wv2 = q4k_weight(graph, v2, k);
     if (prev == nullptr || wq == nullptr || wk == nullptr || wv1 == nullptr || wv2 == nullptr ||
+        wk->type != wq->type || wv1->type != wq->type || wv2->type != wq->type ||
         prev->storage == state->storage || !zaya_value_ready(context, prev)) {
         return decline("weights / prev");
     }
@@ -240,7 +245,7 @@ bool match_qkv(const DispatchMatchContext & context, DispatchMatch & match) {
     uint32_t eps_bits = 0;
     std::memcpy(&eps_bits, &eps->eps, sizeof(eps_bits));
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kQkvKernel));
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(kQkvKernels[zaya_weight_index(wq->type)]));
     auto & p        = dispatch.kernel.integer_parameters;
     p.emplace("input_size", k);
     p.emplace("q_rows", wq->ne[1]);
@@ -272,6 +277,7 @@ void register_hip_zaya_qkv_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("zaya_qkv_decode")) {
         return;
     }
+    for (const char * kQkvKernel : kQkvKernels) {
     register_checked_hip_kernel({ kQkvKernel,
                           "zaya_qkv_decode",
                           { { "h", ResourceAccess::Read },
@@ -291,6 +297,7 @@ void register_hip_zaya_qkv_dispatch(DispatchRegistryBuilder & registry) {
                           { "input_size", "q_rows", "k_rows", "v1_rows", "v2_rows", "eps_bits", "v_row" },
                           { "total_rows" },
                           launch_qkv });
+    }
     registry.add({ "hip.zaya_qkv", GGML_OP_RMS_NORM, DispatchMatchKind::Fused, 780, DispatchSource::Common,
                    match_qkv });
 }

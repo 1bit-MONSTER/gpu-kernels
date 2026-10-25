@@ -19,6 +19,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "zaya_fmt.h"
 
 namespace zaya_dense {
 
@@ -119,6 +120,58 @@ __device__ __forceinline__ void attn_out_res(const float * __restrict__ x, const
 #pragma unroll
         for (int r = 0; r < RPW; ++r) {
             acc[r] += q4k_lane_dot_f32(hdr[r], q[r], s_x + 256u * b, j);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        const float v = wave_sum(acc[r]);
+        if (lane == (uint32_t) r) {
+            const uint32_t row = row0 + r;
+            const float    o   = (v + e_b) * e_s + e_rr;
+            res[row]           = o;
+            if (with_rr2) {
+                rr2[row] = (o + e_b2) * e_s2;
+            }
+        }
+    }
+}
+
+template <int F, int RPW, int WAVES>
+__device__ __forceinline__ void attn_out_res_f(const float * __restrict__ x, const uint8_t * __restrict__ w,
+                                             const float * __restrict__ b_hs, const float * __restrict__ s_hs,
+                                             const float * __restrict__ rr, const float * __restrict__ b2,
+                                             const float * __restrict__ s2, float * __restrict__ res,
+                                             float * __restrict__ rr2, uint32_t K, uint32_t N, uint32_t with_rr2) {
+    __shared__ float s_x[kMaxK];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t j    = lane & 7u;
+    const uint32_t bl   = lane >> 3;
+    const uint32_t nb   = K >> 8;
+    const size_t   row_bytes = (size_t) nb * zfmt::superblock_bytes<F>();
+    const uint32_t row0 = (blockIdx.x * WAVES + wave) * RPW;
+    // the epilogue operands of row row0 + lane, read early
+    const uint32_t er = row0 + (lane < (uint32_t) RPW ? lane : 0u);
+    const float e_b = b_hs[er], e_s = s_hs[er], e_rr = rr[er];
+    const float e_b2 = with_rr2 ? b2[er] : 0.0f, e_s2 = with_rr2 ? s2[er] : 0.0f;
+    for (uint32_t i = threadIdx.x; i < K; i += 32u * WAVES) {
+        s_x[i] = x[i];
+    }
+    __syncthreads();
+    float acc[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        acc[r] = 0.0f;
+    }
+    for (uint32_t b = bl; b < nb; b += 4u) {
+        zfmt::Raw raw[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            raw[r] = zfmt::load_raw<F>(w + (size_t) (row0 + r) * row_bytes + (size_t) b * zfmt::superblock_bytes<F>(), j);
+        }
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            acc[r] += zfmt::dot_f32<F>(raw[r], s_x + 256u * b, j);
         }
     }
 #pragma unroll
@@ -249,7 +302,18 @@ __device__ __forceinline__ void norm_gemv(const float * __restrict__ res, const 
         zaya_dense::norm_gemv<WAVES, ROWS>(res, norm_w, w, bias, h, h_q8, down, K, N, eps_bits);                  \
     }
 
+// The attention output projection with Wo in a zaya_fmt.h format (Q8_0 / Q4_0 / IQ4_XS).
+#define ZAYA_ATTN_OUT_RES_FMT(NAME, F, RPW, WAVES)                                                                   \
+    extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                       \
+    NAME(const float * x, const uint8_t * w, const float * b_hs, const float * s_hs, const float * rr,             \
+         const float * b2, const float * s2, float * res, float * rr2, uint32_t K, uint32_t N, uint32_t with_rr2) { \
+        zaya_dense::attn_out_res_f<F, RPW, WAVES>(x, w, b_hs, s_hs, rr, b2, s2, res, rr2, K, N, with_rr2);        \
+    }
+
 #ifndef ZAYA_DENSE_SWEEP
+ZAYA_ATTN_OUT_RES_FMT(zaya_attn_out_res_q80, zfmt::kQ80, 2, 8)
+ZAYA_ATTN_OUT_RES_FMT(zaya_attn_out_res_q40, zfmt::kQ40, 2, 8)
+ZAYA_ATTN_OUT_RES_FMT(zaya_attn_out_res_iq4xs, zfmt::kIQ4XS, 2, 8)
 ZAYA_ATTN_OUT_RES(zaya_attn_out_res_q4k, 2, 8)
 ZAYA_NORM_GEMV(zaya_norm_gemv_f32, 16, 2)
 #else

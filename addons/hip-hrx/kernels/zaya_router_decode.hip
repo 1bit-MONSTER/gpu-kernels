@@ -25,6 +25,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "zaya_fmt.h"
 
 
 namespace zaya_router {
@@ -126,9 +127,14 @@ __device__ __forceinline__ void quantize_q8(const float * s_x, uint8_t * s_q) {
     }
 }
 
-// R rows of a [n x 256] Q4_K matrix for this lane's 8-lane group: rows group + k * kGroups
-template <int R> struct Rows {
+// R rows of a [n x 256] matrix for this lane's 8-lane group: rows group + k * kGroups. F < 0: Q4_K;
+// otherwise a zaya_fmt.h format (Q8_0 / Q4_0 / IQ4_XS).
+template <int R, int F = -1> struct Rows {
     uint4 hdr[R], q[R];
+};
+
+template <int R, int F> struct RowsF {
+    zfmt::Raw raw[R];
 };
 
 template <int R>
@@ -142,6 +148,19 @@ __device__ __forceinline__ Rows<R> load_rows(const uint8_t * __restrict__ w, uin
         const uint8_t * blk = w + (size_t) (r < n ? r : 0) * 144u;
         rows.hdr[k]        = *(const uint4 *) blk;
         rows.q[k]          = *(const uint4 *) (blk + 16u + 16u * (lane & 7u));
+    }
+    return rows;
+}
+
+template <int R, int F>
+__device__ __forceinline__ RowsF<R, F> load_rows_f(const uint8_t * __restrict__ w, uint32_t n) {
+    const uint32_t lane  = threadIdx.x & 31u;
+    const uint32_t group = threadIdx.x >> 3;
+    RowsF<R, F>    rows;
+#pragma unroll
+    for (int k = 0; k < R; ++k) {
+        const uint32_t r = group + k * kGroups;
+        rows.raw[k]      = zfmt::load_raw<F>(w + (size_t) (r < n ? r : 0) * zfmt::superblock_bytes<F>(), lane & 7u);
     }
     return rows;
 }
@@ -176,6 +195,25 @@ __device__ __forceinline__ void gemv_rows(const Rows<R> & rows, const float (&bi
     }
 }
 
+template <int R, bool GELU, int F>
+__device__ __forceinline__ void gemv_rows(const RowsF<R, F> & rows, const float (&bias)[R], uint32_t n,
+                                          const uint8_t * s_q, float * s_y) {
+    const uint32_t j     = threadIdx.x & 7u;
+    const uint32_t group = threadIdx.x >> 3;
+#pragma unroll
+    for (int k = 0; k < R; ++k) {
+        const uint32_t r = group + k * kGroups;
+        float          v = zfmt::dot_q8<F>(rows.raw[k], s_q, j);
+        v += __shfl_xor(v, 4, 32);
+        v += __shfl_xor(v, 2, 32);
+        v += __shfl_xor(v, 1, 32);
+        if (j == 0 && r < n) {
+            v      = v + bias[k];
+            s_y[r] = GELU ? gelu(v) : v;
+        }
+    }
+}
+
 __device__ __forceinline__ float block_sum(float v, float * s_red) {
     v += __shfl_xor(v, 16, 32);
     v += __shfl_xor(v, 8, 32);
@@ -196,12 +234,23 @@ __device__ __forceinline__ float block_sum(float v, float * s_red) {
 
 }  // namespace zaya_router
 
+namespace zaya_router {
+template <int R, int F> __device__ __forceinline__ auto load(const uint8_t * __restrict__ w, uint32_t n) {
+    if constexpr (F < 0) {
+        return load_rows<R>(w, n);
+    } else {
+        return load_rows_f<R, F>(w, n);
+    }
+}
+}  // namespace zaya_router
+
 // Bindings: down [D], eda [D] (read when has_eda), norm_w [D], W0, b0, W2, b2, W4, bias [E + 1],
 // v_out [D] (written when has_eda), order [E] i32, weight [1], keep [1], next_scale [D], next_eda [D]
 // (when has_next). Parameters: expert_count E, has_eda, has_next, eps (f32 bits). One workgroup of
 // 1024 threads.
 namespace zaya_router {
 
+template <int F = -1>
 __device__ __forceinline__ void router_body(const float * __restrict__ down, const float * __restrict__ eda, const float * __restrict__ norm_w,
                        const uint8_t * __restrict__ w0, const float * __restrict__ b0, const uint8_t * __restrict__ w2,
                        const float * __restrict__ b2, const uint8_t * __restrict__ w4, const float * __restrict__ bias,
@@ -215,9 +264,9 @@ __device__ __forceinline__ void router_body(const float * __restrict__ down, con
     const uint32_t t = threadIdx.x;
 
     // all weights in flight first: they do not depend on anything computed here
-    const Rows<kRowsPerGroup> r0 = load_rows<kRowsPerGroup>(w0, kD);
-    const Rows<kRowsPerGroup> r2 = load_rows<kRowsPerGroup>(w2, kD);
-    const Rows<1>             r4 = load_rows<1>(w4, expert_count + 1);
+    const auto r0 = load<kRowsPerGroup, F>(w0, kD);
+    const auto r2 = load<kRowsPerGroup, F>(w2, kD);
+    const auto r4 = load<1, F>(w4, expert_count + 1);
     float bias0[kRowsPerGroup], bias2[kRowsPerGroup], bias4[1];
     load_bias<kRowsPerGroup>(b0, kD, bias0);
     load_bias<kRowsPerGroup>(b2, kD, bias2);
@@ -299,3 +348,20 @@ zaya_router_decode_q4k(const float * __restrict__ down, const float * __restrict
                        uint32_t expert_count, uint32_t has_eda, uint32_t has_next, uint32_t eps_bits) {
     zaya_router::router_body(down, eda, norm_w, w0, b0, w2, b2, w4, bias, v_out, order, weight, keep, next_scale, next_eda, expert_count, has_eda, has_next, eps_bits);
 }
+
+// The same router with W0, W2, W4 in a zaya_fmt.h format.
+#define ZAYA_ROUTER_FMT(NAME, F)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(1024)                                                             \
+    NAME(const float * __restrict__ down, const float * __restrict__ eda, const float * __restrict__ norm_w,       \
+         const uint8_t * __restrict__ w0, const float * __restrict__ b0, const uint8_t * __restrict__ w2,          \
+         const float * __restrict__ b2, const uint8_t * __restrict__ w4, const float * __restrict__ bias,          \
+         float * __restrict__ v_out, int32_t * __restrict__ order, float * __restrict__ weight,                    \
+         float * __restrict__ keep, const float * __restrict__ next_scale, float * __restrict__ next_eda,          \
+         uint32_t expert_count, uint32_t has_eda, uint32_t has_next, uint32_t eps_bits) {                          \
+        zaya_router::router_body<F>(down, eda, norm_w, w0, b0, w2, b2, w4, bias, v_out, order, weight, keep,       \
+                                    next_scale, next_eda, expert_count, has_eda, has_next, eps_bits);             \
+    }
+
+ZAYA_ROUTER_FMT(zaya_router_decode_q80, zfmt::kQ80)
+ZAYA_ROUTER_FMT(zaya_router_decode_q40, zfmt::kQ40)
+ZAYA_ROUTER_FMT(zaya_router_decode_iq4xs, zfmt::kIQ4XS)

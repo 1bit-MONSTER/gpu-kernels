@@ -20,6 +20,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "hrx_build_metadata.h"
+#include "zaya_fmt.h"
 
 namespace moe_top1 {
 
@@ -150,6 +151,17 @@ struct Q6K {
         return d * acc;
     }
 };
+
+// Q8_0 / Q4_0 / IQ4_XS (zaya_fmt.h): lane j takes values 32 j .. 32 j + 31 of the superblock.
+template <int ZF> struct ZFmt {
+    static constexpr uint32_t kBlockBytes = zfmt::superblock_bytes<ZF>();
+    __device__ __forceinline__ static float lane_dot(const uint8_t * blk, const uint8_t * act, uint32_t j) {
+        return zfmt::dot_q8<ZF>(zfmt::load_raw<ZF>(blk, j), act, j);
+    }
+};
+using Q80   = ZFmt<zfmt::kQ80>;
+using Q40   = ZFmt<zfmt::kQ40>;
+using IQ4XS = ZFmt<zfmt::kIQ4XS>;
 
 // ---- kernels ------------------------------------------------------------------------------
 
@@ -360,6 +372,16 @@ MOE_TOP1_DOWN(moe_top1_down_q4k, Q4K, 2, 8, 2)
 MOE_TOP1_DOWN(moe_top1_down_q6k, Q6K, 2, 16, 2)
 MOE_TOP1_DOWN_RES(moe_top1_down_res_q4k, Q4K, 2, 8, 2)
 MOE_TOP1_DOWN_RES(moe_top1_down_res_q6k, Q6K, 2, 16, 2)
+// Q8_0 / Q4_0 / IQ4_XS experts (ZAYA1 Q8_0, Q4_0, IQ4_XS files) at the Q4_K geometry.
+MOE_TOP1_SWIGLU(moe_top1_swiglu_q80, Q80, 2, 16, 1)
+MOE_TOP1_SWIGLU(moe_top1_swiglu_q40, Q40, 2, 16, 1)
+MOE_TOP1_SWIGLU(moe_top1_swiglu_iq4xs, IQ4XS, 2, 16, 1)
+MOE_TOP1_DOWN(moe_top1_down_q80, Q80, 2, 8, 2)
+MOE_TOP1_DOWN(moe_top1_down_q40, Q40, 2, 8, 2)
+MOE_TOP1_DOWN(moe_top1_down_iq4xs, IQ4XS, 2, 8, 2)
+MOE_TOP1_DOWN_RES(moe_top1_down_res_q80, Q80, 2, 8, 2)
+MOE_TOP1_DOWN_RES(moe_top1_down_res_q40, Q40, 2, 8, 2)
+MOE_TOP1_DOWN_RES(moe_top1_down_res_iq4xs, IQ4XS, 2, 8, 2)
 #else
 #include "moe_top1_sweep.inc"
 #endif
