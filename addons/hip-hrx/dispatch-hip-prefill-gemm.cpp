@@ -8,7 +8,7 @@
 //                                   NVFP4 / Q2_0 experts, >= 9 tokens;
 //                                   IQ4_NL / IQ3_S experts, >= 5 tokens
 //   hip.mul_mat_id_swiglu_prefill   MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU swiglu, Q4_K / Q5_K (>= 32 tokens),
-//                                   IQ3_S (>= 5 tokens)
+//                                   IQ3_S (>= 5 tokens), IQ2_S (every batch, one token included)
 //   hip.mul_mat_batched_q8_0        MUL_MAT with 3-D Q8_0 weights (MLA k_b / v_b), strided f32 input
 //   hip.mul_mat_q8_0_prefill        MUL_MAT with 2-D Q8_0 / NVFP4 weights (NVFP4 from 9 tokens), plus up to two
 //                                   following ADDs (a [N] bias and / or a residual shaped like the output)
@@ -51,9 +51,26 @@ constexpr int64_t kMinPrefillTokensIQ = 5;
 // WMMA dequant path is the measured-incumbent there; this floor is unmeasured against it (draft).
 constexpr int64_t kMinPrefillTokensNVFP4 = 9;
 
+// IQ2_S experts (Qwen3.8-Flash-Next UD-IQ3_XXS gate / up) have no add-on decode kernel, and once the fork lets
+// their prompt batches run here the loader places the expert weights in HRX memory, where a CPU decode is far
+// slower (UD-IQ3_XXS tg128 12.82 -> 0.64 tok/s with decode left on the CPU). So this GEMM takes every IQ2_S batch,
+// one token included. GGML_HRX_HIP_IQ2S_MIN_TOKENS overrides the floor; the fork reads the same variable
+// (qwen4exp-hrx-support.h) so both sides agree.
+int64_t iq2s_min_tokens() {
+    static const int64_t value = [] {
+        const char * env = std::getenv("GGML_HRX_HIP_IQ2S_MIN_TOKENS");
+        const int64_t v  = env == nullptr || *env == '\0' ? 1 : std::atoll(env);
+        return v < 1 ? int64_t{ 1 } : v;
+    }();
+    return value;
+}
+
 int64_t min_prefill_tokens(ggml_type type) {
     if (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL) {
         return kMinPrefillTokensIQ;
+    }
+    if (type == GGML_TYPE_IQ2_S) {
+        return iq2s_min_tokens();
     }
     return type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q2_0 ? kMinPrefillTokensNVFP4 : kMinPrefillTokens;
 }
@@ -102,6 +119,9 @@ const PrefillKernel kSwigluQ5K  = { "hrx_prefill_mmid_swiglu_q5_k_m64_w4", launc
 const PrefillKernel kMmidIQ4NL  = { "hrx_prefill_mmid_iq4_nl_m64_w4", launch_prefill<128, 0, 128>, false, true };
 const PrefillKernel kMmidIQ3S   = { "hrx_prefill_mmid_iq3_s_m64_w4", launch_prefill<128, 0, 128>, false, true };
 const PrefillKernel kSwigluIQ3S = { "hrx_prefill_mmid_swiglu_iq3_s_m64_w4", launch_prefill<64, 0, 128>, true, true };
+// IQ2_S (Qwen3.8-Flash-Next UD-IQ3_XXS routed gate / up): GEAK-authored kernels, same tile geometry as IQ3_S
+const PrefillKernel kMmidIQ2S   = { "hrx_prefill_mmid_iq2_s_m64_w4", launch_prefill<128, 0, 128>, false, true };
+const PrefillKernel kSwigluIQ2S = { "hrx_prefill_mmid_swiglu_iq2_s_m64_w4", launch_prefill<64, 0, 128>, true, true };
 const PrefillKernel kMmidNvfp4  = { "hrx_prefill_mmid_nvfp4_m128_w8", launch_prefill<128, 0, 256>, false, true };
 const PrefillKernel kMmidQ2_0   = { "hrx_prefill_mmid_q2_0_m64_w4", launch_prefill<128, 0, 128>, false, true };
 const PrefillKernel kBmmQ8_0    = { "hrx_prefill_bmm_q8_0_m64_w4", launch_prefill<128, 64, 128>, false, false };
@@ -132,6 +152,7 @@ const PrefillKernel * mmid_kernel_for(ggml_type type) {
         case GGML_TYPE_Q5_K: return &kMmidQ5K;
         case GGML_TYPE_IQ4_NL: return &kMmidIQ4NL;
         case GGML_TYPE_IQ3_S: return &kMmidIQ3S;
+        case GGML_TYPE_IQ2_S: return &kMmidIQ2S;
         case GGML_TYPE_NVFP4: return &kMmidNvfp4;
         case GGML_TYPE_Q2_0: return &kMmidQ2_0;
         default: return nullptr;
@@ -139,7 +160,8 @@ const PrefillKernel * mmid_kernel_for(ggml_type type) {
 }
 
 bool k_supported(ggml_type type, int64_t k) {
-    if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ3_S) {
+    if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ3_S ||
+        type == GGML_TYPE_IQ2_S) {
         return k % 256 == 0;
     }
     if (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q2_0) {
@@ -238,7 +260,7 @@ bool match_mmid_swiglu_prefill(const DispatchMatchContext & context, DispatchMat
     }
     const CommonMulMatIdMatch root = common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan);
     if (!root.matched() || (root.weight->type != GGML_TYPE_Q4_K && root.weight->type != GGML_TYPE_Q5_K &&
-                            root.weight->type != GGML_TYPE_IQ3_S)) {
+                            root.weight->type != GGML_TYPE_IQ3_S && root.weight->type != GGML_TYPE_IQ2_S)) {
         return false;
     }
     const auto & consumers = context.graph.index().consumers(context.root_node->output);
@@ -293,6 +315,7 @@ bool match_mmid_swiglu_prefill(const DispatchMatchContext & context, DispatchMat
     dispatch.kernel = make_kernel_specialization(hip_kernel_ref(
         root.weight->type == GGML_TYPE_Q5_K  ? kSwigluQ5K.symbol :
         root.weight->type == GGML_TYPE_IQ3_S ? kSwigluIQ3S.symbol :
+        root.weight->type == GGML_TYPE_IQ2_S ? kSwigluIQ2S.symbol :
                                                kSwigluQ4K.symbol));
     if (!put_shape(dispatch, shape)) {
         return false;
@@ -481,7 +504,8 @@ void register_hip_prefill_gemm_dispatch(DispatchRegistryBuilder & registry) {
         return;
     }
     for (const PrefillKernel * k : { &kMmidQ4K, &kMmidQ6K, &kMmidMxfp4, &kMmidQ8_0, &kSwigluQ4K, &kBmmQ8_0, &kMmidQ5_1, &kMmidQ5K,
-                                     &kSwigluQ5K, &kMmidIQ4NL, &kMmidIQ3S, &kSwigluIQ3S, &kMmidNvfp4, &kMmidQ2_0 }) {
+                                     &kSwigluQ5K, &kMmidIQ4NL, &kMmidIQ3S, &kSwigluIQ3S, &kMmidNvfp4, &kMmidQ2_0,
+                                     &kMmidIQ2S, &kSwigluIQ2S }) {
         register_prefill_kernel(*k);
     }
     std::vector<const char *> mm_parameters = launch_parameter_names();

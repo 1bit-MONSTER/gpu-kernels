@@ -46,6 +46,7 @@ typedef float    float8 __attribute__((ext_vector_type(8)));
 #define HRX_FMT_IQ3_S  7  // Qwen3.8-Flash-Next UD-IQ4_XS routed ffn_gate / ffn_up
 #define HRX_FMT_NVFP4  8  // Qwen3.8-27B-QUASAR-NVFP4 linears (e4m3 group scales)
 #define HRX_FMT_Q2_0   9  // 18-byte 64-value blocks, f16 d, 2-bit codes (value code - 1)
+#define HRX_FMT_IQ2_S 10  // Qwen3.8-Flash-Next UD-IQ3_XXS routed ffn_gate / ffn_up
 
 // formats with a per-block min term (Q4_K/Q5_K: - dmin * m, Q5_1: + m), applied through activation block sums
 #define HRX_FMT_HAS_MIN(F) ((F) == HRX_FMT_Q4_K || (F) == HRX_FMT_Q5_1 || (F) == HRX_FMT_Q5_K)
@@ -174,6 +175,7 @@ template <> struct WeightRaw<HRX_FMT_IQ4_NL> { uint32_t d[5]; uint32_t o; };
 template <> struct WeightRaw<HRX_FMT_IQ3_S>  { uint32_t q0, q1, signs, dbits, qh, sc; };
 template <> struct WeightRaw<HRX_FMT_NVFP4> : Nvfp4Raw {};  // nvfp4_decode.h
 template <> struct WeightRaw<HRX_FMT_Q2_0>  { uint32_t dbits, q0, q1; };
+template <> struct WeightRaw<HRX_FMT_IQ2_S> { uint32_t dbits, qs, signs, qh, sc; };
 
 // IQ3_S grid (512 entries of four odd magnitudes 1..15, one per byte). These values are part of the GGUF
 // IQ3_S format definition and are taken from ggml's ggml-common.h (iq3s_grid).
@@ -244,6 +246,311 @@ __constant__ uint32_t pg_iq3s_grid[512] = {
     0x0f050701, 0x0f050b03, 0x0f070105, 0x0f070705, 0x0f07070b, 0x0f070b07, 0x0f090103, 0x0f09010b,
     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
 };
+
+// IQ2_S grid (1024 entries of eight magnitudes {8, 25, 43}, one per byte), as (low, high) dword
+// pairs. These values are part of the GGUF IQ2_S format definition and are taken from ggml's
+// ggml-common.h (iq2s_grid).
+// Copyright (c) 2023-2026 The ggml authors. MIT License (see ../NOTICE).
+__constant__ uint32_t pg_iq2s_grid[2048] = {
+    0x08080808, 0x08080808, 0x0808082b, 0x08080808, 0x08081919, 0x08080808, 0x08082b08, 0x08080808,
+    0x08082b2b, 0x08080808, 0x08190819, 0x08080808, 0x08191908, 0x08080808, 0x0819192b, 0x08080808,
+    0x08192b19, 0x08080808, 0x082b0808, 0x08080808, 0x082b082b, 0x08080808, 0x082b1919, 0x08080808,
+    0x082b2b08, 0x08080808, 0x19080819, 0x08080808, 0x19081908, 0x08080808, 0x1908192b, 0x08080808,
+    0x19082b19, 0x08080808, 0x19190808, 0x08080808, 0x1919082b, 0x08080808, 0x19191919, 0x08080808,
+    0x19192b08, 0x08080808, 0x192b0819, 0x08080808, 0x192b1908, 0x08080808, 0x192b192b, 0x08080808,
+    0x192b2b19, 0x08080808, 0x2b080808, 0x08080808, 0x2b08082b, 0x08080808, 0x2b081919, 0x08080808,
+    0x2b082b08, 0x08080808, 0x2b190819, 0x08080808, 0x2b191908, 0x08080808, 0x2b2b0808, 0x08080808,
+    0x2b2b1919, 0x08080808, 0x2b2b2b2b, 0x08080808, 0x08080819, 0x08080819, 0x08081908, 0x08080819,
+    0x0808192b, 0x08080819, 0x08082b19, 0x08080819, 0x08190808, 0x08080819, 0x0819082b, 0x08080819,
+    0x08191919, 0x08080819, 0x08192b08, 0x08080819, 0x082b0819, 0x08080819, 0x082b1908, 0x08080819,
+    0x19080808, 0x08080819, 0x1908082b, 0x08080819, 0x19081919, 0x08080819, 0x19082b08, 0x08080819,
+    0x19190819, 0x08080819, 0x19191908, 0x08080819, 0x1919192b, 0x08080819, 0x19192b19, 0x08080819,
+    0x192b0808, 0x08080819, 0x192b1919, 0x08080819, 0x192b2b08, 0x08080819, 0x2b080819, 0x08080819,
+    0x2b081908, 0x08080819, 0x2b190808, 0x08080819, 0x2b19082b, 0x08080819, 0x2b191919, 0x08080819,
+    0x2b2b0819, 0x08080819, 0x2b2b1908, 0x08080819, 0x08080808, 0x0808082b, 0x0808082b, 0x0808082b,
+    0x08081919, 0x0808082b, 0x08082b08, 0x0808082b, 0x08190819, 0x0808082b, 0x08191908, 0x0808082b,
+    0x082b0808, 0x0808082b, 0x082b2b2b, 0x0808082b, 0x19080819, 0x0808082b, 0x19081908, 0x0808082b,
+    0x1908192b, 0x0808082b, 0x19082b19, 0x0808082b, 0x19190808, 0x0808082b, 0x19191919, 0x0808082b,
+    0x2b080808, 0x0808082b, 0x2b081919, 0x0808082b, 0x2b082b2b, 0x0808082b, 0x2b191908, 0x0808082b,
+    0x2b2b082b, 0x0808082b, 0x08080819, 0x08081908, 0x08081908, 0x08081908, 0x0808192b, 0x08081908,
+    0x08082b19, 0x08081908, 0x08190808, 0x08081908, 0x0819082b, 0x08081908, 0x08191919, 0x08081908,
+    0x08192b08, 0x08081908, 0x082b0819, 0x08081908, 0x082b1908, 0x08081908, 0x082b192b, 0x08081908,
+    0x082b2b19, 0x08081908, 0x19080808, 0x08081908, 0x1908082b, 0x08081908, 0x19081919, 0x08081908,
+    0x19082b08, 0x08081908, 0x19082b2b, 0x08081908, 0x19190819, 0x08081908, 0x19191908, 0x08081908,
+    0x1919192b, 0x08081908, 0x19192b19, 0x08081908, 0x192b0808, 0x08081908, 0x192b082b, 0x08081908,
+    0x192b1919, 0x08081908, 0x2b080819, 0x08081908, 0x2b081908, 0x08081908, 0x2b08192b, 0x08081908,
+    0x2b082b19, 0x08081908, 0x2b190808, 0x08081908, 0x2b191919, 0x08081908, 0x2b192b08, 0x08081908,
+    0x2b2b0819, 0x08081908, 0x2b2b1908, 0x08081908, 0x08080808, 0x08081919, 0x0808082b, 0x08081919,
+    0x08081919, 0x08081919, 0x08082b08, 0x08081919, 0x08082b2b, 0x08081919, 0x08190819, 0x08081919,
+    0x08191908, 0x08081919, 0x0819192b, 0x08081919, 0x08192b19, 0x08081919, 0x082b0808, 0x08081919,
+    0x082b1919, 0x08081919, 0x082b2b08, 0x08081919, 0x19080819, 0x08081919, 0x19081908, 0x08081919,
+    0x1908192b, 0x08081919, 0x19082b19, 0x08081919, 0x19190808, 0x08081919, 0x1919082b, 0x08081919,
+    0x19191919, 0x08081919, 0x19192b08, 0x08081919, 0x192b0819, 0x08081919, 0x192b1908, 0x08081919,
+    0x2b080808, 0x08081919, 0x2b08082b, 0x08081919, 0x2b081919, 0x08081919, 0x2b082b08, 0x08081919,
+    0x2b190819, 0x08081919, 0x2b191908, 0x08081919, 0x2b2b0808, 0x08081919, 0x08080819, 0x0808192b,
+    0x08081908, 0x0808192b, 0x0808192b, 0x0808192b, 0x08082b19, 0x0808192b, 0x08190808, 0x0808192b,
+    0x08191919, 0x0808192b, 0x19080808, 0x0808192b, 0x19081919, 0x0808192b, 0x19082b08, 0x0808192b,
+    0x19190819, 0x0808192b, 0x19191908, 0x0808192b, 0x192b0808, 0x0808192b, 0x2b080819, 0x0808192b,
+    0x2b081908, 0x0808192b, 0x2b190808, 0x0808192b, 0x08080808, 0x08082b08, 0x0808082b, 0x08082b08,
+    0x08081919, 0x08082b08, 0x08082b08, 0x08082b08, 0x08190819, 0x08082b08, 0x08191908, 0x08082b08,
+    0x0819192b, 0x08082b08, 0x08192b19, 0x08082b08, 0x082b0808, 0x08082b08, 0x082b1919, 0x08082b08,
+    0x082b2b2b, 0x08082b08, 0x19080819, 0x08082b08, 0x19081908, 0x08082b08, 0x1908192b, 0x08082b08,
+    0x19082b19, 0x08082b08, 0x19190808, 0x08082b08, 0x1919082b, 0x08082b08, 0x19191919, 0x08082b08,
+    0x19192b08, 0x08082b08, 0x192b0819, 0x08082b08, 0x192b1908, 0x08082b08, 0x2b080808, 0x08082b08,
+    0x2b081919, 0x08082b08, 0x2b191908, 0x08082b08, 0x2b2b2b2b, 0x08082b08, 0x08080819, 0x08082b19,
+    0x08081908, 0x08082b19, 0x08190808, 0x08082b19, 0x0819082b, 0x08082b19, 0x08191919, 0x08082b19,
+    0x08192b08, 0x08082b19, 0x082b0819, 0x08082b19, 0x19080808, 0x08082b19, 0x19081919, 0x08082b19,
+    0x19082b08, 0x08082b19, 0x19190819, 0x08082b19, 0x19191908, 0x08082b19, 0x192b0808, 0x08082b19,
+    0x2b080819, 0x08082b19, 0x2b190808, 0x08082b19, 0x08080808, 0x08082b2b, 0x08190819, 0x08082b2b,
+    0x08191908, 0x08082b2b, 0x082b082b, 0x08082b2b, 0x082b2b08, 0x08082b2b, 0x082b2b2b, 0x08082b2b,
+    0x19190808, 0x08082b2b, 0x2b192b19, 0x08082b2b, 0x08080819, 0x08190808, 0x08081908, 0x08190808,
+    0x0808192b, 0x08190808, 0x08082b19, 0x08190808, 0x08190808, 0x08190808, 0x0819082b, 0x08190808,
+    0x08191919, 0x08190808, 0x08192b08, 0x08190808, 0x082b0819, 0x08190808, 0x082b1908, 0x08190808,
+    0x082b192b, 0x08190808, 0x19080808, 0x08190808, 0x1908082b, 0x08190808, 0x19081919, 0x08190808,
+    0x19082b08, 0x08190808, 0x19190819, 0x08190808, 0x19191908, 0x08190808, 0x1919192b, 0x08190808,
+    0x19192b19, 0x08190808, 0x192b0808, 0x08190808, 0x192b082b, 0x08190808, 0x192b1919, 0x08190808,
+    0x192b2b08, 0x08190808, 0x2b080819, 0x08190808, 0x2b081908, 0x08190808, 0x2b08192b, 0x08190808,
+    0x2b190808, 0x08190808, 0x2b191919, 0x08190808, 0x2b192b08, 0x08190808, 0x2b2b0819, 0x08190808,
+    0x2b2b1908, 0x08190808, 0x08080808, 0x08190819, 0x0808082b, 0x08190819, 0x08081919, 0x08190819,
+    0x08082b08, 0x08190819, 0x08082b2b, 0x08190819, 0x08190819, 0x08190819, 0x08191908, 0x08190819,
+    0x0819192b, 0x08190819, 0x08192b19, 0x08190819, 0x082b0808, 0x08190819, 0x082b082b, 0x08190819,
+    0x082b1919, 0x08190819, 0x082b2b08, 0x08190819, 0x19080819, 0x08190819, 0x19081908, 0x08190819,
+    0x1908192b, 0x08190819, 0x19082b19, 0x08190819, 0x19190808, 0x08190819, 0x1919082b, 0x08190819,
+    0x19191919, 0x08190819, 0x19192b08, 0x08190819, 0x192b0819, 0x08190819, 0x192b1908, 0x08190819,
+    0x2b080808, 0x08190819, 0x2b08082b, 0x08190819, 0x2b081919, 0x08190819, 0x2b082b08, 0x08190819,
+    0x2b190819, 0x08190819, 0x2b191908, 0x08190819, 0x08080819, 0x0819082b, 0x08081908, 0x0819082b,
+    0x08082b19, 0x0819082b, 0x08190808, 0x0819082b, 0x08191919, 0x0819082b, 0x082b0819, 0x0819082b,
+    0x082b1908, 0x0819082b, 0x19080808, 0x0819082b, 0x19081919, 0x0819082b, 0x19190819, 0x0819082b,
+    0x19191908, 0x0819082b, 0x2b080819, 0x0819082b, 0x2b081908, 0x0819082b, 0x2b190808, 0x0819082b,
+    0x08080808, 0x08191908, 0x0808082b, 0x08191908, 0x08081919, 0x08191908, 0x08082b08, 0x08191908,
+    0x08190819, 0x08191908, 0x08191908, 0x08191908, 0x0819192b, 0x08191908, 0x08192b19, 0x08191908,
+    0x082b0808, 0x08191908, 0x082b1919, 0x08191908, 0x082b2b08, 0x08191908, 0x19080819, 0x08191908,
+    0x19081908, 0x08191908, 0x1908192b, 0x08191908, 0x19082b19, 0x08191908, 0x19190808, 0x08191908,
+    0x1919082b, 0x08191908, 0x19191919, 0x08191908, 0x19192b08, 0x08191908, 0x192b0819, 0x08191908,
+    0x192b1908, 0x08191908, 0x2b080808, 0x08191908, 0x2b08082b, 0x08191908, 0x2b081919, 0x08191908,
+    0x2b082b08, 0x08191908, 0x2b190819, 0x08191908, 0x2b191908, 0x08191908, 0x2b2b0808, 0x08191908,
+    0x08080819, 0x08191919, 0x08081908, 0x08191919, 0x0808192b, 0x08191919, 0x08082b19, 0x08191919,
+    0x08190808, 0x08191919, 0x0819082b, 0x08191919, 0x08191919, 0x08191919, 0x08192b08, 0x08191919,
+    0x082b0819, 0x08191919, 0x082b1908, 0x08191919, 0x19080808, 0x08191919, 0x1908082b, 0x08191919,
+    0x19081919, 0x08191919, 0x19082b08, 0x08191919, 0x19190819, 0x08191919, 0x19191908, 0x08191919,
+    0x192b0808, 0x08191919, 0x2b080819, 0x08191919, 0x2b081908, 0x08191919, 0x2b190808, 0x08191919,
+    0x08080808, 0x0819192b, 0x08081919, 0x0819192b, 0x08082b08, 0x0819192b, 0x08190819, 0x0819192b,
+    0x08191908, 0x0819192b, 0x082b0808, 0x0819192b, 0x19080819, 0x0819192b, 0x19081908, 0x0819192b,
+    0x19190808, 0x0819192b, 0x2b080808, 0x0819192b, 0x2b2b2b2b, 0x0819192b, 0x08080819, 0x08192b08,
+    0x08081908, 0x08192b08, 0x0808192b, 0x08192b08, 0x08082b19, 0x08192b08, 0x08190808, 0x08192b08,
+    0x08191919, 0x08192b08, 0x08192b08, 0x08192b08, 0x082b0819, 0x08192b08, 0x19080808, 0x08192b08,
+    0x1908082b, 0x08192b08, 0x19081919, 0x08192b08, 0x19082b08, 0x08192b08, 0x19190819, 0x08192b08,
+    0x19191908, 0x08192b08, 0x192b0808, 0x08192b08, 0x2b080819, 0x08192b08, 0x2b081908, 0x08192b08,
+    0x08080808, 0x08192b19, 0x0808082b, 0x08192b19, 0x08081919, 0x08192b19, 0x08082b08, 0x08192b19,
+    0x08190819, 0x08192b19, 0x08191908, 0x08192b19, 0x082b0808, 0x08192b19, 0x19080819, 0x08192b19,
+    0x19081908, 0x08192b19, 0x19190808, 0x08192b19, 0x192b2b19, 0x08192b19, 0x2b2b082b, 0x08192b19,
+    0x08081908, 0x08192b2b, 0x08190808, 0x08192b2b, 0x19080808, 0x08192b2b, 0x1919192b, 0x08192b2b,
+    0x08080808, 0x082b0808, 0x0808082b, 0x082b0808, 0x08081919, 0x082b0808, 0x08082b08, 0x082b0808,
+    0x08190819, 0x082b0808, 0x08191908, 0x082b0808, 0x0819192b, 0x082b0808, 0x08192b19, 0x082b0808,
+    0x082b0808, 0x082b0808, 0x082b1919, 0x082b0808, 0x082b2b2b, 0x082b0808, 0x19080819, 0x082b0808,
+    0x19081908, 0x082b0808, 0x19190808, 0x082b0808, 0x1919082b, 0x082b0808, 0x19191919, 0x082b0808,
+    0x192b1908, 0x082b0808, 0x2b080808, 0x082b0808, 0x2b082b2b, 0x082b0808, 0x2b191908, 0x082b0808,
+    0x2b2b2b2b, 0x082b0808, 0x08080819, 0x082b0819, 0x08081908, 0x082b0819, 0x08190808, 0x082b0819,
+    0x0819082b, 0x082b0819, 0x08191919, 0x082b0819, 0x082b0819, 0x082b0819, 0x19080808, 0x082b0819,
+    0x1908082b, 0x082b0819, 0x19081919, 0x082b0819, 0x19190819, 0x082b0819, 0x19191908, 0x082b0819,
+    0x192b0808, 0x082b0819, 0x2b080819, 0x082b0819, 0x2b081908, 0x082b0819, 0x2b190808, 0x082b0819,
+    0x08080808, 0x082b082b, 0x08082b2b, 0x082b082b, 0x082b082b, 0x082b082b, 0x082b2b08, 0x082b082b,
+    0x082b2b2b, 0x082b082b, 0x19081908, 0x082b082b, 0x19190808, 0x082b082b, 0x2b082b08, 0x082b082b,
+    0x2b082b2b, 0x082b082b, 0x2b2b2b08, 0x082b082b, 0x08080819, 0x082b1908, 0x08081908, 0x082b1908,
+    0x0808192b, 0x082b1908, 0x08082b19, 0x082b1908, 0x08190808, 0x082b1908, 0x08191919, 0x082b1908,
+    0x08192b08, 0x082b1908, 0x082b0819, 0x082b1908, 0x082b1908, 0x082b1908, 0x19080808, 0x082b1908,
+    0x1908082b, 0x082b1908, 0x19081919, 0x082b1908, 0x19082b08, 0x082b1908, 0x19190819, 0x082b1908,
+    0x19191908, 0x082b1908, 0x192b0808, 0x082b1908, 0x2b080819, 0x082b1908, 0x2b081908, 0x082b1908,
+    0x2b190808, 0x082b1908, 0x08080808, 0x082b1919, 0x08081919, 0x082b1919, 0x08082b08, 0x082b1919,
+    0x08190819, 0x082b1919, 0x08191908, 0x082b1919, 0x082b0808, 0x082b1919, 0x19080819, 0x082b1919,
+    0x19081908, 0x082b1919, 0x19190808, 0x082b1919, 0x192b192b, 0x082b1919, 0x2b080808, 0x082b1919,
+    0x08080819, 0x082b192b, 0x08081908, 0x082b192b, 0x08190808, 0x082b192b, 0x19080808, 0x082b192b,
+    0x19192b19, 0x082b192b, 0x08080808, 0x082b2b08, 0x08081919, 0x082b2b08, 0x08190819, 0x082b2b08,
+    0x08191908, 0x082b2b08, 0x19080819, 0x082b2b08, 0x19081908, 0x082b2b08, 0x19190808, 0x082b2b08,
+    0x2b082b2b, 0x082b2b08, 0x2b2b2b2b, 0x082b2b08, 0x08080819, 0x082b2b19, 0x08081908, 0x082b2b19,
+    0x08190808, 0x082b2b19, 0x2b191919, 0x082b2b19, 0x08082b2b, 0x082b2b2b, 0x082b082b, 0x082b2b2b,
+    0x192b1908, 0x082b2b2b, 0x2b082b08, 0x082b2b2b, 0x2b082b2b, 0x082b2b2b, 0x08080819, 0x19080808,
+    0x08081908, 0x19080808, 0x0808192b, 0x19080808, 0x08082b19, 0x19080808, 0x08190808, 0x19080808,
+    0x0819082b, 0x19080808, 0x08191919, 0x19080808, 0x08192b08, 0x19080808, 0x08192b2b, 0x19080808,
+    0x082b0819, 0x19080808, 0x082b1908, 0x19080808, 0x082b192b, 0x19080808, 0x19080808, 0x19080808,
+    0x1908082b, 0x19080808, 0x19081919, 0x19080808, 0x19082b08, 0x19080808, 0x19082b2b, 0x19080808,
+    0x19190819, 0x19080808, 0x19191908, 0x19080808, 0x1919192b, 0x19080808, 0x19192b19, 0x19080808,
+    0x192b0808, 0x19080808, 0x192b082b, 0x19080808, 0x192b1919, 0x19080808, 0x2b080819, 0x19080808,
+    0x2b081908, 0x19080808, 0x2b190808, 0x19080808, 0x2b191919, 0x19080808, 0x2b192b08, 0x19080808,
+    0x2b2b0819, 0x19080808, 0x2b2b1908, 0x19080808, 0x08080808, 0x19080819, 0x0808082b, 0x19080819,
+    0x08081919, 0x19080819, 0x08082b08, 0x19080819, 0x08190819, 0x19080819, 0x08191908, 0x19080819,
+    0x0819192b, 0x19080819, 0x08192b19, 0x19080819, 0x082b0808, 0x19080819, 0x082b082b, 0x19080819,
+    0x082b1919, 0x19080819, 0x19080819, 0x19080819, 0x19081908, 0x19080819, 0x1908192b, 0x19080819,
+    0x19082b19, 0x19080819, 0x19190808, 0x19080819, 0x1919082b, 0x19080819, 0x19191919, 0x19080819,
+    0x19192b08, 0x19080819, 0x192b0819, 0x19080819, 0x192b1908, 0x19080819, 0x2b080808, 0x19080819,
+    0x2b08082b, 0x19080819, 0x2b081919, 0x19080819, 0x2b082b08, 0x19080819, 0x2b190819, 0x19080819,
+    0x2b191908, 0x19080819, 0x2b2b0808, 0x19080819, 0x08080819, 0x1908082b, 0x08081908, 0x1908082b,
+    0x08190808, 0x1908082b, 0x0819082b, 0x1908082b, 0x08191919, 0x1908082b, 0x08192b08, 0x1908082b,
+    0x082b1908, 0x1908082b, 0x19080808, 0x1908082b, 0x19081919, 0x1908082b, 0x19082b08, 0x1908082b,
+    0x19190819, 0x1908082b, 0x19191908, 0x1908082b, 0x192b0808, 0x1908082b, 0x2b080819, 0x1908082b,
+    0x2b081908, 0x1908082b, 0x08080808, 0x19081908, 0x0808082b, 0x19081908, 0x08081919, 0x19081908,
+    0x08082b08, 0x19081908, 0x08082b2b, 0x19081908, 0x08190819, 0x19081908, 0x08191908, 0x19081908,
+    0x0819192b, 0x19081908, 0x08192b19, 0x19081908, 0x082b0808, 0x19081908, 0x082b082b, 0x19081908,
+    0x082b1919, 0x19081908, 0x082b2b08, 0x19081908, 0x19080819, 0x19081908, 0x19081908, 0x19081908,
+    0x1908192b, 0x19081908, 0x19082b19, 0x19081908, 0x19190808, 0x19081908, 0x1919082b, 0x19081908,
+    0x19191919, 0x19081908, 0x19192b08, 0x19081908, 0x192b0819, 0x19081908, 0x192b1908, 0x19081908,
+    0x2b080808, 0x19081908, 0x2b08082b, 0x19081908, 0x2b081919, 0x19081908, 0x2b082b08, 0x19081908,
+    0x2b190819, 0x19081908, 0x2b191908, 0x19081908, 0x2b2b0808, 0x19081908, 0x08080819, 0x19081919,
+    0x08081908, 0x19081919, 0x0808192b, 0x19081919, 0x08082b19, 0x19081919, 0x08190808, 0x19081919,
+    0x0819082b, 0x19081919, 0x08191919, 0x19081919, 0x08192b08, 0x19081919, 0x082b0819, 0x19081919,
+    0x082b1908, 0x19081919, 0x19080808, 0x19081919, 0x1908082b, 0x19081919, 0x19081919, 0x19081919,
+    0x19082b08, 0x19081919, 0x19190819, 0x19081919, 0x19191908, 0x19081919, 0x192b0808, 0x19081919,
+    0x192b2b2b, 0x19081919, 0x2b080819, 0x19081919, 0x2b081908, 0x19081919, 0x2b190808, 0x19081919,
+    0x08080808, 0x1908192b, 0x0808082b, 0x1908192b, 0x08081919, 0x1908192b, 0x08082b08, 0x1908192b,
+    0x08190819, 0x1908192b, 0x08191908, 0x1908192b, 0x082b0808, 0x1908192b, 0x19080819, 0x1908192b,
+    0x19081908, 0x1908192b, 0x19190808, 0x1908192b, 0x2b080808, 0x1908192b, 0x2b2b1919, 0x1908192b,
+    0x08080819, 0x19082b08, 0x08081908, 0x19082b08, 0x08082b19, 0x19082b08, 0x08190808, 0x19082b08,
+    0x0819082b, 0x19082b08, 0x08191919, 0x19082b08, 0x08192b08, 0x19082b08, 0x082b0819, 0x19082b08,
+    0x082b1908, 0x19082b08, 0x19080808, 0x19082b08, 0x1908082b, 0x19082b08, 0x19081919, 0x19082b08,
+    0x19082b08, 0x19082b08, 0x19190819, 0x19082b08, 0x19191908, 0x19082b08, 0x192b0808, 0x19082b08,
+    0x2b081908, 0x19082b08, 0x2b190808, 0x19082b08, 0x08080808, 0x19082b19, 0x0808082b, 0x19082b19,
+    0x08081919, 0x19082b19, 0x08082b08, 0x19082b19, 0x08190819, 0x19082b19, 0x08191908, 0x19082b19,
+    0x082b0808, 0x19082b19, 0x19080819, 0x19082b19, 0x19081908, 0x19082b19, 0x19190808, 0x19082b19,
+    0x2b080808, 0x19082b19, 0x2b19192b, 0x19082b19, 0x08080819, 0x19082b2b, 0x08081908, 0x19082b2b,
+    0x08190808, 0x19082b2b, 0x19080808, 0x19082b2b, 0x08080808, 0x19190808, 0x0808082b, 0x19190808,
+    0x08081919, 0x19190808, 0x08082b08, 0x19190808, 0x08190819, 0x19190808, 0x08191908, 0x19190808,
+    0x0819192b, 0x19190808, 0x08192b19, 0x19190808, 0x082b0808, 0x19190808, 0x082b082b, 0x19190808,
+    0x082b1919, 0x19190808, 0x082b2b08, 0x19190808, 0x19080819, 0x19190808, 0x19081908, 0x19190808,
+    0x1908192b, 0x19190808, 0x19082b19, 0x19190808, 0x19190808, 0x19190808, 0x1919082b, 0x19190808,
+    0x19191919, 0x19190808, 0x19192b08, 0x19190808, 0x192b0819, 0x19190808, 0x192b1908, 0x19190808,
+    0x2b080808, 0x19190808, 0x2b08082b, 0x19190808, 0x2b081919, 0x19190808, 0x2b082b08, 0x19190808,
+    0x2b190819, 0x19190808, 0x2b191908, 0x19190808, 0x08080819, 0x19190819, 0x08081908, 0x19190819,
+    0x0808192b, 0x19190819, 0x08082b19, 0x19190819, 0x08190808, 0x19190819, 0x0819082b, 0x19190819,
+    0x08191919, 0x19190819, 0x08192b08, 0x19190819, 0x082b0819, 0x19190819, 0x082b1908, 0x19190819,
+    0x19080808, 0x19190819, 0x1908082b, 0x19190819, 0x19081919, 0x19190819, 0x19082b08, 0x19190819,
+    0x19190819, 0x19190819, 0x19191908, 0x19190819, 0x192b0808, 0x19190819, 0x2b080819, 0x19190819,
+    0x2b081908, 0x19190819, 0x2b190808, 0x19190819, 0x08080808, 0x1919082b, 0x08081919, 0x1919082b,
+    0x08082b08, 0x1919082b, 0x08190819, 0x1919082b, 0x08191908, 0x1919082b, 0x082b0808, 0x1919082b,
+    0x19080819, 0x1919082b, 0x19081908, 0x1919082b, 0x19190808, 0x1919082b, 0x192b2b19, 0x1919082b,
+    0x2b080808, 0x1919082b, 0x08080819, 0x19191908, 0x08081908, 0x19191908, 0x0808192b, 0x19191908,
+    0x08082b19, 0x19191908, 0x08190808, 0x19191908, 0x0819082b, 0x19191908, 0x08191919, 0x19191908,
+    0x08192b08, 0x19191908, 0x082b0819, 0x19191908, 0x082b1908, 0x19191908, 0x19080808, 0x19191908,
+    0x1908082b, 0x19191908, 0x19081919, 0x19191908, 0x19082b08, 0x19191908, 0x19190819, 0x19191908,
+    0x19191908, 0x19191908, 0x192b0808, 0x19191908, 0x2b080819, 0x19191908, 0x2b081908, 0x19191908,
+    0x2b190808, 0x19191908, 0x08080808, 0x19191919, 0x0808082b, 0x19191919, 0x08081919, 0x19191919,
+    0x08082b08, 0x19191919, 0x08190819, 0x19191919, 0x08191908, 0x19191919, 0x082b0808, 0x19191919,
+    0x19080819, 0x19191919, 0x19081908, 0x19191919, 0x19190808, 0x19191919, 0x2b080808, 0x19191919,
+    0x08080819, 0x1919192b, 0x08081908, 0x1919192b, 0x08190808, 0x1919192b, 0x082b192b, 0x1919192b,
+    0x19080808, 0x1919192b, 0x08080808, 0x19192b08, 0x0808082b, 0x19192b08, 0x08081919, 0x19192b08,
+    0x08082b08, 0x19192b08, 0x08190819, 0x19192b08, 0x08191908, 0x19192b08, 0x082b0808, 0x19192b08,
+    0x19080819, 0x19192b08, 0x19081908, 0x19192b08, 0x19190808, 0x19192b08, 0x19192b2b, 0x19192b08,
+    0x2b080808, 0x19192b08, 0x08080819, 0x19192b19, 0x08081908, 0x19192b19, 0x08190808, 0x19192b19,
+    0x19080808, 0x19192b19, 0x08080808, 0x19192b2b, 0x08192b19, 0x19192b2b, 0x2b081919, 0x19192b2b,
+    0x2b2b2b08, 0x19192b2b, 0x08080819, 0x192b0808, 0x08081908, 0x192b0808, 0x0808192b, 0x192b0808,
+    0x08190808, 0x192b0808, 0x0819082b, 0x192b0808, 0x08191919, 0x192b0808, 0x08192b08, 0x192b0808,
+    0x082b0819, 0x192b0808, 0x082b1908, 0x192b0808, 0x19080808, 0x192b0808, 0x19081919, 0x192b0808,
+    0x19082b08, 0x192b0808, 0x19190819, 0x192b0808, 0x19191908, 0x192b0808, 0x192b0808, 0x192b0808,
+    0x2b081908, 0x192b0808, 0x2b190808, 0x192b0808, 0x08080808, 0x192b0819, 0x0808082b, 0x192b0819,
+    0x08081919, 0x192b0819, 0x08082b08, 0x192b0819, 0x08190819, 0x192b0819, 0x08191908, 0x192b0819,
+    0x082b0808, 0x192b0819, 0x19080819, 0x192b0819, 0x19081908, 0x192b0819, 0x19190808, 0x192b0819,
+    0x2b080808, 0x192b0819, 0x2b192b19, 0x192b0819, 0x08081908, 0x192b082b, 0x08190808, 0x192b082b,
+    0x19080808, 0x192b082b, 0x1919192b, 0x192b082b, 0x2b2b0819, 0x192b082b, 0x08080808, 0x192b1908,
+    0x08081919, 0x192b1908, 0x08082b08, 0x192b1908, 0x08190819, 0x192b1908, 0x08191908, 0x192b1908,
+    0x082b0808, 0x192b1908, 0x19080819, 0x192b1908, 0x19081908, 0x192b1908, 0x19190808, 0x192b1908,
+    0x2b080808, 0x192b1908, 0x08080819, 0x192b1919, 0x08081908, 0x192b1919, 0x08190808, 0x192b1919,
+    0x19080808, 0x192b1919, 0x19082b2b, 0x192b1919, 0x192b2b08, 0x192b1919, 0x2b19082b, 0x192b1919,
+    0x08080808, 0x192b192b, 0x2b191908, 0x192b192b, 0x08080819, 0x192b2b08, 0x08081908, 0x192b2b08,
+    0x08190808, 0x192b2b08, 0x192b1919, 0x192b2b08, 0x2b192b08, 0x192b2b08, 0x08080808, 0x192b2b19,
+    0x082b2b2b, 0x192b2b19, 0x1908082b, 0x192b2b2b, 0x2b2b0819, 0x192b2b2b, 0x08080808, 0x2b080808,
+    0x0808082b, 0x2b080808, 0x08081919, 0x2b080808, 0x08082b08, 0x2b080808, 0x08190819, 0x2b080808,
+    0x08191908, 0x2b080808, 0x08192b19, 0x2b080808, 0x082b0808, 0x2b080808, 0x082b1919, 0x2b080808,
+    0x19080819, 0x2b080808, 0x19081908, 0x2b080808, 0x19190808, 0x2b080808, 0x1919082b, 0x2b080808,
+    0x19191919, 0x2b080808, 0x19192b08, 0x2b080808, 0x192b0819, 0x2b080808, 0x2b080808, 0x2b080808,
+    0x2b081919, 0x2b080808, 0x2b190819, 0x2b080808, 0x2b191908, 0x2b080808, 0x08080819, 0x2b080819,
+    0x08081908, 0x2b080819, 0x08082b19, 0x2b080819, 0x08190808, 0x2b080819, 0x0819082b, 0x2b080819,
+    0x08191919, 0x2b080819, 0x08192b08, 0x2b080819, 0x082b0819, 0x2b080819, 0x082b1908, 0x2b080819,
+    0x19080808, 0x2b080819, 0x1908082b, 0x2b080819, 0x19081919, 0x2b080819, 0x19082b08, 0x2b080819,
+    0x19190819, 0x2b080819, 0x19191908, 0x2b080819, 0x2b080819, 0x2b080819, 0x2b081908, 0x2b080819,
+    0x2b190808, 0x2b080819, 0x2b2b2b19, 0x2b080819, 0x08080808, 0x2b08082b, 0x08081919, 0x2b08082b,
+    0x08082b2b, 0x2b08082b, 0x08190819, 0x2b08082b, 0x08191908, 0x2b08082b, 0x19080819, 0x2b08082b,
+    0x19081908, 0x2b08082b, 0x19190808, 0x2b08082b, 0x08080819, 0x2b081908, 0x08081908, 0x2b081908,
+    0x0808192b, 0x2b081908, 0x08082b19, 0x2b081908, 0x08190808, 0x2b081908, 0x0819082b, 0x2b081908,
+    0x08191919, 0x2b081908, 0x08192b08, 0x2b081908, 0x082b0819, 0x2b081908, 0x19080808, 0x2b081908,
+    0x1908082b, 0x2b081908, 0x19081919, 0x2b081908, 0x19082b08, 0x2b081908, 0x19190819, 0x2b081908,
+    0x19191908, 0x2b081908, 0x192b0808, 0x2b081908, 0x2b080819, 0x2b081908, 0x2b081908, 0x2b081908,
+    0x2b190808, 0x2b081908, 0x08080808, 0x2b081919, 0x0808082b, 0x2b081919, 0x08081919, 0x2b081919,
+    0x08082b08, 0x2b081919, 0x08190819, 0x2b081919, 0x08191908, 0x2b081919, 0x082b0808, 0x2b081919,
+    0x19080819, 0x2b081919, 0x19081908, 0x2b081919, 0x19190808, 0x2b081919, 0x2b080808, 0x2b081919,
+    0x2b082b2b, 0x2b081919, 0x08080819, 0x2b08192b, 0x08081908, 0x2b08192b, 0x08190808, 0x2b08192b,
+    0x082b2b19, 0x2b08192b, 0x19080808, 0x2b08192b, 0x08080808, 0x2b082b08, 0x08081919, 0x2b082b08,
+    0x08190819, 0x2b082b08, 0x08191908, 0x2b082b08, 0x19080819, 0x2b082b08, 0x19081908, 0x2b082b08,
+    0x19190808, 0x2b082b08, 0x2b2b082b, 0x2b082b08, 0x08080819, 0x2b082b19, 0x08081908, 0x2b082b19,
+    0x19080808, 0x2b082b19, 0x192b1919, 0x2b082b19, 0x082b082b, 0x2b082b2b, 0x19192b08, 0x2b082b2b,
+    0x19192b2b, 0x2b082b2b, 0x2b08082b, 0x2b082b2b, 0x2b2b082b, 0x2b082b2b, 0x08080819, 0x2b190808,
+    0x08081908, 0x2b190808, 0x08082b19, 0x2b190808, 0x08190808, 0x2b190808, 0x0819082b, 0x2b190808,
+    0x08191919, 0x2b190808, 0x08192b08, 0x2b190808, 0x082b1908, 0x2b190808, 0x19080808, 0x2b190808,
+    0x1908082b, 0x2b190808, 0x19081919, 0x2b190808, 0x19082b08, 0x2b190808, 0x19190819, 0x2b190808,
+    0x19191908, 0x2b190808, 0x192b0808, 0x2b190808, 0x2b080819, 0x2b190808, 0x2b081908, 0x2b190808,
+    0x2b190808, 0x2b190808, 0x08080808, 0x2b190819, 0x08081919, 0x2b190819, 0x08190819, 0x2b190819,
+    0x08191908, 0x2b190819, 0x19080819, 0x2b190819, 0x19081908, 0x2b190819, 0x19190808, 0x2b190819,
+    0x19192b2b, 0x2b190819, 0x08080819, 0x2b19082b, 0x08081908, 0x2b19082b, 0x08190808, 0x2b19082b,
+    0x19080808, 0x2b19082b, 0x2b2b192b, 0x2b19082b, 0x08080808, 0x2b191908, 0x0808082b, 0x2b191908,
+    0x08081919, 0x2b191908, 0x08082b08, 0x2b191908, 0x08190819, 0x2b191908, 0x08191908, 0x2b191908,
+    0x082b0808, 0x2b191908, 0x19080819, 0x2b191908, 0x19081908, 0x2b191908, 0x19190808, 0x2b191908,
+    0x2b080808, 0x2b191908, 0x2b19192b, 0x2b191908, 0x08080819, 0x2b191919, 0x08081908, 0x2b191919,
+    0x08190808, 0x2b191919, 0x19080808, 0x2b191919, 0x2b192b08, 0x2b191919, 0x2b2b0819, 0x2b191919,
+    0x08080808, 0x2b19192b, 0x1908192b, 0x2b19192b, 0x192b1908, 0x2b19192b, 0x08080819, 0x2b192b08,
+    0x08081908, 0x2b192b08, 0x08190808, 0x2b192b08, 0x082b192b, 0x2b192b08, 0x19080808, 0x2b192b08,
+    0x2b2b2b19, 0x2b192b08, 0x08080808, 0x2b192b19, 0x19082b19, 0x2b192b19, 0x1919082b, 0x2b192b19,
+    0x2b190808, 0x2b192b2b, 0x08080808, 0x2b2b0808, 0x08081919, 0x2b2b0808, 0x08082b2b, 0x2b2b0808,
+    0x08191908, 0x2b2b0808, 0x082b082b, 0x2b2b0808, 0x082b2b2b, 0x2b2b0808, 0x19080819, 0x2b2b0808,
+    0x19081908, 0x2b2b0808, 0x19190808, 0x2b2b0808, 0x2b2b082b, 0x2b2b0808, 0x2b2b2b2b, 0x2b2b0808,
+    0x19080808, 0x2b2b0819, 0x192b1919, 0x2b2b0819, 0x0808082b, 0x2b2b082b, 0x08082b2b, 0x2b2b082b,
+    0x082b082b, 0x2b2b082b, 0x082b2b08, 0x2b2b082b, 0x082b2b2b, 0x2b2b082b, 0x2b08082b, 0x2b2b082b,
+    0x2b082b08, 0x2b2b082b, 0x2b082b2b, 0x2b2b082b, 0x2b2b2b08, 0x2b2b082b, 0x08080819, 0x2b2b1908,
+    0x08081908, 0x2b2b1908, 0x08190808, 0x2b2b1908, 0x19080808, 0x2b2b1908, 0x2b082b19, 0x2b2b1908,
+    0x2b2b1908, 0x2b2b1908, 0x08080808, 0x2b2b1919, 0x08192b19, 0x2b2b1919, 0x19190819, 0x2b2b192b,
+    0x08082b2b, 0x2b2b2b08, 0x082b2b08, 0x2b2b2b08, 0x2b2b082b, 0x2b2b2b08, 0x19191908, 0x2b2b2b19,
+    0x2b08192b, 0x2b2b2b19, 0x08082b08, 0x2b2b2b2b, 0x08082b2b, 0x2b2b2b2b, 0x082b0808, 0x2b2b2b2b,
+    0x082b082b, 0x2b2b2b2b, 0x082b2b08, 0x2b2b2b2b, 0x2b082b08, 0x2b2b2b2b, 0x2b2b2b2b, 0x2b2b2b2b,
+};
+
+
+// IQ2_S kernels stage pg_iq2s_grid (8 KB) here once per workgroup: the dependent per-lane grid lookup
+// becomes a ds_load_b64 instead of a divergent global (constant) load. Only kernels that reference it
+// (the IQ2_S ones) get the allocation (34304 + 8192 B still fits 3 workgroups per WGP).
+__shared__ uint2 pg_iq2s_grid_lds[1024];
+
+// One whole 82-byte IQ2_S super block of one weight row (= one 256-wide K chunk), fetched with five
+// unaligned 16-byte loads + one u16 (2-byte aligned rows; gfx11 runs in unaligned access mode):
+// d | qs[32] | signs[32] | qh[8] | scales[8] land field-aligned in registers, no shifts needed.
+struct Iq2sSuper {
+    uint32_t d;
+    uint4    qs0, qs1, sg0, sg1, hs;  // hs: qh[0..8) in x,y and scales[0..8) in z,w
+};
+
+static __device__ __forceinline__ Iq2sSuper iq2s_fetch_super(const uint8_t * row, uint32_t sbi) {
+    const uint8_t * sb = row + (size_t) sbi * 82;
+    Iq2sSuper       s;
+    s.d   = *(const u16_u *) sb;
+    s.qs0 = *(const uint4_u *) (sb + 2);
+    s.qs1 = *(const uint4_u *) (sb + 18);
+    s.sg0 = *(const uint4_u *) (sb + 34);
+    s.sg1 = *(const uint4_u *) (sb + 50);
+    s.hs  = *(const uint4_u *) (sb + 66);
+    return s;
+}
+
+// block bb (wave-uniform) of a fetched super block in the per-block raw form decode expects:
+// uniform dynamic register indexing (v_movrels), no loads
+static __device__ __forceinline__ WeightRaw<HRX_FMT_IQ2_S> iq2s_at(const Iq2sSuper & s, uint32_t bb) {
+    const uint32_t qs[8] = { s.qs0.x, s.qs0.y, s.qs0.z, s.qs0.w, s.qs1.x, s.qs1.y, s.qs1.z, s.qs1.w };
+    const uint32_t sg[8] = { s.sg0.x, s.sg0.y, s.sg0.z, s.sg0.w, s.sg1.x, s.sg1.y, s.sg1.z, s.sg1.w };
+    const uint64_t qh = ((uint64_t) s.hs.y << 32) | s.hs.x;
+    const uint64_t sc = ((uint64_t) s.hs.w << 32) | s.hs.z;
+    WeightRaw<HRX_FMT_IQ2_S> r;
+    r.dbits = s.d;
+    r.qs    = qs[bb];
+    r.signs = sg[bb];
+    r.qh    = (uint32_t) (qh >> (8 * bb)) & 0xFFu;
+    r.sc    = (uint32_t) (sc >> (8 * bb)) & 0xFFu;
+    return r;
+}
 
 // IQ4_NL code book (ggml kvalues_iq4nl) as signed bytes, four per word
 #define HRX_IQ4_T0 0xBFAD9881u  // -127 -104  -83  -65
@@ -324,6 +631,16 @@ static __device__ __forceinline__ WeightRaw<FMT> fetch_weight_block(const uint8_
         r.qh    = sb[66 + j];
         r.signs = *(const u32_u *) (sb + 74 + 4 * j);
         r.sc    = (sb[106 + (j >> 1)] >> (4 * (j & 1))) & 0xFu;
+    } else if constexpr (FMT == HRX_FMT_IQ2_S) {
+        // 82-byte super blocks, 2-byte aligned: d | qs[32] | signs[32] | qh[8] | scales[8];
+        // 32-wide block j = kb & 7 reads qs[4j .. 4j + 4), signs[4j .. 4j + 4), qh[j], scales[j]
+        const uint8_t * sb = row + (size_t) (kb >> 3) * 82;
+        const uint32_t  j  = kb & 7;
+        r.dbits = *(const u16_u *) sb;
+        r.qs    = *(const u32_u *) (sb + 2 + 4 * j);
+        r.signs = *(const u32_u *) (sb + 34 + 4 * j);
+        r.qh    = sb[66 + j];
+        r.sc    = sb[74 + j];
     } else if constexpr (FMT == HRX_FMT_NVFP4) {
         // 36-byte super blocks (d[4] e4m3 group scales, qs[32]); the 32-wide unit kb & 1 covers groups
         // 2u and 2u + 1, whose 16 code bytes are qs[16u .. 16u + 16). 36 bytes keep it 4-byte aligned.
@@ -485,6 +802,25 @@ static __device__ __forceinline__ WeightBlock decode_weight_block(const WeightRa
         wb.b1 = codes_to_half16(c1, (_Float16) 128.0f);
         wb.s0 = f16_lo(r.dbits) * (float) (1 + 2 * r.sc);
         wb.s1 = wb.s0;
+    } else if constexpr (FMT == HRX_FMT_IQ2_S) {
+        // signed grid values -43..43 as exact f16 integers (stored biased by 128); grid l (0..3) gives
+        // elements 8l .. 8l + 7, index qs[l] | bits 2l, 2l + 1 of qh << 8, sign bits = byte l of signs.
+        // Elements 0..15 use the low scale nibble, 16..31 the high one: d * (0.5 + s) / 4.
+        uint32_t c[8];
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = ((r.qs >> (8 * l)) & 0xFFu) | (((r.qh >> (2 * l)) & 3u) << 8);
+            const uint32_t sg  = (r.signs >> (8 * l)) & 0xFFu;
+            const uint2    gv  = pg_iq2s_grid_lds[idx];
+            c[2 * l]     = iq3s_signed(gv.x, sg & 0xFu) ^ 0x80808080u;
+            c[2 * l + 1] = iq3s_signed(gv.y, sg >> 4) ^ 0x80808080u;
+        }
+        const uint32_t c0[4] = { c[0], c[1], c[2], c[3] }, c1[4] = { c[4], c[5], c[6], c[7] };
+        wb.b0 = codes_to_half16(c0, (_Float16) 128.0f);
+        wb.b1 = codes_to_half16(c1, (_Float16) 128.0f);
+        const float d = f16_lo(r.dbits);
+        wb.s0 = d * (0.5f + (float) (r.sc & 0xFu)) * 0.25f;
+        wb.s1 = d * (0.5f + (float) (r.sc >> 4)) * 0.25f;
     } else if constexpr (FMT == HRX_FMT_NVFP4) {
         // one e4m3 scale per 16-value group: s0 for elements 0..15, s1 for 16..31 (unlike every other
         // format here but Q6_K these differ, so the WMMA result is scaled per fragment)
@@ -567,6 +903,14 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
         wrow[j] = (SWIGLU && j == 1 ? w_up + (size_t) g * p.w_nb_g : wg) + (size_t) nn * p.w_nb_n;
     }
 
+    if constexpr (FMT == HRX_FMT_IQ2_S) {
+        // row_count is workgroup-uniform; the first K chunk's __syncthreads publishes the grid
+        if (row_count > 0) {
+            for (uint32_t i = tid; i < 1024; i += THREADS) {
+                pg_iq2s_grid_lds[i] = make_uint2(pg_iq2s_grid[2 * i], pg_iq2s_grid[2 * i + 1]);
+            }
+        }
+    }
     const uint32_t m_begin = GATHER ? 0 : blockIdx.z * MT;
     const uint32_t m_step  = GATHER ? MT : row_count;   // bmm: one tile per workgroup
     for (uint32_t m0 = m_begin; m0 < row_count; m0 += m_step) {
@@ -597,13 +941,16 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
             acc[i][1] = (float8) 0.0f;
         }
 
+        Iq2sSuper sup[2];  // IQ2_S: the whole super block of the current chunk (KCT == 256)
         for (uint32_t k0 = 0; k0 < p.K; k0 += KCT) {
             const uint32_t kc     = p.K - k0 < KCT ? p.K - k0 : KCT;
             const uint32_t blocks = kc / 32;
             WeightRaw<FMT> raw[2];
             #pragma unroll
             for (int j = 0; j < NF; ++j) {
-                if constexpr (PF) {
+                if constexpr (PF && FMT == HRX_FMT_IQ2_S) {
+                    sup[j] = iq2s_fetch_super(wrow[j], k0 >> 8);
+                } else if constexpr (PF) {
                     raw[j] = fetch_weight_block<FMT>(wrow[j], k0 >> 5);
                 }
             }
@@ -689,6 +1036,33 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
                     }
                     break;
                 }
+                if constexpr (PF && FMT == HRX_FMT_IQ2_S) {
+                    // b == 0 here: the chunk is one super block (K is a multiple of 256), already in
+                    // registers; its 8 blocks are decoded with compile-time field selects (no loads)
+                    static_assert(KCT == 256, "IQ2_S: one super block per K chunk");
+                    // one decoded fragment live at a time (as the Q6_K path): lower VGPR pressure
+                    #pragma unroll 1
+                    for (uint32_t bb = 0; bb < 8; ++bb) {
+                        #pragma unroll
+                        for (int j = 0; j < NF; ++j) {
+                            const WeightBlock wq = decode_weight_block<FMT>(iq2s_at(sup[j], bb), kb + bb);
+                            #pragma unroll
+                            for (int i = 0; i < MF; ++i) {
+                                if (m0 + i * 16 >= row_count) {
+                                    break;  // wave-uniform: the rest of the tile has no rows
+                                }
+                                const _Float16 * src = &a_lds[i * 16 + (lane & 15)][32 * bb];
+                                const half16     a0  = *(const half16 *) src;
+                                const half16     a1  = *(const half16 *) (src + 16);
+                                const float8 t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, wq.b0, (float8) 0.0f);
+                                acc[i][j] += wq.s0 * t0;
+                                const float8 t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, wq.b1, (float8) 0.0f);
+                                acc[i][j] += wq.s1 * t1;
+                            }
+                        }
+                    }
+                    break;
+                }
                 if constexpr (PF && FMT == HRX_FMT_Q6_K) {
                     // one weight fragment at a time: only the prefetched raw bytes of both fragments
                     // and one decoded fragment are live (fits the VGPR budget without spilling)
@@ -744,7 +1118,7 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
                     #pragma unroll
                     for (int j = 0; j < NF; ++j) {
                         const WeightBlock & wb = wbs[j];
-                        if constexpr (FMT == HRX_FMT_Q6_K || FMT == HRX_FMT_NVFP4) {
+                        if constexpr (FMT == HRX_FMT_Q6_K || FMT == HRX_FMT_NVFP4 || FMT == HRX_FMT_IQ2_S) {
                             const float8 t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, wb.b0, (float8) 0.0f);
                             acc[i][j] += wb.s0 * t0;
                             const float8 t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, wb.b1, (float8) 0.0f);
@@ -816,6 +1190,231 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// IQ2_S mmid / swiglu: row tile chosen at RUNTIME from the expert's live row count (the m64 / w4 ABI, grid and
+// export names are unchanged). One LDS activation buffer is shared by three tile shapes of equal size:
+//   rows <= 16: MT 16, K chunks of 1024 (1 row fragment, 3 chunks for K 2560 instead of 10)
+//   rows <= 32: MT 32, K chunks of 512
+//   else      : MT 64, K chunks of 256 (the full tile; more rows loop over further tiles, the remainder again
+//               picks the smallest shape that holds it)
+// Only live rows / live K blocks are staged and only live 16-row fragments are multiplied (WMMA rows are
+// independent, so stale LDS in dead rows of a live fragment only reaches discarded outputs). Experts without
+// rows return before the grid staging and before any barrier (workgroup-uniform).
+// tile shapes: 1 = 16-row tiles only, 2 = 16 / 32 (more rows loop over 32-row tiles), 3 = 16 / 32 / 64
+#ifndef HRX_IQ2S_SHAPES
+#define HRX_IQ2S_SHAPES 2
+#endif
+#define HRX_IQ2S_LDS_HALFS (64 * (256 + KC_PAD))
+static_assert(16 * (1024 + KC_PAD) <= HRX_IQ2S_LDS_HALFS && 32 * (512 + KC_PAD) <= HRX_IQ2S_LDS_HALFS, "iq2s lds");
+
+// IQ2_S: one 8-element grid entry l (0..3, may differ per lane) of a block as four f16 pair dwords
+static __device__ __forceinline__ void iq2s_dec_entry(const WeightRaw<HRX_FMT_IQ2_S> & r, uint32_t l, uint32_t * o) {
+    const uint32_t idx = ((r.qs >> (8 * l)) & 0xFFu) | (((r.qh >> (2 * l)) & 3u) << 8);
+    const uint32_t sg  = (r.signs >> (8 * l)) & 0xFFu;
+    const uint2    gv  = pg_iq2s_grid_lds[idx];
+    bytes_to_half(iq3s_signed(gv.x, sg & 0xFu) ^ 0x80808080u, (_Float16) 128.0f, o[0], o[1]);
+    bytes_to_half(iq3s_signed(gv.y, sg >> 4) ^ 0x80808080u, (_Float16) 128.0f, o[2], o[3]);
+}
+template <int MT, int KCT, bool SWIGLU>
+static __device__ __forceinline__ void iq2s_mmid_tile(const float * __restrict__ x, const int32_t * __restrict__ table,
+                                                      const uint8_t * const (&wrow)[2], const uint32_t (&wn)[2],
+                                                      float * __restrict__ out, const PrefillGemmParams & p, uint32_t g,
+                                                      uint32_t m0, uint32_t row_count, _Float16 * a_base,
+                                                      uint32_t * row_in, uint32_t * row_out) {
+    constexpr int      MF      = MT / 16;
+    constexpr int      LD      = KCT + KC_PAD;
+    constexpr int      NBK     = KCT / 32;
+    constexpr uint32_t THREADS = 128;
+    static_assert(KCT % 256 == 0, "IQ2_S: whole super blocks per K chunk");
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31;
+    const uint32_t nr   = row_count - m0 < (uint32_t) MT ? row_count - m0 : (uint32_t) MT;  // live rows
+
+    __syncthreads();  // previous tile's row_out / a_lds readers are done
+    for (uint32_t r = tid; r < MT; r += THREADS) {
+        uint32_t in_off = 0, out_off = ~0u;
+        if (r < nr) {
+            const uint32_t a  = (uint32_t) table[p.E + (size_t) g * p.T + m0 + r];
+            const uint32_t t  = a / p.R;
+            const uint32_t rt = a - t * p.R;
+            in_off  = t * p.in_nb_t + (rt % p.in_route_count) * p.in_nb_r;
+            out_off = t * p.out_nb_t + rt * p.out_nb_r;
+        }
+        row_in[r]  = in_off;
+        row_out[r] = out_off;
+    }
+
+    float8 acc[MF][2];
+    #pragma unroll
+    for (int i = 0; i < MF; ++i) {
+        acc[i][0] = (float8) 0.0f;
+        acc[i][1] = (float8) 0.0f;
+    }
+
+    Iq2sSuper sup[2];  // the next super block to decode (fetched ahead)
+    for (uint32_t k0 = 0; k0 < p.K; k0 += KCT) {
+        const uint32_t kc     = p.K - k0 < KCT ? p.K - k0 : KCT;
+        const uint32_t blocks = kc / 32;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            sup[j] = iq2s_fetch_super(wrow[j], k0 >> 8);
+        }
+        __syncthreads();
+        // stage x[rows][k0 .. k0 + kc) as f16, one 32-wide block per task (constant trip count, dead rows as
+        // zeros: measured ~3% faster at T 16 than a live-row-only loop)
+        for (uint32_t task = tid; task < (uint32_t) MT * NBK; task += THREADS) {
+            const uint32_t r = task / NBK;
+            const uint32_t b = task % NBK;
+            if (b < blocks) {
+                half8 h[4];
+                if (r < nr) {
+                    const float4 * src = (const float4 *) (x + (size_t) row_in[r] + k0 + 32 * b);
+                    #pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        const float4 v = src[q];
+                        h[q >> 1][(q & 1) * 4 + 0] = (_Float16) v.x;
+                        h[q >> 1][(q & 1) * 4 + 1] = (_Float16) v.y;
+                        h[q >> 1][(q & 1) * 4 + 2] = (_Float16) v.z;
+                        h[q >> 1][(q & 1) * 4 + 3] = (_Float16) v.w;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        h[q] = (half8) (_Float16) 0.0f;
+                    }
+                }
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    *(half8 *) &a_base[r * LD + 32 * b + 8 * q] = h[q];
+                }
+            }
+        }
+        __syncthreads();
+
+        const uint32_t kb  = k0 >> 5;
+        const uint32_t nsb = blocks >> 3;
+        #pragma unroll 1
+        for (uint32_t sbk = 0; sbk < nsb; ++sbk) {
+            Iq2sSuper cur[2];
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                cur[j] = sup[j];
+            }
+            if (KCT > 256 && sbk + 1 < nsb) {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    sup[j] = iq2s_fetch_super(wrow[j], (k0 >> 8) + sbk + 1);
+                }
+            }
+            #pragma unroll 1
+            for (uint32_t bb = 0; bb < 8; ++bb) {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    // half-wave h decodes fragment h (K 16h .. 16h + 15) of the block; v_permlanex16 gives it the
+                    // other one. Each half-wave's WMMA rows use that half's A and B copies, so half-wave 1 pairs
+                    // its own fragment with a1 and the received one with a0 (A addresses swapped per half).
+                    const WeightRaw<HRX_FMT_IQ2_S> rw = iq2s_at(cur[j], bb);
+                    const uint32_t                 h  = lane >> 4;
+                    u32x8                          cp, cq;
+                    uint32_t                       e[8];
+                    iq2s_dec_entry(rw, 2 * h, e);
+                    iq2s_dec_entry(rw, 2 * h + 1, e + 4);
+                    #pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        cp[d] = e[d];
+                        cq[d] = __builtin_amdgcn_permlanex16(e[d], e[d], 0x76543210u, 0xFEDCBA98u, false, false);
+                    }
+                    const half16 bp = __builtin_bit_cast(half16, cp), bq = __builtin_bit_cast(half16, cq);
+                    const float  dd = f16_lo(rw.dbits) * 0.25f;
+                    const float  sp = dd * (0.5f + (float) ((rw.sc >> (4 * h)) & 0xFu));
+                    const float  sq = dd * (0.5f + (float) ((rw.sc >> (4 - 4 * h)) & 0xFu));
+                    #pragma unroll
+                    for (int i = 0; i < MF; ++i) {
+                        if (i > 0 && i * 16 >= (int) nr) {
+                            break;
+                        }
+                        const _Float16 * src = &a_base[(i * 16 + (lane & 15)) * LD + 256 * sbk + 32 * bb];
+                        const half16     ap  = *(const half16 *) (src + 16 * h);
+                        const half16     aq  = *(const half16 *) (src + 16 - 16 * h);
+                        const float8 t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ap, bp, (float8) 0.0f);
+                        acc[i][j] += sp * t0;
+                        const float8 t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(aq, bq, (float8) 0.0f);
+                        acc[i][j] += sq * t1;
+                    }
+                }
+            }
+        }
+    }
+
+    // result layout: lane holds column (lane & 15), rows 2e + (lane >> 4) of each fragment
+    #pragma unroll
+    for (int i = 0; i < MF; ++i) {
+        if (i > 0 && i * 16 >= (int) nr) {
+            break;
+        }
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const uint32_t r   = i * 16 + 2 * e + (lane >> 4);
+            const uint32_t off = row_out[r];
+            if (SWIGLU && off != ~0u && wn[0] < p.N) {
+                const float gt = acc[i][0][e];
+                out[(size_t) off + wn[0]] = gt / (1.0f + __expf(-gt)) * acc[i][1][e];
+            } else if (!SWIGLU && off != ~0u) {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    if (wn[j] < p.N) {
+                        out[(size_t) off + wn[j]] = acc[i][j][e];
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <bool SWIGLU>
+static __device__ __forceinline__ void iq2s_mmid(const float * __restrict__ x, const int32_t * __restrict__ table,
+                                                 const uint8_t * __restrict__ w, const uint8_t * __restrict__ w_up,
+                                                 float * __restrict__ out, const PrefillGemmParams & p) {
+    __shared__ __attribute__((aligned(16))) _Float16 a_lds[HRX_IQ2S_LDS_HALFS];
+    __shared__ uint32_t row_in[64];
+    __shared__ uint32_t row_out[64];
+    const uint32_t g         = blockIdx.y;
+    const uint32_t row_count = (uint32_t) table[g];
+    if (row_count == 0) {
+        return;  // workgroup-uniform, before any barrier: empty experts skip the grid staging
+    }
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31;
+    const uint32_t wave = tid >> 5;
+    const uint32_t n0   = blockIdx.x * (SWIGLU ? 16 * 4 : 32 * 4);
+    const uint8_t * wg  = w + (size_t) g * p.w_nb_g;
+    uint32_t        wn[2];
+    const uint8_t * wrow[2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        wn[j]   = SWIGLU ? n0 + wave * 16 + (lane & 15) : n0 + wave * 32 + j * 16 + (lane & 15);
+        const uint32_t nn = wn[j] < p.N ? wn[j] : p.N - 1;
+        wrow[j] = (SWIGLU && j == 1 ? w_up + (size_t) g * p.w_nb_g : wg) + (size_t) nn * p.w_nb_n;
+    }
+    // the first tile's barriers publish the grid
+    for (uint32_t i = tid; i < 1024; i += 128) {
+        pg_iq2s_grid_lds[i] = make_uint2(pg_iq2s_grid[2 * i], pg_iq2s_grid[2 * i + 1]);
+    }
+    for (uint32_t m0 = 0; m0 < row_count;) {
+        const uint32_t rem = row_count - m0;
+        if (HRX_IQ2S_SHAPES == 1 || rem <= 16) {
+            iq2s_mmid_tile<16, 1024, SWIGLU>(x, table, wrow, wn, out, p, g, m0, row_count, a_lds, row_in, row_out);
+            m0 += 16;
+        } else if (HRX_IQ2S_SHAPES == 2 || rem <= 32) {
+            iq2s_mmid_tile<32, 512, SWIGLU>(x, table, wrow, wn, out, p, g, m0, row_count, a_lds, row_in, row_out);
+            m0 += 32;
+        } else {
+            iq2s_mmid_tile<64, 256, SWIGLU>(x, table, wrow, wn, out, p, g, m0, row_count, a_lds, row_in, row_out);
+            m0 += 64;
+        }
+    }
+}
+
 #define HRX_PREFILL_ARGS                                                                                       \
     uint32_t K, uint32_t N, uint32_t T, uint32_t R, uint32_t in_route_count, uint32_t E, uint32_t in_nb_g,     \
         uint32_t in_nb_r, uint32_t in_nb_t, uint32_t out_nb_g, uint32_t out_nb_r, uint32_t out_nb_t,           \
@@ -870,6 +1469,20 @@ HRX_PREFILL_MMID_SWIGLU(hrx_prefill_mmid_swiglu_q5_k_m64_w4, HRX_FMT_Q5_K, 64, 4
 HRX_PREFILL_MMID(hrx_prefill_mmid_iq4_nl_m64_w4, HRX_FMT_IQ4_NL, 64, 4, true)
 HRX_PREFILL_MMID(hrx_prefill_mmid_iq3_s_m64_w4, HRX_FMT_IQ3_S, 64, 4, true)
 HRX_PREFILL_MMID_SWIGLU(hrx_prefill_mmid_swiglu_iq3_s_m64_w4, HRX_FMT_IQ3_S, 64, 4, true)
+// IQ2_S: same exports / ABI; the row tile is picked per expert at runtime (iq2s_mmid above)
+extern "C" __global__ void __launch_bounds__(128)
+hrx_prefill_mmid_iq2_s_m64_w4(const float * __restrict__ x, const int32_t * __restrict__ table,
+                              const uint8_t * __restrict__ w, float * __restrict__ out, HRX_PREFILL_ARGS) {
+    const PrefillGemmParams p = HRX_PREFILL_PARAMS;
+    iq2s_mmid<false>(x, table, w, nullptr, out, p);
+}
+extern "C" __global__ void __launch_bounds__(128)
+hrx_prefill_mmid_swiglu_iq2_s_m64_w4(const float * __restrict__ x, const int32_t * __restrict__ table,
+                                     const uint8_t * __restrict__ w_gate, const uint8_t * __restrict__ w_up,
+                                     float * __restrict__ out, HRX_PREFILL_ARGS) {
+    const PrefillGemmParams p = HRX_PREFILL_PARAMS;
+    iq2s_mmid<true>(x, table, w_gate, w_up, out, p);
+}
 // 128-row tiles: one 16-row weight fragment per wave (16 * waves weight rows), K chunks of 128
 HRX_PREFILL_MMID(hrx_prefill_mmid_mxfp4_m128_w8, HRX_FMT_MXFP4, 128, 8, true, 1, 128)
 HRX_PREFILL_MMID(hrx_prefill_mmid_nvfp4_m128_w8, HRX_FMT_NVFP4, 128, 8, true, 1, 128)

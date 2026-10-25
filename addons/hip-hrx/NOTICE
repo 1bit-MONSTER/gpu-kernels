@@ -19,6 +19,11 @@ Third-party-derived code in this directory
 - kernels/hrx_prefill_gemm.hip, table pg_iq3s_grid: the same 512-entry IQ3_S grid, copied from
   kernels/hrx_dense_prefill.hip (dp_iq3s_grid, above). Same source, license and copyright line.
 
+- kernels/hrx_prefill_gemm.hip, table pg_iq2s_grid: the 1024-entry IQ2_S grid (iq2s_grid, as 2048 dwords), copied
+  from ggml/src/ggml-common.h of ggml as vendored in llama.cpp (https://github.com/ggml-org/llama.cpp). MIT License,
+  Copyright (c) 2023-2026 The ggml authors. The table is part of the GGUF IQ2_S format definition; the kernel code
+  around it is our own.
+
 Every other kernel, matcher and tool here is our own work.
 
 When code derived from a third-party project is added (for example MIT-licensed GSQHalo
