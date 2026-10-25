@@ -3,7 +3,7 @@
 // 1bit Binary License (LICENSE-BINARY).
 
 // Decode MUL_MAT_ID (1..4 tokens) on HIP kernels (kernels/moe_decode_mmid.hip), native GGUF
-// Q4_K / Q5_K / Q5_1 / Q6_K / Q8_0 / MXFP4 / NVFP4 / Q2_0 / IQ4_NL / IQ3_S expert weights:
+// Q4_K / Q5_K / Q5_1 / Q6_K / Q8_0 / MXFP4 / NVFP4 / Q2_0 / IQ4_NL / IQ3_S / IQ2_S expert weights:
 //   hip.moe_decode.swiglu  gate MUL_MAT_ID + up MUL_MAT_ID + GLU(swiglu) -> one dispatch
 //   hip.moe_decode.mmid    a single MUL_MAT_ID
 // Both read the route ids directly (no routing tables). Priorities sit above the Loom decode /
@@ -26,6 +26,7 @@
 #include "ggml.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 
 namespace ggml::hrx {
@@ -65,7 +66,21 @@ constexpr FormatKernels kFormats[] = {
     { CommonMulMatWeightFormat::Q5K, "moe_decode_mmid_q5_k", "moe_decode_swiglu_q5_k", 2, 256 },
     { CommonMulMatWeightFormat::IQ4_NL, "moe_decode_mmid_iq4_nl", "moe_decode_swiglu_iq4_nl", 4, 32 },
     { CommonMulMatWeightFormat::IQ3_S, "moe_decode_mmid_iq3_s", "moe_decode_swiglu_iq3_s", 2, 256 },
+    // IQ2_S (Qwen3.8-Flash-Next UD-IQ3_XXS routed gate / up): GEAK-authored, the IQ3_S geometry
+    { CommonMulMatWeightFormat::IQ2_S, "moe_decode_mmid_iq2_s", "moe_decode_swiglu_iq2_s", 2, 256 },
 };
+
+// IQ2_S decode on these kernels (default) or on the IQ2_S prefill GEMM, which takes every IQ2_S batch from one
+// token (GGML_HRX_HIP_IQ2S_DECODE=0). Qwen3.8-Flash-Next UD-IQ3_XXS on gfx1151 (performance mode, 2026-10-25),
+// llama-bench tg128 x3 interleaved, these kernels / the GEMM: 26.53 26.93 27.02 / 25.97 26.03 24.63 tok/s;
+// llama-server code / prose / short 25.41 / 26.79 / 48.46 vs 25.17 / 25.75 / 45.56; PPL 1.9514 either way.
+bool iq2s_decode_enabled() {
+    static const bool enabled = [] {
+        const char * env = std::getenv("GGML_HRX_HIP_IQ2S_DECODE");
+        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
+    }();
+    return enabled;
+}
 
 const FormatKernels * find_format(CommonMulMatWeightFormat format) {
     for (const FormatKernels & f : kFormats) {
@@ -114,6 +129,10 @@ const FormatKernels * admit(const CommonMulMatIdMatch & m, int64_t min_tokens = 
     }
     const FormatKernels * f = find_format(m.weight_format);
     if (f == nullptr || m.input_size % f->block_elems != 0) {
+        return nullptr;
+    }
+    // IQ2_S: GGML_HRX_HIP_IQ2S_DECODE=0 leaves its decode batches to the IQ2_S prefill GEMM (dispatch-hip-prefill-gemm.cpp)
+    if (m.weight_format == CommonMulMatWeightFormat::IQ2_S && !iq2s_decode_enabled()) {
         return nullptr;
     }
     // MXFP4 experts (gpt-oss) keep hip.gptoss_moe (240 / 239) on batched steps: not measured here

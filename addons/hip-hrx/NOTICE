@@ -24,6 +24,9 @@ Third-party-derived code in this directory
   Copyright (c) 2023-2026 The ggml authors. The table is part of the GGUF IQ2_S format definition; the kernel code
   around it is our own.
 
+- kernels/moe_decode_mmid.hip, table md_iq2s_grid: the same IQ2_S grid (iq2s_grid), from the same source;
+  MIT License, Copyright (c) 2023-2026 The ggml authors.
+
 Every other kernel, matcher and tool here is our own work.
 
 When code derived from a third-party project is added (for example MIT-licensed GSQHalo

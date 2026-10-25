@@ -40,7 +40,7 @@ example.
 
 | matcher file | registrations | kernel |
 |---|---|---|
-| dispatch-hip-moe-decode.cpp | `hip.moe_decode.swiglu`, `hip.moe_decode.mmid` (MUL_MAT_ID, 1..4 tokens, Q4_K/Q6_K/Q8_0/MXFP4/NVFP4/Q2_0/Q5_1/Q5_K) | moe_decode_mmid.hip |
+| dispatch-hip-moe-decode.cpp | `hip.moe_decode.swiglu`, `hip.moe_decode.mmid` (MUL_MAT_ID, 1..4 tokens, Q4_K/Q6_K/Q8_0/MXFP4/NVFP4/Q2_0/Q5_1/Q5_K/IQ3_S/IQ2_S; IQ2_S GEAK-authored, `GGML_HRX_HIP_IQ2S_DECODE=0` leaves it to the prefill GEMM) | moe_decode_mmid.hip |
 | dispatch-hip-mul-mat-rows.cpp | `hip.mul_mat_rows` (F32/F16 MUL_MAT few rows: MoE routers) | hip_mul_mat_rows_f32.hip |
 | dispatch-hip-dense-swiglu.cpp | one-token Q4_K/Q5_K/NVFP4/Q2_0 gate/up + SwiGLU (NVFP4 and Q2_0 pair only with themselves) | dense_decode_kquant.hip |
 | dispatch-hip-kquant-tokens.cpp | (NVFP4 / Q2_0 also at 1 token, `GGML_HRX_HIP_KQT_ONE=0` off) `hip.kquant_tokens.swiglu` (Fused MUL_MAT, 335: gate/up + SwiGLU), `hip.kquant_tokens.mm_add` (190: + residual ADD), `hip.kquant_tokens.mm` (86): 2..16-token (speculative-verify; 9..16 on the 16-accumulator kqt_*_t16 build) Q3_K/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL/NVFP4/Q2_0 projections on q8_1_x4 (NVFP4 / Q2_0 gate/up only as self pairs) activations, each weight block read once for all tokens; `GGML_HRX_DISABLE_DISPATCH=hip.kquant_tokens` off, `GGML_HRX_KQT_MAX_TOKENS=8` the old 8-token bound | kquant_tokens_q8.hip |
