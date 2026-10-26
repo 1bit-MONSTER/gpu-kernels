@@ -20,6 +20,9 @@
 // Ternary rows: PQ2_0 tensors go up as they are (kqt_*_pq2); Q4_0 tensors are taken as exact ternary and go up as
 // ggml-hrx's format-90 copy (kqt_*_t2), packed here the way the upload packs them; the reference stays the GGUF
 // Q4_0 rows.
+// kqt1h_* symbols (one-token ternary rows with an f16 activation, kernels/kqt_tern1_f16.h) take T = 1 and the f32
+// activation as it is; their reference is the same dot in double on the f16-rounded activation (the kernel's
+// arithmetic up to its f32 sums), and the NMSE vs the f32 activation is reported as for the q8 kernels.
 
 #include "ggml.h"
 #include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
@@ -27,6 +30,7 @@
 #include "hip/hip-code-objects.h"
 #include "hrx_runtime.h"
 #include "../kernels/kqt_geometry.h"
+#include "../kernels/kqt_t1h_geometry.h"
 
 #include <algorithm>
 #include <cctype>
@@ -305,6 +309,11 @@ int main(int argc, char ** argv) {
                            mm ? std::string("kqt_mm_") + fmt_name(w0[0].type) + t16_suffix :
                                 std::string("kqt_swiglu_") + fmt_name(w0[0].type) + "_" + fmt_name(w1[0].type) + t16_suffix;
     const bool    t16    = std::strstr(symbol.c_str(), "_t16") != nullptr;
+    const bool    f16act = symbol.rfind("kqt1h_", 0) == 0;
+    if (f16act && T != 1) {
+        std::fprintf(stderr, "%s takes one token\n", symbol.c_str());
+        return 2;
+    }
     if (T > 8 && !t16) {
         std::fprintf(stderr, "%s takes at most 8 tokens (the 16-token build is kqt_*_t16)\n", symbol.c_str());
         return 2;
@@ -316,6 +325,11 @@ int main(int argc, char ** argv) {
     uint32_t rpw    = t16 ? (mm ? KQT16_MM_RPW : KQT16_SW_RPW) : (mm ? KQT_MM_RPW : KQT_SW_RPW);
     uint32_t waves  = t16 ? (mm ? KQT16_MM_WAVES : KQT16_SW_WAVES) : (mm ? KQT_MM_WAVES : KQT_SW_WAVES);
     uint32_t blocks = t16 ? (mm ? KQT16_MM_BLOCKS : KQT16_SW_BLOCKS) : (mm ? KQT_MM_BLOCKS : KQT_SW_BLOCKS);
+    if (f16act) {
+        rpw    = mm ? KQT1H_MM_RPW : KQT1H_SW_RPW;
+        waves  = mm ? KQT1H_MM_WAVES : KQT1H_SW_WAVES;
+        blocks = 1;
+    }
     const bool swept = std::strstr(symbol.c_str(), "_r") != nullptr;
     if (swept) {
         const char * r = std::strstr(symbol.c_str(), "_r");
@@ -356,6 +370,17 @@ int main(int argc, char ** argv) {
         }
         for (int i = 0; i < 8; ++i) {
             x[t][rng() % K] *= 12.0f;
+        }
+        if (f16act) {
+            // the kernel reads the f32 values; the reference takes them rounded to f16 (RNE)
+            xq[t].resize(K);
+            sd[t].assign(K / 32, 0.0);
+            for (int64_t i = 0; i < K; ++i) {
+                xq[t][i] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(x[t][i]));
+            }
+            const uint8_t * xb = (const uint8_t *) x[t].data();
+            act.insert(act.end(), xb, xb + K * sizeof(float));
+            continue;
         }
         std::vector<uint8_t> q = quantize_q8_1_x4(x[t].data(), K, xq[t], sd[t]);
         act.insert(act.end(), q.begin(), q.end());
@@ -427,7 +452,18 @@ int main(int argc, char ** argv) {
     struct {
         uint32_t k, n, t, has_add;
     } constants = { (uint32_t) K, (uint32_t) N, T, add ? 1u : 0u };
-    const hrx_dispatch_config_t config = { { (uint32_t) (N / rows_wg), 1, 1 }, { 32u * waves, 1, 1 }, 32 };
+    // kqt1h_* loop over row blocks with a grid stride: the grid is capped at KQT1H_GRID_CAP as the matcher launches
+    // it; KQT_GRID=n caps it at n instead (0: one workgroup per row block)
+    uint32_t grid = (uint32_t) (N / rows_wg);
+    if (f16act) {
+        const char * gc  = std::getenv("KQT_GRID");
+        const int    cap = gc != nullptr && *gc != '\0' ? std::atoi(gc) : KQT1H_GRID_CAP;
+        if (cap > 0) {
+            const uint32_t per = (grid + (uint32_t) cap - 1) / (uint32_t) cap;
+            grid               = (grid + per - 1) / per;
+        }
+    }
+    const hrx_dispatch_config_t config = { { grid, 1, 1 }, { 32u * waves, 1, 1 }, 32 };
     auto dispatch = [&](int l) {
         if (mm) {
             hrx_buffer_ref_t refs[4] = {
@@ -487,7 +523,9 @@ int main(int argc, char ** argv) {
         max_abs        = std::fmax(max_abs, std::fabs(e));
     }
     const double nmse = err2 / ref2, nmse_f = err2_f / ref2_f, max_rel = max_abs / ref_max;
-    std::printf("check layer0 (%u tokens): NMSE vs q8-activation reference %.3g (max |err|/max|ref| %.3g), NMSE vs f32 "
+    std::printf(f16act ? "check layer0 (%u tokens): NMSE vs f16-activation reference %.3g (max |err|/max|ref| %.3g), NMSE vs f32 "
+                         "activation %.3g\n" :
+                         "check layer0 (%u tokens): NMSE vs q8-activation reference %.3g (max |err|/max|ref| %.3g), NMSE vs f32 "
                 "activation %.3g\n",
                 T, nmse, max_rel, nmse_f);
     const bool pass = nmse < 1e-10 && max_rel < 2e-5 && nmse_f < 5e-4;

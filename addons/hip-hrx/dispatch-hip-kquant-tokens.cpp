@@ -37,6 +37,9 @@
 // kquant_*_decode_tokens_f32 and their 9..16-token batches the f32 WMMA matmuls.
 // GGML_HRX_DISABLE_DISPATCH=hip.kquant_tokens turns all three off; GGML_HRX_KQT_MAX_TOKENS=8 keeps the
 // 9..16-token batches off these kernels (the routing before the _t16 build, for A/B).
+// One-token ternary rows (GGML_HRX_KQT_TERNARY_ONE, see one_token_ternary): mode 1 runs kq_tern1 on the q8_1_x4
+// activation, mode 2 the kqt1h_* kernels (kernels/kqt_tern1_f16.h), which bind the f32 input itself and take it
+// as f16: no quantize dispatch, and no q8_1 rounding of the activation.
 
 #include "dispatch/ternary-q4-0.h"
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
@@ -54,6 +57,7 @@
 #include <vector>
 
 #include "kernels/kqt_geometry.h"
+#include "kernels/kqt_t1h_geometry.h"
 
 namespace ggml::hrx {
 namespace {
@@ -68,6 +72,10 @@ constexpr uint32_t     kMm16Rows    = KQT16_MM_RPW * KQT16_MM_WAVES;
 constexpr uint32_t     kMm16Threads = 32 * KQT16_MM_WAVES;
 constexpr uint32_t     kSw16Rows    = KQT16_SW_RPW * KQT16_SW_WAVES;
 constexpr uint32_t     kSw16Threads = 32 * KQT16_SW_WAVES;
+constexpr uint32_t     kMm1hRows    = KQT1H_MM_RPW * KQT1H_MM_WAVES;
+constexpr uint32_t     kMm1hThreads = 32 * KQT1H_MM_WAVES;
+constexpr uint32_t     kSw1hRows    = KQT1H_SW_RPW * KQT1H_SW_WAVES;
+constexpr uint32_t     kSw1hThreads = 32 * KQT1H_SW_WAVES;
 constexpr int64_t      kMinTokens   = 2;
 constexpr int64_t      kMaxTokens8  = 8;   // kqt_*
 constexpr int64_t      kMaxTokens   = 16;  // kqt_*_t16
@@ -127,19 +135,48 @@ int one_token_mode() {
     return mode;
 }
 
-// GGML_HRX_KQT_TERNARY_ONE=1 also takes one-token PQ2_0 / ternary Q4_0 projections (off by default: A/B switch).
-bool one_token_ternary() {
-    static const bool on = [] {
+// GGML_HRX_KQT_TERNARY_ONE also takes one-token PQ2_0 / ternary Q4_0 projections: 0 off, the fork's
+// Loom kquant decode runs them; 1 kq_tern1 on the q8_1_x4 activation (Ternary-Bonsai-2-27B PQ2_0 tg128 23.2-23.6 vs
+// Loom 20.1-21.2, but KLD at -ub 1 vs the Bonsai F16 reference 0.000078 from the q8_1 rounding); 2 (the default)
+// the kqt1h_* kernels on the f32 activation taken as f16 (no quantize dispatch): tg128 24.26-24.29 (Q4_0-exact t2
+// 23.77-24.14 vs Loom 20.01-20.31), KLD at -ub 1 0.000000 (max 0.000049, same top 100%), greedy serve text identical
+// to Loom (2026-10-25, performance mode). Unset or empty means 2; any other non-empty value means 1.
+int one_token_ternary() {
+    static const int mode = [] {
         const char * env = std::getenv("GGML_HRX_KQT_TERNARY_ONE");
-        return env != nullptr && *env != '\0' && *env != '0';
+        if (env == nullptr || *env == '\0') {
+            return 2;
+        }
+        if (*env == '0') {
+            return 0;
+        }
+        return std::atoi(env) == 2 ? 2 : 1;
     }();
-    return on;
+    return mode;
+}
+
+bool is_ternary_type(ggml_type type) {
+    return type == GGML_TYPE_PQ2_0 || (type == GGML_TYPE_Q4_0 && ternary_q4_0_enabled());
+}
+
+// The kqt1h_* path (one token, ternary rows, mode 2) for this shape: K a multiple of 1024 of at least the ring's
+// depth and at most the large LDS class. Shapes outside it are declined (the Loom decode keeps them).
+bool t1h_route(const CommonMulMatMatch & m) {
+    return m.token_count == 1 && one_token_ternary() == 2 && is_ternary_type(m.weight->type);
+}
+
+bool t1h_shape_ok(int64_t input_size) {
+    return input_size % 1024 == 0 && input_size >= 1024 * KQT1H_DEPTH && input_size <= KQT1H_KMAX_L;
+}
+
+const char * t1h_suffix(int64_t input_size) {
+    return input_size <= KQT1H_KMAX_S ? "" : "_k20";
 }
 
 bool one_token_narrow(ggml_type type) {
     return one_token_mode() != 0 &&
            (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q2_0 ||
-            (one_token_ternary() && (type == GGML_TYPE_PQ2_0 || (type == GGML_TYPE_Q4_0 && ternary_q4_0_enabled()))));
+            (one_token_ternary() != 0 && is_ternary_type(type)));
 }
 
 bool wide(int64_t tokens) {
@@ -151,6 +188,27 @@ const char * suffix(bool t16) {
 }
 
 // Kernel names live for the process (catalog refs keep the pointer).
+const std::vector<std::string> & t1h_mm_names() {
+    static const std::vector<std::string> names = { "kqt1h_mm_t2", "kqt1h_mm_pq2", "kqt1h_mm_t2_k20",
+                                                    "kqt1h_mm_pq2_k20" };
+    return names;
+}
+
+const std::vector<std::string> & t1h_swiglu_names() {
+    static const std::vector<std::string> names = { "kqt1h_swiglu_t2_t2", "kqt1h_swiglu_pq2_pq2",
+                                                    "kqt1h_swiglu_t2_t2_k20", "kqt1h_swiglu_pq2_pq2_k20" };
+    return names;
+}
+
+const char * find_name(const std::vector<std::string> & names, const std::string & want) {
+    for (const std::string & n : names) {
+        if (n == want) {
+            return n.c_str();
+        }
+    }
+    return nullptr;
+}
+
 const std::vector<std::string> & mm_names() {
     static const std::vector<std::string> names = [] {
         std::vector<std::string> v;
@@ -255,6 +313,26 @@ bool launch_swiglu16(const std::map<std::string, int64_t> & parameters, HipLaunc
     return launch_rows(parameters, geometry, kSw16Rows, kSw16Threads);
 }
 
+// kqt1h_*: at most KQT1H_GRID_CAP workgroups, each taking the same number of row blocks (grid stride)
+bool launch_rows_capped(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry,
+                        uint32_t rows, uint32_t threads) {
+    if (!launch_rows(parameters, geometry, rows, threads)) {
+        return false;
+    }
+    const uint32_t blocks = geometry.workgroup_count[0];
+    const uint32_t per    = (blocks + KQT1H_GRID_CAP - 1) / KQT1H_GRID_CAP;
+    geometry.workgroup_count[0] = (blocks + per - 1) / per;
+    return true;
+}
+
+bool launch_mm1h(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    return launch_rows_capped(parameters, geometry, kMm1hRows, kMm1hThreads);
+}
+
+bool launch_swiglu1h(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    return launch_rows_capped(parameters, geometry, kSw1hRows, kSw1hThreads);
+}
+
 bool is_t16_symbol(const std::string & name) {
     return name.size() > 4 && name.compare(name.size() - 4, 4, "_t16") == 0;
 }
@@ -319,8 +397,12 @@ bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
         return false;
     }
     const CommonMulMatMatch root = match_tokens_mul_mat(context, context.root_node);
-    if (!root.matched() || root.output_size % (wide(root.token_count) ? kSw16Rows : kSwRows) != 0 ||
-        (root.token_count == 1 && one_token_mode() == 2)) {
+    if (!root.matched() || (root.token_count == 1 && one_token_mode() == 2)) {
+        return false;
+    }
+    const bool t1h = t1h_route(root);
+    if (root.output_size % (t1h ? kSw1hRows : wide(root.token_count) ? kSw16Rows : kSwRows) != 0 ||
+        (t1h && !t1h_shape_ok(root.input_size))) {
         return false;
     }
     const std::vector<const GraphNode *> & consumers = graph.index().consumers(context.root_node->output);
@@ -353,14 +435,22 @@ bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
     }
     const CommonMulMatMatch & gate   = root_is_gate ? root : other;
     const CommonMulMatMatch & up     = root_is_gate ? other : root;
-    const char *              symbol = swiglu_symbol(gate.weight->type, up.weight->type, wide(root.token_count));
+    const char *              symbol =
+        t1h ? (gate.weight->type == up.weight->type ?
+                   find_name(t1h_swiglu_names(), std::string("kqt1h_swiglu_") + format_name(gate.weight->type) + "_" +
+                                                     format_name(up.weight->type) + t1h_suffix(root.input_size)) :
+                   nullptr) :
+              swiglu_symbol(gate.weight->type, up.weight->type, wide(root.token_count));
     if (symbol == nullptr) {
         return false;
     }
 
     DispatchBinding activation;
-    if (!common_prepare_q8_1_x4_input(context, *root.input, root.input_size, root.token_count, match, activation,
-                                      CommonQ8ActivationPolicy::AllowStandaloneQuantize)) {
+    if (t1h) {
+        // the f32 input as it is: the kernel converts it to f16 itself
+        activation = { root.input->id, 0, root.input->byte_count };
+    } else if (!common_prepare_q8_1_x4_input(context, *root.input, root.input_size, root.token_count, match, activation,
+                                             CommonQ8ActivationPolicy::AllowStandaloneQuantize)) {
         return false;
     }
     for (const GraphNode * node : { context.root_node, peer, glu }) {
@@ -387,10 +477,18 @@ bool match_mm_impl(const DispatchMatchContext & context, DispatchMatch & match, 
         return false;
     }
     const CommonMulMatMatch root = match_tokens_mul_mat(context, context.root_node);
-    if (!root.matched() || root.output_size % (wide(root.token_count) ? kMm16Rows : kMmRows) != 0) {
+    if (!root.matched()) {
         return false;
     }
-    const char * symbol = mm_symbol(root.weight->type, wide(root.token_count));
+    const bool t1h = t1h_route(root);
+    if (root.output_size % (t1h ? kMm1hRows : wide(root.token_count) ? kMm16Rows : kMmRows) != 0 ||
+        (t1h && !t1h_shape_ok(root.input_size))) {
+        return false;
+    }
+    const char * symbol =
+        t1h ? find_name(t1h_mm_names(),
+                        std::string("kqt1h_mm_") + format_name(root.weight->type) + t1h_suffix(root.input_size)) :
+              mm_symbol(root.weight->type, wide(root.token_count));
     if (symbol == nullptr) {
         return false;
     }
@@ -420,8 +518,10 @@ bool match_mm_impl(const DispatchMatchContext & context, DispatchMatch & match, 
     }
 
     DispatchBinding activation;
-    if (!common_prepare_q8_1_x4_input(context, *root.input, root.input_size, root.token_count, match, activation,
-                                      CommonQ8ActivationPolicy::AllowStandaloneQuantize)) {
+    if (t1h) {
+        activation = { root.input->id, 0, root.input->byte_count };
+    } else if (!common_prepare_q8_1_x4_input(context, *root.input, root.input_size, root.token_count, match, activation,
+                                             CommonQ8ActivationPolicy::AllowStandaloneQuantize)) {
         return false;
     }
     if (!append_covered_node_index_once(graph, context.covered_nodes, context.root_node, match.covered_nodes) ||
@@ -483,6 +583,32 @@ void register_hip_kquant_tokens_dispatch(DispatchRegistryBuilder & registry) {
             { "input_size", "output_size", "token_count" },
             { "output_size" },
             is_t16_symbol(name) ? launch_swiglu16 : launch_swiglu,
+        });
+    }
+    for (const std::string & name : t1h_mm_names()) {
+        register_checked_hip_kernel({
+            name.c_str(),
+            kCodeObject,
+            { { "activation", ResourceAccess::Read },
+              { "weight", ResourceAccess::Read },
+              { "addend", ResourceAccess::Read },
+              { "output", ResourceAccess::Write } },
+            { "input_size", "output_size", "token_count", "has_add" },
+            { "output_size" },
+            launch_mm1h,
+        });
+    }
+    for (const std::string & name : t1h_swiglu_names()) {
+        register_checked_hip_kernel({
+            name.c_str(),
+            kCodeObject,
+            { { "activation", ResourceAccess::Read },
+              { "gate_weight", ResourceAccess::Read },
+              { "up_weight", ResourceAccess::Read },
+              { "output", ResourceAccess::Write } },
+            { "input_size", "output_size", "token_count" },
+            { "output_size" },
+            launch_swiglu1h,
         });
     }
     // Above kquant.swiglu.decode_f32 (315) and the one-token hip.dense_kquant_swiglu (330, token_count 1 only).

@@ -1800,6 +1800,8 @@ template <int GF, int UF> constexpr bool wmma16_t2() {
     return !(GF == kQ4K || GF == kQ5K) || !(UF == kQ4K || UF == kQ5K);
 }
 
+#include "kqt_tern1_f16.h"
+
 }  // namespace
 
 // Rows per workgroup = RPW * WAVES; N must be a multiple of it. Grid: N / (RPW * WAVES) workgroups of
@@ -1940,6 +1942,17 @@ KQT16_MM_(kqt_mm_t2_t16, kT2, KQT16_MM_GEOMETRY)
 KQT16_MM_(kqt_mm_pq2_t16, kPQ2, KQT16_MM_GEOMETRY)
 KQT16_SWIGLU_(kqt_swiglu_t2_t2_t16, kT2, kT2, KQT16_SW_GEOMETRY)
 KQT16_SWIGLU_(kqt_swiglu_pq2_pq2_t16, kPQ2, kPQ2, KQT16_SW_GEOMETRY)
+
+// One-token ternary rows with an f16 activation read from the f32 input (kernels/kqt_tern1_f16.h): K <= 8192, and
+// _k20 K <= 20480 (the LDS size class).
+KQT1H_MM(kqt1h_mm_t2, kT2, KQT1H_KMAX_S)
+KQT1H_MM(kqt1h_mm_pq2, kPQ2, KQT1H_KMAX_S)
+KQT1H_MM(kqt1h_mm_t2_k20, kT2, KQT1H_KMAX_L)
+KQT1H_MM(kqt1h_mm_pq2_k20, kPQ2, KQT1H_KMAX_L)
+KQT1H_SWIGLU(kqt1h_swiglu_t2_t2, kT2, KQT1H_KMAX_S)
+KQT1H_SWIGLU(kqt1h_swiglu_pq2_pq2, kPQ2, KQT1H_KMAX_S)
+KQT1H_SWIGLU(kqt1h_swiglu_t2_t2_k20, kT2, KQT1H_KMAX_L)
+KQT1H_SWIGLU(kqt1h_swiglu_pq2_pq2_k20, kPQ2, KQT1H_KMAX_L)
 
 #ifdef KQT_SWEEP
 // Geometry sweep variants (tools/kquant-tokens-bench.cpp): rows per wave, waves, blocks per lane per step.
