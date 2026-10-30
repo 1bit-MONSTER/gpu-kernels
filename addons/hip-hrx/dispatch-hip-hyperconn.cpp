@@ -235,6 +235,166 @@ bool match_hc_post_inject(const DispatchMatchContext & context, DispatchMatch & 
 
 }  // namespace
 
+// GGML_OP_DSV4_HC_COMB (DeepSeek V4.1): one thread per token, 4x4 sinkhorn (op_params: f32 eps, i32 n_iter).
+bool launch_hc_comb(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    const auto t = parameters.find("n_tokens");
+    if (t == parameters.end() || t->second <= 0) {
+        return false;
+    }
+    geometry.workgroup_count = { static_cast<uint32_t>((t->second + kThreads - 1) / kThreads), 1, 1 };
+    geometry.workgroup_size  = { static_cast<uint32_t>(kThreads), 1, 1 };
+    return true;
+}
+
+bool match_hc_comb(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (!enabled() || node == nullptr || node->op != GGML_OP_DSV4_HC_COMB || node->inputs.size() != 3) {
+        return false;
+    }
+    const Value * mixes = context.graph.values().find(node->inputs[0]);
+    const Value * scale = context.graph.values().find(node->inputs[1]);
+    const Value * base  = context.graph.values().find(node->inputs[2]);
+    const Value * out   = context.graph.values().find(node->output);
+    if (mixes == nullptr || scale == nullptr || base == nullptr || out == nullptr || out->tensor == nullptr ||
+            !f32_rows(*mixes) || !f32_rows(*out) || scale->type != GGML_TYPE_F32 || base->type != GGML_TYPE_F32) {
+        return false;
+    }
+    constexpr int64_t hc     = 4;
+    const float       eps    = ggml_get_op_params_f32(out->tensor, 0);
+    const int32_t     n_iter = ggml_get_op_params_i32(out->tensor, 1);
+    if (!(eps > 0.0f) || n_iter <= 0 || n_iter > 64) {
+        return false;
+    }
+    const int64_t nt = mixes->ne[1];
+    if (mixes->ne[0] != (2 + hc)*hc || mixes->ne[2] != 1 || mixes->ne[3] != 1 || scale->ne[0] < 3 ||
+            base->ne[0] != (2 + hc)*hc) {
+        return false;
+    }
+    if (out->ne[0] != hc || out->ne[1] != hc || out->ne[2] != nt || out->ne[3] != 1 ||
+            out->nb[0] != sizeof(float) || out->nb[1] != hc*sizeof(float) || out->nb[2] != hc*hc*sizeof(float) ||
+            nt == 0 || nt > 65535) {
+        return false;
+    }
+
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref("hrx_hc_comb"));
+    auto & p = dispatch.kernel.integer_parameters;
+    p.emplace("n_tokens", nt);
+    p.emplace("mix_s1", s(*mixes, 1));
+    p.emplace("n_iter", static_cast<int64_t>(n_iter));
+    p.emplace("eps_bits", bits_of(eps));
+    for (const Value * b : { mixes, scale, base, out }) {
+        dispatch.bindings.push_back({ b->id, 0, b->byte_count });
+    }
+    match.covered_nodes.push_back(context.root_index);
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+// GGML_OP_DSV4_HC_PRE, non-gated form (DeepSeek V4.1): out[i,t] = scale * sum_h x[i,h,t]*w[h,t], w = [hc, nt].
+bool launch_hc_pre_w(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    const auto n = parameters.find("n_embd");
+    const auto t = parameters.find("n_tokens");
+    if (n == parameters.end() || t == parameters.end() || n->second <= 0 || t->second <= 0) {
+        return false;
+    }
+    geometry.workgroup_count = { static_cast<uint32_t>((n->second + kThreads - 1) / kThreads),
+                                 static_cast<uint32_t>(t->second), 1 };
+    geometry.workgroup_size  = { static_cast<uint32_t>(kThreads), 1, 1 };
+    return true;
+}
+
+bool match_hc_pre_w(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (!enabled() || node == nullptr || node->op != GGML_OP_DSV4_HC_PRE || node->inputs.size() != 2) {
+        return false;
+    }
+    const Value * x   = context.graph.values().find(node->inputs[0]);
+    const Value * w   = context.graph.values().find(node->inputs[1]);
+    const Value * out = context.graph.values().find(node->output);
+    if (x == nullptr || w == nullptr || out == nullptr || out->tensor == nullptr || !f32_rows(*x) || !f32_rows(*w) ||
+            !f32_rows(*out)) {
+        return false;
+    }
+    const float scale = ggml_get_op_params_f32(out->tensor, 0);
+    const bool  gated = ggml_get_op_params_i32(out->tensor, 1) != 0;
+    if (gated || !std::isfinite(scale)) {
+        return false;   // the gated form is hip.hc_pre_gated
+    }
+    const int64_t hc = x->ne[1], nt = x->ne[2];
+    if (hc < 1 || hc > 64 || nt == 0 || nt > 65535 || x->ne[3] != 1 || w->ne[0] != hc || w->ne[1] != nt ||
+            w->ne[2] != 1 || w->ne[3] != 1 || out->ne[0] != x->ne[0] || out->ne[1] != nt || out->ne[2] != 1 ||
+            out->ne[3] != 1) {
+        return false;
+    }
+
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref("hrx_hc_pre_w"));
+    auto & p = dispatch.kernel.integer_parameters;
+    p.emplace("n_embd", x->ne[0]);
+    p.emplace("hc", hc);
+    p.emplace("x_s1", s(*x, 1));
+    p.emplace("x_s2", s(*x, 2));
+    p.emplace("w_s1", s(*w, 1));
+    p.emplace("out_s1", s(*out, 1));
+    p.emplace("scale_bits", bits_of(scale));
+    p.emplace("n_tokens", nt);
+    for (const Value * b : { x, w, out }) {
+        dispatch.bindings.push_back({ b->id, 0, b->byte_count });
+    }
+    match.covered_nodes.push_back(context.root_index);
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+bool launch_hc_post_comb(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    return launch_hc_pre_w(parameters, geometry);   // same grid: n_embd x n_tokens
+}
+
+bool match_hc_post_comb(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (!enabled() || node == nullptr || node->op != GGML_OP_DSV4_HC_POST || node->inputs.size() != 4) {
+        return false;   // 3 inputs = the no-comb form, served by hip.hc_post
+    }
+    const Value * x    = context.graph.values().find(node->inputs[0]);
+    const Value * res  = context.graph.values().find(node->inputs[1]);
+    const Value * post = context.graph.values().find(node->inputs[2]);
+    const Value * comb = context.graph.values().find(node->inputs[3]);
+    const Value * out  = context.graph.values().find(node->output);
+    if (x == nullptr || res == nullptr || post == nullptr || comb == nullptr || out == nullptr || !f32_rows(*x) ||
+            !f32_rows(*res) || !f32_rows(*post) || !f32_rows(*comb) || !f32_rows(*out)) {
+        return false;
+    }
+    const int64_t hc = res->ne[1], nt = res->ne[2];
+    if (hc != 4 || nt == 0 || nt > 65535 || res->ne[3] != 1 || x->ne[0] != res->ne[0] || x->ne[1] != nt ||
+            x->ne[2] != 1 || comb->ne[0] != hc || comb->ne[1] != hc || comb->ne[2] != nt || comb->ne[3] != 1 ||
+            post->ne[0] != hc || post->ne[1] != nt || out->ne[0] != res->ne[0] || out->ne[1] != hc ||
+            out->ne[2] != nt || out->ne[3] != 1) {
+        return false;
+    }
+
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref("hrx_hc_post_comb"));
+    auto & p = dispatch.kernel.integer_parameters;
+    p.emplace("n_embd", res->ne[0]);
+    p.emplace("hc", hc);
+    p.emplace("x_s1", s(*x, 1));
+    p.emplace("r_s1", s(*res, 1));
+    p.emplace("r_s2", s(*res, 2));
+    p.emplace("p_s1", s(*post, 1));
+    p.emplace("c_s1", s(*comb, 1));
+    p.emplace("c_s2", s(*comb, 2));
+    p.emplace("out_s1", s(*out, 1));
+    p.emplace("out_s2", s(*out, 2));
+    p.emplace("n_tokens", nt);
+    for (const Value * b : { x, res, post, comb, out }) {
+        dispatch.bindings.push_back({ b->id, 0, b->byte_count });
+    }
+    match.covered_nodes.push_back(context.root_index);
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 void register_hip_hyperconn_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("hrx_hyperconn")) {
         return;
@@ -242,6 +402,8 @@ void register_hip_hyperconn_dispatch(DispatchRegistryBuilder & registry) {
     // ggml-hrx's supports_op does not list the hyper-connection ops itself (hip/hip-capabilities.h)
     hip_declare_eager_op(GGML_OP_DSV4_HC_PRE);
     hip_declare_eager_op(GGML_OP_DSV4_HC_POST);
+    // V4.1 comb: ggml-hrx does not list it either (hip/hip-capabilities.h)
+    hip_declare_eager_op(GGML_OP_DSV4_HC_COMB);
     static const std::vector<const char *> kWorkload = { "n_embd", "n_tokens" };
     register_checked_hip_kernel({ "hrx_hc_pre_gated",
                           "hrx_hyperconn",
@@ -277,6 +439,44 @@ void register_hip_hyperconn_dispatch(DispatchRegistryBuilder & registry) {
                    match_hc_pre_gated });
     registry.add({ "hip.hc_post", GGML_OP_DSV4_HC_POST, DispatchMatchKind::SingleOp, 100, DispatchSource::Common,
                    match_hc_post });
+
+    // DeepSeek V4.1 sinkhorn comb: one thread per token, 4x4 matrix, mixes/scale/base -> [4,4,n_tokens]
+    if (hip_code_object_embedded("hrx_hyperconn")) {
+        register_checked_hip_kernel({ "hrx_hc_comb",
+                              "hrx_hyperconn",
+                              { { "mixes", ResourceAccess::Read },
+                                { "scale", ResourceAccess::Read },
+                                { "base",  ResourceAccess::Read },
+                                { "output", ResourceAccess::Write } },
+                              { "n_tokens", "mix_s1", "n_iter", "eps_bits" },
+                              kWorkload,
+                              launch_hc_comb });
+        registry.add({ "hip.hc_comb", GGML_OP_DSV4_HC_COMB, DispatchMatchKind::SingleOp, 100,
+                       DispatchSource::Common, match_hc_comb });
+
+        // V4.1 forms of pre/post: non-gated pre-mix, post with comb
+        register_checked_hip_kernel({ "hrx_hc_pre_w",
+                              "hrx_hyperconn",
+                              { { "x", ResourceAccess::Read }, { "w", ResourceAccess::Read },
+                                { "output", ResourceAccess::Write } },
+                              { "n_embd", "hc", "x_s1", "x_s2", "w_s1", "out_s1", "scale_bits" },
+                              kWorkload,
+                              launch_hc_pre_w });
+        registry.add({ "hip.hc_pre_w", GGML_OP_DSV4_HC_PRE, DispatchMatchKind::SingleOp, 100,
+                       DispatchSource::Common, match_hc_pre_w });
+
+        register_checked_hip_kernel({ "hrx_hc_post_comb",
+                              "hrx_hyperconn",
+                              { { "x", ResourceAccess::Read }, { "residual", ResourceAccess::Read },
+                                { "post", ResourceAccess::Read }, { "comb", ResourceAccess::Read },
+                                { "output", ResourceAccess::Write } },
+                              { "n_embd", "hc", "x_s1", "r_s1", "r_s2", "p_s1", "c_s1", "c_s2",
+                                "out_s1", "out_s2" },
+                              kWorkload,
+                              launch_hc_post_comb });
+        registry.add({ "hip.hc_post_comb", GGML_OP_DSV4_HC_POST, DispatchMatchKind::SingleOp, 100,
+                       DispatchSource::Common, match_hc_post_comb });
+    }
 }
 
 }  // namespace ggml::hrx
