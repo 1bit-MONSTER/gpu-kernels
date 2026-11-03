@@ -30,8 +30,10 @@
 // Q5_K_M +0.6..2.3%, outputs identical (KLD and greedy). =0 turns it off, =2 takes it for every such batch
 // (the unconditional rule, for A/B).
 // GGML_HRX_HIP_DENSE_PREFILL_GROUP: workgroup raster groups for large batches (see group_tokens).
-// GGML_HRX_HIP_DENSE_PREFILL_M128_SB (default 1): Q4_K / Q5_K / Q6_K take the m128_w8_f2_sb variant of that tile (see
-// m128_sb); 0 keeps m128_w8_f2.
+// GGML_HRX_HIP_DENSE_PREFILL_M128_SB (default 0): Q4_K / Q5_K / Q6_K take the m128_w8_f2_sb variant of that tile (see
+// m128_sb) only when this is 1. It was the default until engine #782: those tiles were measured faster on AMD clang
+// 23.0.0git, and on the clang 24.0.0git this box builds with today every _sb instantiation spills to scratch
+// (320-576 B/lane vs 0), which cost 3.1x on a Q4_K M>2048 prefill (18.5 -> 65.5 ms at M 16384 / K 2560 / N 9728).
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "dispatch_registration/common/dispatch-mul-mat-id-common.h"
@@ -175,8 +177,12 @@ bool m128_fits(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
     return m128_mode() == 1 && N >= 1024 && workgroups >= 16 && !(type == GGML_TYPE_IQ4_XS && K >= 8192);
 }
 
-// Formats with an m128_w8_f2_sb build (B lane-half pairs), measured faster than m128_w8_f2 (kernels/hrx_dense_prefill.hip,
-// dp_rf_m128_sb). GGML_HRX_HIP_DENSE_PREFILL_M128_SB=0 keeps m128_w8_f2 for them (A/B).
+// Formats with an m128_w8_f2_sb build (B lane-half pairs). Measured faster than m128_w8_f2 on AMD clang 23.0.0git
+// (kernels/hrx_dense_prefill.hip, dp_rf_m128_sb), but that tile's precondition - "compiles without scratch" - does not
+// hold on clang 24.0.0git (ROCm/llvm-project e095f1b3): every _sb instantiation spills 320-576 B/lane there, in every
+// prefetch slot, for every format, and a Q4_K M>2048 prefill runs 3.1x slower for it (engine #782: 65.5 -> 18.5 ms at
+// M 16384 / K 2560 / N 9728, which is the rc-2026-10-31c number those tiles were tuned to). Off by default; set
+// GGML_HRX_HIP_DENSE_PREFILL_M128_SB=1 on a toolchain whose _sb build is scratch-free again.
 bool sb_format(ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
@@ -184,7 +190,7 @@ bool sb_format(ggml_type type) {
 bool sb_enabled() {
     static const bool enabled = [] {
         const char * env = std::getenv("GGML_HRX_HIP_DENSE_PREFILL_M128_SB");
-        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
+        return env != nullptr && *env != '\0' && std::atoi(env) != 0;
     }();
     return enabled;
 }
