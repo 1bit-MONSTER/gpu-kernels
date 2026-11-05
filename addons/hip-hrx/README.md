@@ -106,6 +106,11 @@ build metadata constant each of them must carry exactly once (`tools/fingerprint
 library header are the two halves, so a build that loses it fails here; the same run also fails if a code object
 still exposes a readable kernel name or if the manifest and the built ids disagree.
 
+Probes: `tools/check-probes.sh` (same `FORK`/`CATALOG_DIR`, plus `LIBHRX=<hrx-system checkout>`) builds and runs the
+`tools/*-probe.cpp` checks, which assert what the **dispatcher decides** rather than what a kernel computes - a decision a
+bench cannot test and that used to be reproduceable only by whoever worked out the include set. No device, and it exits
+non-zero on a mismatch: `FORK=... LIBHRX=... tools/check-probes.sh` -> `== probes passed`.
+
 Tools: `tools/dense-decode-bench.cpp`, `tools/kquant-tokens-bench.cpp`, `tools/q36-bench.cpp`, `tools/qkv-rope-bench.cpp`, `tools/gemv-add-norm-bench.cpp` and
 `tools/fa-decode-bench.cpp`, `tools/moe-top1-bench.cpp`, `tools/zaya-dense-bench.cpp`, `tools/dense-prefill-bench.cpp` (built by addon.cmake; real GGUF tensors or random inputs, CPU reference, through libhrx), `tools/test-hrx-attention-sink.cpp` and `tools/test-hrx-prefill-gemm.cpp` (build line in
 their headers), `tools/test-fp4q20-kernels.hip` (NVFP4 / Q2_0 decode-side kernels - kqt mm/swiglu, the one-token SwiGLU, the MoE decode pair - and the codecs against ggml's dequantizers on the device; build line in its header), `tools/test-fp4q20-kernels.hip` (NVFP4 / Q2_0 decode-side kernels - kqt mm/swiglu at 2..8 and 9..16 tokens, the one-token SwiGLU, the MoE decode pair - and the codecs against ggml's dequantizers on the device; build line in its header), `tools/test-fp4q20-kernels.hip` (NVFP4 / Q2_0 decode-side kernels - kqt mm/swiglu at 2..8 and 9..16 tokens, the one-token SwiGLU, the MoE decode pair - and the codecs against ggml's dequantizers on the device; build line in its header), `tools/test-nvfp4-blocks.hip` (NVFP4 block decode from `kernels/nvfp4_decode.h` against
