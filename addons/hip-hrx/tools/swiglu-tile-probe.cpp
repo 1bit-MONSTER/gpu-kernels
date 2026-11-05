@@ -1,0 +1,88 @@
+// Copyright 2026 bong-water-water-bong. All rights reserved.
+// Proprietary and confidential. Distributed only as compiled binaries under the
+// 1bit Binary License (LICENSE-BINARY).
+
+// swiglu-tile-probe: which dense-prefill tile does the fused FFN dispatch ask for? (engine#1064)
+//
+// The bench in this directory times kernels; it cannot say what the *dispatcher* selects, and the two are different
+// claims. This includes the matcher implementation and prints the tile table it decides from, so one run answers "does
+// GGML_HRX_HIP_DENSE_PREFILL_M128_SB reach the fused gate/up dispatch?" without a device.
+//
+// The knob is read once per process (static), so the two settings are two runs:
+//
+//   swiglu-tile-probe sb      # with GGML_HRX_HIP_DENSE_PREFILL_M128_SB unset or 1
+//   swiglu-tile-probe plain   # with GGML_HRX_HIP_DENSE_PREFILL_M128_SB=0
+//
+// Invariants asserted in both runs (they must not depend on the knob):
+//   * the <256-token (decode) branch is the 64-row tile with sb=true, for every format -- m64_w8_f1 has no plain build;
+//   * the nine formats the knob does not govern keep sb=true at >=256 tokens: the plain m128 tile has never been
+//     measured for them, so this change must not switch them;
+//   * the tile shapes chosen for mm are unchanged (only the sb flag follows the knob).
+#include "../dispatch-hip-dense-prefill.cpp"
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+using namespace ggml::hrx;
+
+static int failures = 0;
+
+static void expect(bool ok, const std::string & what) {
+    std::printf("%-72s %s\n", what.c_str(), ok ? "ok" : "MISMATCH");
+    if (!ok) {
+        ++failures;
+    }
+}
+
+static std::string describe(const Tile & t) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "m%u_w%u_f%u%s", t.mt, t.nw, t.nf, t.sb ? "_sb" : "");
+    return buf;
+}
+
+int main(int argc, char ** argv) {
+    if (argc != 2 || (std::strcmp(argv[1], "sb") != 0 && std::strcmp(argv[1], "plain") != 0)) {
+        std::fprintf(stderr, "usage: %s sb|plain   (matching GGML_HRX_HIP_DENSE_PREFILL_M128_SB unset/1 vs 0)\n", argv[0]);
+        return 2;
+    }
+    const bool want_sb = std::strcmp(argv[1], "sb") == 0;
+    const char * env = std::getenv("GGML_HRX_HIP_DENSE_PREFILL_M128_SB");
+    std::printf("mode=%s  GGML_HRX_HIP_DENSE_PREFILL_M128_SB=%s\n\n", argv[1], env ? env : "(unset)");
+
+    // 1. the three formats the knob governs: the FFN tile follows it
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        const Tile t = swiglu_tile(type, 4096);
+        expect(t.mt == 128 && t.nw == 8 && t.nf == 1 && t.sb == want_sb,
+               std::string("ffn ") + format_name(type) + " T=4096 -> " + describe(t) + " (want m128_w8_f1" +
+                   (want_sb ? "_sb" : "") + ")");
+    }
+
+    // 2. the nine formats the knob does not govern: unchanged by this patch
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S,
+                            GGML_TYPE_NVFP4, GGML_TYPE_Q2_0, GGML_TYPE_PQ2_0 }) {
+        const Tile t = swiglu_tile(type, 4096);
+        expect(t.sb, std::string("ffn ") + format_name(type) + " T=4096 -> " + describe(t) + " (want _sb, unmeasured)");
+    }
+
+    // 3. decode: the 64-row tile, sb in both modes, for every format (m64_w8_f1 is _sb-only in DP_INST)
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS }) {
+        for (int64_t tokens : { int64_t{ 1 }, int64_t{ 128 }, int64_t{ 255 } }) {
+            const Tile t = swiglu_tile(type, tokens);
+            expect(t.mt == 64 && t.nw == 8 && t.nf == 1 && t.sb,
+                   std::string("ffn ") + format_name(type) + " T=" + std::to_string(tokens) + " -> " + describe(t) +
+                       " (want m64_w8_f1_sb)");
+        }
+    }
+
+    // 4. mm is the reference behaviour the FFN now matches: same knob, same formats
+    const Tile mm = mm_tile(GGML_TYPE_Q5_K, 5120, 17408, 4096);
+    expect(mm.mt == 128 && mm.nw == 8 && mm.nf == 2 && mm.sb == want_sb,
+           std::string("mm q5_k K=5120 N=17408 T=4096 -> ") + describe(mm) + " (want m128_w8_f2" +
+               (want_sb ? "_sb" : "") + ")");
+    const Tile mm_q8 = mm_tile(GGML_TYPE_Q8_0, 5120, 5120, 4096);
+    expect(mm_q8.sb == false, std::string("mm q8_0 K=5120 N=5120 T=4096 -> ") + describe(mm_q8) + " (want no _sb)");
+
+    std::printf("\n%s (%d mismatch%s)\n", failures == 0 ? "PASS" : "FAIL", failures, failures == 1 ? "" : "es");
+    return failures == 0 ? 0 : 1;
+}

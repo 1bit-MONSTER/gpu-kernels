@@ -177,12 +177,20 @@ bool m128_fits(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
 
 // Formats with an m128_w8_f2_sb build (B lane-half pairs), measured faster than m128_w8_f2 (kernels/hrx_dense_prefill.hip,
 // dp_rf_m128_sb). GGML_HRX_HIP_DENSE_PREFILL_M128_SB=0 keeps m128_w8_f2 for them (A/B).
-bool m128_sb(ggml_type type) {
+bool sb_format(ggml_type type) {
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+}
+
+bool sb_enabled() {
     static const bool enabled = [] {
         const char * env = std::getenv("GGML_HRX_HIP_DENSE_PREFILL_M128_SB");
         return env == nullptr || *env == '\0' || std::atoi(env) != 0;
     }();
-    return enabled && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K);
+    return enabled;
+}
+
+bool m128_sb(ggml_type type) {
+    return sb_enabled() && sb_format(type);
 }
 
 Tile mm_tile(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
@@ -230,8 +238,19 @@ int64_t group_m(const Tile & t, int64_t K, int64_t tokens) {
     return m < row_tiles ? m : 0;  // one group = the plain order
 }
 
-Tile swiglu_tile(int64_t tokens) {
-    return tokens >= 256 ? Tile{ 128, 8, 1, true } : Tile{ 64, 8, 1, true };
+// The fused gate/up pair is the largest GEMM in a block and it used to take the _sb tile unconditionally, so
+// GGML_HRX_HIP_DENSE_PREFILL_M128_SB had no effect on an FFN at all (engine#1064). Under the clang 24 toolchain this box
+// builds with, that tile carries 320-576 B/lane of scratch where clang 23 needed none: measured on Qwen3.8-27B
+// blk.24 gate+up (Q5_K, K=5120, N=17408, T=4096) 201.19 ms / 7.44 TFLOP-s against 70.34 ms / 20.76 TFLOP-s for the plain
+// tile, max_err identical (4.44e-04) on both, so 2.86x for the same arithmetic.
+//
+// Formats the knob governs take their sb-ness from it, exactly as mm_tile() does. Every other format keeps `true`: the
+// tile table was tuned with it, only that variant is instantiated for the <256-token m64 branch below, and the plain
+// m128 variant has never been measured for them, so switching them would be an unmeasured change on nine formats to fix
+// a bug about three.
+Tile swiglu_tile(ggml_type type, int64_t tokens) {
+    const bool sb = sb_format(type) ? m128_sb(type) : true;
+    return tokens >= 256 ? Tile{ 128, 8, 1, sb } : Tile{ 64, 8, 1, true };
 }
 
 std::string symbol(bool swiglu, ggml_type type, const Tile & t) {
@@ -319,7 +338,10 @@ void register_kernels() {
                           launch_convert });
     const Tile mm_tiles[]     = { { 64, 4, 2, false }, { 64, 8, 2, true }, { 128, 4, 1, false }, { 128, 8, 2, false },
                                   { 128, 8, 2, true } };
-    const Tile swiglu_tiles[] = { { 128, 8, 1, true }, { 64, 8, 1, true } };
+    // The plain 128-row swiglu tile is built for every format (kernels/hrx_dense_prefill.hip, DP_INST) but was never
+    // registered because nothing could ask for it: swiglu_tile() returned sb=true unconditionally (engine#1064).
+    // The 64-row tile has no plain build -- m64_w8_f1 is _sb-only in DP_INST -- so it stays single-entry.
+    const Tile swiglu_tiles[] = { { 128, 8, 1, true }, { 128, 8, 1, false }, { 64, 8, 1, true } };
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
                             GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S, GGML_TYPE_NVFP4, GGML_TYPE_Q2_0,
                             GGML_TYPE_PQ2_0 }) {
@@ -523,7 +545,7 @@ bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
     if (!prepare_f16_input(context, *root.input, root.K, root.T, match, activation)) {
         return false;
     }
-    const Tile tile = swiglu_tile(root.T);
+    const Tile tile = swiglu_tile(root.weight->type, root.T);
     Dispatch   dispatch;
     dispatch.kernel = make_kernel_specialization(hip_kernel_ref(intern(symbol(true, root.weight->type, tile))));
     if (!put_shape(dispatch, root.K, root.N, root.T, *root.weight)) {
