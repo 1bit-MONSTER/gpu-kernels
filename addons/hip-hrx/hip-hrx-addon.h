@@ -45,6 +45,7 @@ void register_hip_pad_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_softmax_mask_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_mul_mat_batched_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_kquant_tokens_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_ptq1_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_dflash_select_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_zaya_decode_dispatches(DispatchRegistryBuilder & registry);  // zaya-decode-dispatches.cpp
 void register_hip_gptoss_moe_dispatch(DispatchRegistryBuilder & registry);
