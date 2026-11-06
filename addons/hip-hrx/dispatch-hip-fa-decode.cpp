@@ -130,6 +130,14 @@ static bool launch_fa_prompt(const std::map<std::string, int64_t> & parameters, 
     return launch_fa_prompt_tiled(parameters, geometry, kPromptTQ, 256);
 }
 
+// The WMMA q8 prompt body (kernels/fa_prompt_q8_wmma.inc) keeps the f16 prompt kernel's 8 waves = 128 query rows per
+// workgroup with 256 threads. It is NOT the scalar body's 32/256 tiling: with the old tile the grid is 4x too wide, the
+// body's inverted tile index (tiles - 1 - blockIdx.x/Hq) underflows for the extra workgroups and they index well past the
+// quantised cache and the output. That mismatch is what the 2026-11-05T09:35 reset ran into.
+static bool launch_fa_prompt_wide(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    return launch_fa_prompt_tiled(parameters, geometry, 128, 256);
+}
+
 static bool launch_fa_prompt_small(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
     return launch_fa_prompt_tiled(parameters, geometry, 8, 128);
 }
@@ -572,7 +580,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
             { "n_kv", "n_q", "Hq", "Hkv", "scale_bits", "q_row_stride", "q_head_stride", "k_row_blocks", "k_head_blocks",
               "v_row_blocks", "v_head_blocks", "mask_row_stride", "v_f16" },
             { "n_q", "Hq" },
-            launch_fa_prompt,
+            launch_fa_prompt_wide,   // WMMA body: 128 query rows per workgroup, not 32
         });
         registry.add({ "hip.fa_prompt_q8", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 89,
                        DispatchSource::Common, match_fa_prompt_q8 });

@@ -72,16 +72,13 @@ __device__ __forceinline__ void dequant_block(const uint8_t * __restrict__ base,
 #undef FA_D
 #undef FA_KERNEL_NAME
 
+// Head 128 (Qwen/Llama family): the f16 prompt kernel's WMMA schedule with a q8_0 loader - the scalar body below runs
+// at 6.9 GFLOP/s on this shape (57.1 t/s of prefill at a 29,150-token prompt) against 117 GFLOP/s for the WMMA one, and
+// head 128 is where that 17x was measured. See fa_prompt_q8_wmma.inc for the schedule and the binding contract.
 #define FA_KERNEL_NAME fa_prompt_q8_d128
 #define FA_D 128u
 #define FA_KVD 128u
-#define FA_TQ 32u
-#define FA_C 32u
-#define FA_T 256u
-#include "fa_prompt_q8_body.inc"
-#undef FA_T
-#undef FA_C
-#undef FA_TQ
+#include "fa_prompt_q8_wmma.inc"
 #undef FA_KVD
 #undef FA_D
 #undef FA_KERNEL_NAME
