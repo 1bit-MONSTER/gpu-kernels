@@ -70,6 +70,7 @@ hip_concat_f32 hip_concat_f32
 hip_mul_mat_rows_f16_f32 hip_mul_mat_rows_f32
 hip_mul_mat_rows_f32_f32 hip_mul_mat_rows_f32
 hip_ssm_conv_f32 hip_ssm_conv_f32
+hip_ssm_scan_f32 hip_ssm_scan_f32
 hrx_attention_sink_d128 hrx_attention_sink
 hrx_attention_sink_d64 hrx_attention_sink
 hrx_conv_window_silu hrx_conv_window

@@ -58,6 +58,7 @@ example.
 | dispatch-hip-dflash-select.cpp | `hip.topk_f32` (TOP_K, 10: f32 rows, k <= 16; rows over 4096 columns as 4096-column chunks + a per-row merge, ties to the lower index, == ggml-cpu on tie-free rows), `hip.fill_f32` (FILL, 10), `hip.copy4_cpy` / `hip.copy4_cont` (CPY / CONT, -20: I32 -> I32 and I32 -> F32, any strides), `hip.get_rows4` (GET_ROWS, -20: F32 / I32 rows, unit column stride): the DFlash2 candidate selector (drafter graph) on HRX, so `1bit serve --dflash` passes strict placement; check: tools/dflash-select-check.cpp | dflash_select.hip |
 | dispatch-hip-attention-sink.cpp | no matcher: installs the attention-sink hook (head size 64/128 WMMA rescale; `GGML_HRX_HIP_ATTENTION_SINK=0` keeps Loom) | hrx_attention_sink.hip |
 | dispatch-hip-generic.cpp | `hip.concat_f32`, `hip.ssm_conv_f32` fallbacks below Loom | hip_concat_f32.hip, hip_ssm_conv_f32.hip |
+| dispatch-hip-ssm-scan.cpp | `hip.ssm_scan_f32` (SingleOp, 100): GGML_OP_SSM_SCAN f32, any token count, Mamba-1 (element-wise A) and Mamba-2 (scalar A), d_state 16..256, one wave per (head, dim) with the state in registers and the d_state reduction inside the wave; the op is declared with `hip_declare_eager_op` (ggml-hrx only elides it); `GGML_HRX_DISABLE_DISPATCH=hip.ssm_scan_f32` off | hip_ssm_scan_f32.hip |
 | dispatch-hip-zaya-cca-prefill.cpp | ZAYA CCA prompt q/k path as one dispatch | zaya_cca_prefill_qk_f32.hip |
 | dispatch-hip-qkv-rope.cpp | `hip.qkv_rope` (Fused MUL_MAT, 250): one-token Qwen3 attention input block (Q/K/V Q4_K/Q6_K projections, q/k RMS norm, NEOX rope, K/V f16 cache writes) as one dispatch | qkv_rope_decode.hip |
 | dispatch-hip-gemv-add-norm.cpp | `hip.gemv_add_norm` (Fused MUL_MAT, 255): one-token Q4_K/Q6_K projection + residual ADD + the following RMS_NORM x weight + q8_1_x4 quantize; not in absorbed-MLA (deepseek2) layers, whose norms the GLM matchers below and Loom keep | gemv_add_norm_decode.hip |
@@ -141,6 +142,17 @@ Q6_K prefetch) came from a GEAK run (AMD-AGI/GEAK v4.1.0 + our gfx1151 backport,
 2725 tok/s (+13.2%), GLM-4.7-Flash / Qwen3.6-35B-A3B Q8_0 / Qwen3-Coder-30B-A3B / ZAYA1-8B pp512 +0.6..+1.1%,
 decode unchanged; gpt-oss MXFP4 expert GEMM 1.89 -> 1.51 ms, GLM Q6_K down 1.50 -> 1.42 ms; gpt-oss KLD vs CPU
 0.0266 -> 0.0260.
+
+## Reading the device evidence
+
+A tok/s row says nothing about *where* it ran. Two switches say that, and one host check covers the arithmetic:
+
+| what | how |
+|---|---|
+| placement | `GGML_HRX_STRICT=1 <front-end>` aborts at the **first** node that is not on HRX and prints which node and the per-op totals ("`node_14` is MUL_MAT … 145 of 1179 nodes off HRX (MUL_MAT x 73, …), 146 splits"). **Exit 0 means every node of that graph ran on the device**; a non-zero exit is a placement report, not a crash. It is per process and per run, so it is the claim to quote next to tok/s — `llama-bench` without `-v` also discards ggml logging, so use `llama-server` at default verbosity when you need a log line rather than an abort. |
+| placement summary | `GGML_HRX_REPORT=1` prints one line per process with the same counts instead of aborting (`=2` adds per-node detail); `GGML_HRX_REPORT=0` silences it. |
+| what the dispatcher claimed | `GGML_HRX_LOG_DISPATCH=1` names each registration the first time it matches; `GGML_HRX_DISABLE_DISPATCH=<substring>` turns one off (e.g. `hip.ssm_scan_f32`) to measure the fallback it was hiding. |
+| admission arithmetic | `ssm-scan-bounds-check` (built from `addon.cmake`, no device, no HRX) asserts `hip.ssm_scan_f32`'s shape/bounds rules against the same `ssm-scan-bounds.h` the matcher calls. |
 
 ## Adding a kernel
 

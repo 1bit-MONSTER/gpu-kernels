@@ -137,3 +137,10 @@ add_executable(ggml-hrx-dflash-select-check "${CMAKE_CURRENT_LIST_DIR}/tools/dfl
 target_link_libraries(ggml-hrx-dflash-select-check PRIVATE ggml ggml-base ggml-cpu)
 target_include_directories(ggml-hrx-dflash-select-check PRIVATE ../../include)
 target_compile_features(ggml-hrx-dflash-select-check PRIVATE cxx_std_17)
+
+# ssm-scan-bounds-check: host-side assertion of hip.ssm_scan_f32's admission (ssm-scan-bounds.h, the same
+# functions dispatch-hip-ssm-scan.cpp calls). No device, no HRX, no code objects: it only checks the arithmetic
+# that decides whether the kernel can write inside the flat output ggml_ssm_scan allocates.
+add_executable(ssm-scan-bounds-check "${CMAKE_CURRENT_LIST_DIR}/tools/ssm-scan-bounds-check.cpp")
+target_include_directories(ssm-scan-bounds-check PRIVATE .)
+target_compile_features(ssm-scan-bounds-check PRIVATE cxx_std_17)
