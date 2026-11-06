@@ -164,8 +164,22 @@ int m128_mode() {
 
 // m128_w8_f2 against the default tiles, dense-prefill-bench on Qwen3.8-27B UD-Q4_K_XL tensors (gfx1151,
 // 2026-10-19): slower with few workgroups (N = 1024 at 256 tokens: 8 workgroups, 0.177 vs 0.110 ms; N = 48
-// at 256..2048 tokens: 0.156..0.176 vs 0.065..0.107 ms) and on IQ4_XS at K = 17408 (vs the m64_w8_f2_sb
-// tile, 1.50 vs 1.39 ms at 256 tokens, 3.01 vs 2.79 ms at 512); 5..25% faster on the other measured shapes.
+// at 256..2048 tokens: 0.156..0.176 vs 0.065..0.107 ms); 5..25% faster on the other measured shapes.
+//
+// The IQ4_XS at K >= 8192 exclusion in this function is GONE (gpu-kernels#55): its basis was "m128 6-8 % slower than
+// m64_w8_f2_sb at 256/512 tokens" (1.50 vs 1.39 ms, 3.01 vs 2.79), a small-batch measurement that stopped being true
+// when the _sb tile started spilling under clang 24. Measured on blk.0.ffn_down (IQ4_XS, K=17408, N=5120), A B C C B A
+// with every run CPU-reference-checked, bad=0, in two clock states (2900 MHz and 2051 MHz):
+//
+//   tokens        m128_w8_f2            m64_w4_f2 (plain)     m64_w8_f2_sb (what this branch forced)
+//   255/256       2.39 / 3.90 ms       2.54 / 4.39           4.95 / 6.57      <- _sb 1.55..2.07x slower
+//   512           3.29 / 6.96          4.23 / 6.66           9.53 / 11.73     <- _sb 1.76..2.90x slower
+//   1024          5.90 / 12.17         6.90 / 11.87          17.77 / 22.56    <- _sb 1.90..3.01x slower
+//   4096          25.06 / -            33.82 / -             74.83 / -        <- _sb 2.99x slower
+//
+// Every one of those twelve rows has the _sb tile slowest, and m128 is best or within 4.5 % of best in eleven of them,
+// so the exclusion is removed rather than re-tuned. Its own shape caveat stays true and is why the guard below is
+// unchanged: m128 still needs tokens >= 256, N >= 1024 and >= 16 workgroups.
 bool m128_fits(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
     if (tokens < 256 || type == GGML_TYPE_IQ3_S) {
         return false;
@@ -174,7 +188,7 @@ bool m128_fits(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
         return true;
     }
     const int64_t workgroups = ((tokens + 127) / 128) * ((N + 255) / 256);
-    return m128_mode() == 1 && N >= 1024 && workgroups >= 16 && !(type == GGML_TYPE_IQ4_XS && K >= 8192);
+    return m128_mode() == 1 && N >= 1024 && workgroups >= 16;
 }
 
 // Formats with an m128_w8_f2_sb build (B lane-half pairs). Measured faster than m128_w8_f2 on AMD clang 23.0.0git
@@ -207,6 +221,13 @@ Tile mm_tile(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
         return { 128, 4, 1, false };  // Q6_K decode is the expensive part: more row reuse per weight fragment
     }
     if (K >= 8192) {
+        // The m64_w8_f2_sb tile this branch used to force unconditionally is the slowest of the three available at every
+        // batch measured on IQ4_XS (gpu-kernels#55: 1.55x at 255 tokens, 2.9x at 512, 3.0x at 1024), so IQ4_XS takes the
+        // plain tile the rest of this function falls through to. Every other format keeps the _sb tile this branch was
+        // tuned on - that tuning is unmeasured here and is not being second-guessed.
+        if (type == GGML_TYPE_IQ4_XS) {
+            return { 64, 4, 2, false };
+        }
         return { 64, 8, 2, true };
     }
     return { 64, 4, 2, false };
