@@ -102,10 +102,11 @@ hrx_hc_post_comb(const float * __restrict__ x, const float * __restrict__ residu
     const float xv = x[(size_t) t * x_s1 + i];
     const float * rr = residual + (size_t) t * r_s2 + i;
     for (uint32_t dst = 0; dst < hc; ++dst) {
-        const float * cr = comb + (size_t) t * c_s2 + (size_t) dst * c_s1;
+        // ggml/CPU layout of comb [hc, hc, n_tokens] is dst + hc*src (+ t*hc*hc), not dst*hc + src
+        const float * cr = comb + (size_t) t * c_s2 + dst;
         float sum = xv * post[(size_t) t * p_s1 + dst];
         for (uint32_t src = 0; src < hc; ++src) {
-            sum += rr[(size_t) src * r_s1] * cr[src];
+            sum += rr[(size_t) src * r_s1] * cr[(size_t) src * c_s1];
         }
         out[(size_t) t * out_s2 + (size_t) dst * out_s1 + i] = sum;
     }
