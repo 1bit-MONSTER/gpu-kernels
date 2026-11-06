@@ -240,16 +240,18 @@ int64_t group_m(const Tile & t, int64_t K, int64_t tokens) {
 
 // The fused gate/up pair is the largest GEMM in a block and it used to take the _sb tile unconditionally, so
 // GGML_HRX_HIP_DENSE_PREFILL_M128_SB had no effect on an FFN at all (engine#1064). Under the clang 24 toolchain this box
-// builds with, that tile carries 320-576 B/lane of scratch where clang 23 needed none: measured on Qwen3.8-27B
+// builds with, the _sb tile carries 320-576 B/lane of scratch where clang 23 needed none: measured on Qwen3.8-27B
 // blk.24 gate+up (Q5_K, K=5120, N=17408, T=4096) 201.19 ms / 7.44 TFLOP-s against 70.34 ms / 20.76 TFLOP-s for the plain
 // tile, max_err identical (4.44e-04) on both, so 2.86x for the same arithmetic.
 //
-// Formats the knob governs take their sb-ness from it, exactly as mm_tile() does. Every other format keeps `true`: the
-// tile table was tuned with it, only that variant is instantiated for the <256-token m64 branch below, and the plain
-// m128 variant has never been measured for them, so switching them would be an unmeasured change on nine formats to fix
-// a bug about three.
+// The fused dispatch now takes its sb flag from the same predicate as mm_tile(): the three formats the knob governs
+// follow GGML_HRX_HIP_DENSE_PREFILL_M128_SB, and every other admitted format takes the plain m128_w8_f1 tile exactly as
+// mm_tile() takes the plain m128_w8_f2 tile for those formats. The plain m128 swiglu tile is built for every format
+// (kernels/hrx_dense_prefill.hip, DP_INST), and dense-prefill-bench was run per format on this box's real GGUF tensors
+// (q4_k/q5_k/q6_k/iq4_xs/q8_0/iq4_nl/q3_k/iq3_s): plain bad=0 and byte-identical to _sb on every output value.
+// The <256-token m64 branch keeps _sb because DP_INST instantiates m64_w8_f1 only with _sb (there is no plain build).
 Tile swiglu_tile(ggml_type type, int64_t tokens) {
-    const bool sb = sb_format(type) ? m128_sb(type) : true;
+    const bool sb = m128_sb(type);
     return tokens >= 256 ? Tile{ 128, 8, 1, sb } : Tile{ 64, 8, 1, true };
 }
 

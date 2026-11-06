@@ -15,8 +15,8 @@
 //
 // Invariants asserted in both runs (they must not depend on the knob):
 //   * the <256-token (decode) branch is the 64-row tile with sb=true, for every format -- m64_w8_f1 has no plain build;
-//   * the nine formats the knob does not govern keep sb=true at >=256 tokens: the plain m128 tile has never been
-//     measured for them, so this change must not switch them;
+//   * every other admitted format takes the plain m128_w8_f1 tile at >=256 tokens, exactly as mm_tile() takes the plain
+//     m128_w8_f2 tile for those formats (the plain swiglu tile is built for every format: DP_INST);
 //   * the tile shapes chosen for mm are unchanged (only the sb flag follows the knob).
 #include "../dispatch-hip-dense-prefill.cpp"
 
@@ -58,15 +58,18 @@ int main(int argc, char ** argv) {
                    (want_sb ? "_sb" : "") + ")");
     }
 
-    // 2. the nine formats the knob does not govern: unchanged by this patch
+    // 2. every format the knob does not govern takes the plain tile at >=256 tokens, exactly as mm_tile() does
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S,
                             GGML_TYPE_NVFP4, GGML_TYPE_Q2_0, GGML_TYPE_PQ2_0 }) {
         const Tile t = swiglu_tile(type, 4096);
-        expect(t.sb, std::string("ffn ") + format_name(type) + " T=4096 -> " + describe(t) + " (want _sb, unmeasured)");
+        expect(t.mt == 128 && t.nw == 8 && t.nf == 1 && !t.sb,
+               std::string("ffn ") + format_name(type) + " T=4096 -> " + describe(t) + " (want m128_w8_f1 plain, as mm)");
     }
 
     // 3. decode: the 64-row tile, sb in both modes, for every format (m64_w8_f1 is _sb-only in DP_INST)
-    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS }) {
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
+                            GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S, GGML_TYPE_NVFP4, GGML_TYPE_Q2_0,
+                            GGML_TYPE_PQ2_0 }) {
         for (int64_t tokens : { int64_t{ 1 }, int64_t{ 128 }, int64_t{ 255 } }) {
             const Tile t = swiglu_tile(type, tokens);
             expect(t.mt == 64 && t.nw == 8 && t.nf == 1 && t.sb,
