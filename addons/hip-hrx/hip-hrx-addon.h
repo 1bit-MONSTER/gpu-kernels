@@ -44,6 +44,7 @@ void register_hip_fa_prompt_f16_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_l2_norm_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_pad_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_f16_mask_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_mask_cast_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_softmax_mask_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_mul_mat_batched_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_kquant_tokens_dispatch(DispatchRegistryBuilder & registry);

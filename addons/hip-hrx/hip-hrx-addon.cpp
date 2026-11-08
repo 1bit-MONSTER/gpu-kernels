@@ -58,6 +58,7 @@ void ggml_hrx_hip_addon_register(DispatchRegistryBuilder & registry) {
     register_hip_l2_norm_dispatch(registry);
     register_hip_pad_dispatch(registry);
     register_hip_f16_mask_dispatch(registry);
+    register_hip_mask_cast_dispatch(registry);
     register_hip_softmax_mask_dispatch(registry);
     register_hip_mul_mat_batched_dispatch(registry);
     register_hip_kquant_tokens_dispatch(registry);

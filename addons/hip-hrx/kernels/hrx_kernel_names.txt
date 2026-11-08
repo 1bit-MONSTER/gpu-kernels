@@ -3,6 +3,7 @@
 # Source of truth for kernels/hrx_kernel_ids.h (tools/gen-kernel-ids.py); tools/check.sh fails
 # when the built code objects and this list disagree, so a new kernel must be added here.
 add_f16 f16_mask
+cast_f16_f32 mask_cast_f16_f32
 copy4_strided dflash_select
 dense_nvfp4_swiglu_q8_decode dense_decode_kquant
 dense_q2_0_swiglu_q8_decode dense_decode_kquant
