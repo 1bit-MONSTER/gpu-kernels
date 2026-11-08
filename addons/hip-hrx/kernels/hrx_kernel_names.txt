@@ -2,6 +2,7 @@
 # Kernel entry points of addons/hip-hrx/kernels/*.hip: '<kernel name> <code object stem>', sorted.
 # Source of truth for kernels/hrx_kernel_ids.h (tools/gen-kernel-ids.py); tools/check.sh fails
 # when the built code objects and this list disagree, so a new kernel must be added here.
+add_f16 f16_mask
 copy4_strided dflash_select
 dense_nvfp4_swiglu_q8_decode dense_decode_kquant
 dense_q2_0_swiglu_q8_decode dense_decode_kquant
@@ -33,6 +34,7 @@ fa_prompt_q8_d128 fa_prompt_q8
 fa_prompt_q8_d256 fa_prompt_q8
 fa_prompt_q8_d64 fa_prompt_q8
 fa_prompt_q8_mla fa_prompt_q8
+fill_f16 f16_mask
 fill_f32 dflash_select
 gemv_add_norm_w16r2 gemv_add_norm_decode
 gemv_add_norm_w32r1 gemv_add_norm_decode
