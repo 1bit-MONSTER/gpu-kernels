@@ -36,6 +36,12 @@ mkdir -p "$OUT/kernels" "$OUT/addon"
 
 echo "== kernel ids (manifest -> header + this build's map)"
 python3 "$HERE/gen-kernel-ids.py" --check || exit 1
+# A dispatcher that names an add-on kernel the manifest does not have still compiles (addon_kernel_id() passes unknown
+# names through) and ships a readable symbol; this runs before any code object is built, so the error is a file and a
+# line rather than eight fingerprint failures (gpu-kernels#52). The self-test runs first: the check cannot see two of
+# its three outcomes on a clean tree, so the fixtures are what keep it from quietly passing everything (gpu-kernels#53).
+python3 "$HERE/gen-kernel-ids.py" --self-test || exit 1
+python3 "$HERE/gen-kernel-ids.py" --check-dispatchers || exit 1
 python3 "$HERE/gen-kernel-ids.py" --map "$OUT/KERNEL-IDS.map" >/dev/null || exit 1
 
 echo "== code objects ($TARGET, $(ls "$ADDON"/kernels/*.hip | wc -l) files)"

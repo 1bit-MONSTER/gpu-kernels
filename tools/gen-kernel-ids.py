@@ -32,14 +32,18 @@ Outputs:
 """
 
 import argparse
+import contextlib
 import glob
 import hashlib
+import io
 import os
 import re
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-KERNELS = os.path.join(HERE, "..", "addons", "hip-hrx", "kernels")
+ADDON = os.path.join(HERE, "..", "addons", "hip-hrx")
+KERNELS = os.path.join(ADDON, "kernels")
 MANIFEST = os.path.join(KERNELS, "hrx_kernel_names.txt")
 HEADER = os.path.join(KERNELS, "hrx_kernel_ids.h")
 ALIASES = os.path.join(KERNELS, "hrx_kernel_aliases.h")
@@ -201,16 +205,116 @@ def render_aliases(rows, salt_fingerprint):
 """
 
 
+def dispatcher_kernel_names(addon_dir: str):
+    """[(name, file, line)] of every addon kernel a dispatcher names, by the two call forms that can only mean an
+    add-on kernel: register_checked_hip_kernel({ "<name>", ... }) and hip_kernel_ref("<name>").
+
+    Why this exists (gpu-kernels#52): addon_kernel_id() passes a name it does not know through UNCHANGED, so a kernel
+    that is missing from the manifest still compiles, still dispatches, and silently ships with a readable symbol. The
+    fingerprint check catches it later, in code-object terms and only after a full build; this catches it at PR time, in
+    the file that is wrong. Names reached only through macros/token pastes are out of scope here - the built objects are
+    the authority for those, and the fingerprint check covers them.
+    """
+    found = []
+    patterns = (r'register_checked_hip_kernel\(\s*\{\s*"([A-Za-z0-9_]+)"', r'hip_kernel_ref\(\s*"([A-Za-z0-9_]+)"')
+    for path in sorted(glob.glob(os.path.join(addon_dir, "*.cpp"))):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for n, line in enumerate(f, 1):
+                for pat in patterns:
+                    for m in re.finditer(pat, line):
+                        found.append((m.group(1), os.path.basename(path), n))
+    return found
+
+
+def kernel_source_text(addon_dir: str) -> str:
+    """All `kernels/*.hip` text, concatenated: the authority for "does this kernel exist at all". Substring, so a
+    name that only prefix-matches another one reads as present - the lenient direction, it only softens a message."""
+    return "\n".join(open(p, encoding="utf-8", errors="replace").read()
+                     for p in sorted(glob.glob(os.path.join(addon_dir, "kernels", "*.hip"))))
+
+
+def check_dispatchers(addon_dir: str, manifest_path: str) -> int:
+    """Every name a dispatcher passes to the two add-on call forms must be a manifest row - whatever it is called.
+
+    No name-prefix filter: addon_kernel_id() passes ANY unknown name through unchanged, so the defect is the call
+    form, not the spelling (gpu-kernels#54's `qsa_pool_blocks_f32` shipped a readable symbol through a check that
+    only looked at `hrx_*`). A name with no `kernels/*.hip` source either is a missing row or does not exist, and
+    the two need different fixes, so they are labelled apart.
+    """
+    known = {n for n, _ in read_manifest(manifest_path)}
+    missing = [(n, f, line) for n, f, line in dispatcher_kernel_names(addon_dir) if n not in known]
+    if not missing:
+        print(f"dispatchers name only manifest kernels ({len(known)} in the manifest)")
+        return 0
+    sources = kernel_source_text(addon_dir)
+    nowhere = {n for n, _, _ in missing if n not in sources}
+    print(f"FAIL: {len(missing)} dispatcher kernel name(s) missing from {os.path.basename(manifest_path)}:")
+    for n, f, line in missing:
+        hint = "   (no kernels/*.hip source either: the dispatcher names a kernel that does not exist)" \
+            if n in nowhere else ""
+        print(f"  {f}:{line}: {n}{hint}")
+    print("  add the name to the manifest (and run this script) - until then it compiles to a READABLE symbol,")
+    print("  which is what tools/fingerprint-check.py catches later and much less clearly.")
+    return 1
+
+
+def self_test() -> int:
+    """A fixture per outcome, because two of the three cannot be produced on this tree: `--check-dispatchers` is
+    verified against real trees when a PR claims it, but nothing in this repo holds a dispatcher naming a kernel
+    that exists nowhere, and after #54 lands nothing holds a missing row either."""
+    clean = {"d.cpp": 'hip_kernel_ref("qsa_thing");\n', "k.hip": "void qsa_thing(void) {}\n"}
+    cases = [
+        # label, dispatcher .cpp, kernels/*.hip, wanted rc, wanted substring
+        ("clean", clean, 0, "only manifest kernels"),
+        ("missing row (no hrx_ prefix)",
+         {"d.cpp": 'hip_kernel_ref("qsa_pool_blocks_f32");\n', "k.hip": "void qsa_pool_blocks_f32(void) {}\n"},
+         1, "qsa_pool_blocks_f32"),
+        ("names nothing",
+         {"d.cpp": 'register_checked_hip_kernel({ "ghost_kernel", nullptr });\n', "k.hip": ""},
+         1, "does not exist"),
+    ]
+    bad = 0
+    for label, files, want_rc, want_sub in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            addon = os.path.join(tmp, "addons")
+            os.makedirs(os.path.join(addon, "kernels"))
+            for name, text in files.items():
+                sub = "kernels" if name.endswith(".hip") else ""
+                with open(os.path.join(addon, sub, name), "w") as f:
+                    f.write(text)
+            manifest = os.path.join(addon, "kernels", "names.txt")
+            with open(manifest, "w") as f:
+                f.write("qsa_thing qsa_thing\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = check_dispatchers(addon, manifest)
+            text = out.getvalue()
+            ok = rc == want_rc and want_sub in text
+            bad += not ok
+            print(f"  {label}: {'ok' if ok else 'FAIL'}  (rc {rc}, wanted {want_rc}; wanted {want_sub!r} in output: "
+                  f"{want_sub in text})")
+    print("self-test %s" % ("passed" if not bad else f"FAILED: {bad} case(s)"))
+    return 1 if bad else 0
+
+
 def main(argv):
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument("--manifest", default=MANIFEST)
     ap.add_argument("--header", default=HEADER)
     ap.add_argument("--aliases", default=ALIASES)
+    ap.add_argument("--addon", default=ADDON, help="add-on source dir the dispatcher check scans")
     ap.add_argument("--map", default=None, help="write the name -> id map here (build output; never shipped)")
     ap.add_argument("--objects", default=None, help="bootstrap: read kernel names from built code objects")
     ap.add_argument("--write-manifest", default=None, help="bootstrap: write the manifest here")
     ap.add_argument("--check", action="store_true", help="fail if a header is not what the manifest produces")
+    ap.add_argument("--check-dispatchers", action="store_true",
+                    help="fail if a dispatcher names an add-on kernel that is not in the manifest (gpu-kernels#52)")
+    ap.add_argument("--self-test", action="store_true",
+                    help="run the dispatcher check against fixtures: clean, missing row, and a name that exists nowhere")
     args = ap.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
 
     if args.objects:
         rows = set()
@@ -234,6 +338,8 @@ def main(argv):
 
     rows = read_manifest(args.manifest)
     names = [n for n, _ in rows]
+    if args.check_dispatchers:
+        return check_dispatchers(args.addon, args.manifest)
     if not rows:
         print(f"FAIL: empty manifest {args.manifest}")
         return 1

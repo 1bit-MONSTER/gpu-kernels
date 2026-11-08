@@ -209,9 +209,13 @@ hrx_gemv_small_bf16 hrx_gemv_small
 hrx_gemv_small_f16 hrx_gemv_small
 hrx_gemv_small_f32 hrx_gemv_small
 hrx_gemv_small_q8_0 hrx_gemv_small
+hrx_hc_comb hrx_hyperconn
 hrx_hc_post hrx_hyperconn
+hrx_hc_post_comb hrx_hyperconn
 hrx_hc_post_inject hrx_hyperconn
 hrx_hc_pre_gated hrx_hyperconn
+hrx_hc_pre_w hrx_hyperconn
+hrx_lightning_indexer hrx_lightning_indexer
 hrx_moe_weighted_sum hrx_moe_combine
 hrx_prefill_bmm_q8_0_m64_w4 hrx_prefill_gemm
 hrx_prefill_mm_nvfp4_m64_w4 hrx_prefill_gemm
@@ -252,6 +256,7 @@ kqt_mm_nvfp4 kquant_tokens_q8
 kqt_mm_nvfp4_t16 kquant_tokens_q8
 kqt_mm_pq2 kquant_tokens_q8
 kqt_mm_pq2_t16 kquant_tokens_q8
+kqt_mm_ptq1 kqt_mm_ptq1
 kqt_mm_q2_0 kquant_tokens_q8
 kqt_mm_q2_0_t16 kquant_tokens_q8
 kqt_mm_q3k kquant_tokens_q8

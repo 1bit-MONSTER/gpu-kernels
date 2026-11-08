@@ -1,0 +1,3 @@
+# Python bytecode from the tools/ scripts: never a source artefact, and it churns on every run.
+__pycache__/
+*.pyc

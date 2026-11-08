@@ -15,6 +15,7 @@
 // usage: lid-harness <code object> [tokens] [kv] [streams] [mask_ne3] [iters]
 
 #include <hip/hip_runtime.h>
+#include "../kernels/hrx_kernel_ids.h"   // the code object exports the opaque id, not the readable name
 #include <hip/hip_fp16.h>
 
 #include <algorithm>
@@ -94,7 +95,7 @@ int main(int argc, char ** argv) {
 
     hipModule_t module = nullptr; hipFunction_t fn = nullptr;
     CHECK(hipModuleLoad(&module, co.c_str()));
-    CHECK(hipModuleGetFunction(&fn, module, "hrx_lightning_indexer"));
+    CHECK(hipModuleGetFunction(&fn, module, ::ggml::hrx::addon_kernel_id("hrx_lightning_indexer")));
 
     // ggml layout: ne0 (E) innermost, so element stride is 1 and nb[1..3] are the head/token/stream strides
     uint32_t uE = E, uH = H, uK = K, uS = S, k_is_f16 = (uint32_t) k_f16;   // the kernel takes no n_tokens: grid.z is it

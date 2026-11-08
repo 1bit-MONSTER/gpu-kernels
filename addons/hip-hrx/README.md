@@ -94,7 +94,9 @@ looks up itself (the IQ2_S guard in `qwen4exp-hrx-support.h`) through `ggml_hrx_
 (`GGML_HRX_HIP_ADDON_KERNEL_SYMBOL_HOOK`), since such a fork would silently keep IQ2_S experts on the CPU.
 
 Adding a kernel means adding its line to the manifest and running `tools/gen-kernel-ids.py` (the build fails
-without it: no `HRX_ID_<name>`). Two checks hold the sides together: `tools/check.sh` (each built code object must
+without it: no `HRX_ID_<name>`; `tools/check.sh` runs `gen-kernel-ids.py --check-dispatchers` first, which fails with
+the offending `file:line` when a dispatcher names a kernel the manifest does not have — otherwise that name compiles to a
+readable symbol and only the fingerprint check catches it, much later). Two checks hold the sides together: `tools/check.sh` (each built code object must
 expose exactly its manifest ids and no readable kernel name), and at load `check_hip_kernel_abis()`, which resolves
 every manifest row through `addon_kernel_id()` to a symbol of its embedded code object and aborts the process if
 one is missing (log line `HIP add-on ABI check: ... kernel ids resolve`). Test tools that call kernels by their

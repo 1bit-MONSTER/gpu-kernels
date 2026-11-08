@@ -26,6 +26,8 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 #include <stdint.h>
 
 namespace lid {
@@ -36,7 +38,7 @@ constexpr uint32_t kMaxMaskStreams = 64;
 }  // namespace lid
 
 extern "C" __global__ void __launch_bounds__(lid::kThreads)
-hrx_lightning_indexer(const float * __restrict__ q, const void * __restrict__ k, const float * __restrict__ w,
+HRX_SYM(hrx_lightning_indexer)(const float * __restrict__ q, const void * __restrict__ k, const float * __restrict__ w,
                       const uint16_t * __restrict__ mask, float * __restrict__ dst,
                       uint32_t n_embd, uint32_t n_head, uint32_t n_kv, uint32_t n_stream, uint32_t k_is_f16,
                       uint32_t q_sh, uint32_t q_st, uint32_t q_ss,

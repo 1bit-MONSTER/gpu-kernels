@@ -36,6 +36,8 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <stdint.h>
+#include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -96,7 +98,8 @@ __device__ __forceinline__ void decode_codes(const uint8_t * __restrict__ blk, i
 } // namespace
 
 // out[t][row] = sum_k w[row][k] * x[k][t] (+ addend[t][row] when has_add), t in [0, T).
-extern "C" __global__ void __launch_bounds__(256) kqt_mm_ptq1(const uint8_t * __restrict__ act,
+extern "C" __global__ void __launch_bounds__(256)
+HRX_SYM(kqt_mm_ptq1)(const uint8_t * __restrict__ act,
                                                               const uint8_t * __restrict__ w,
                                                               const float * __restrict__ addend,
                                                               float * __restrict__ out, uint32_t K, uint32_t N,

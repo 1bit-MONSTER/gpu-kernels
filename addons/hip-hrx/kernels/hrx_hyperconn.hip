@@ -69,7 +69,7 @@ HRX_SYM(hrx_hc_post)(const float * x, const float * residual, const float * post
 //   out[i, t] = scale * sum_h x[i, h, t] * w[h, t]
 // w is [hc, n_tokens] (the gated form, already served by hrx_hc_pre_gated, indexes w by (i, h, t)).
 extern "C" __global__ void __launch_bounds__(hyperconn::kThreads)
-hrx_hc_pre_w(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ out,
+HRX_SYM(hrx_hc_pre_w)(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ out,
              uint32_t n_embd, uint32_t hc, uint32_t x_s1, uint32_t x_s2, uint32_t w_s1, uint32_t out_s1,
              uint32_t scale_bits) {
     const uint32_t i = blockIdx.x * hyperconn::kThreads + threadIdx.x;
@@ -90,7 +90,7 @@ hrx_hc_pre_w(const float * __restrict__ x, const float * __restrict__ w, float *
 //   out[i, h, t] = x[i, t] * post[h, t] + sum_h' residual[i, h', t] * comb[h, h', t]
 // comb is [hc, hc, n_tokens]. hc is 4 by construction of the op (GGML_ASSERT in the CPU path).
 extern "C" __global__ void __launch_bounds__(hyperconn::kThreads)
-hrx_hc_post_comb(const float * __restrict__ x, const float * __restrict__ residual, const float * __restrict__ post,
+HRX_SYM(hrx_hc_post_comb)(const float * __restrict__ x, const float * __restrict__ residual, const float * __restrict__ post,
                  const float * __restrict__ comb, float * __restrict__ out,
                  uint32_t n_embd, uint32_t hc, uint32_t x_s1, uint32_t r_s1, uint32_t r_s2, uint32_t p_s1,
                  uint32_t c_s1, uint32_t c_s2, uint32_t out_s1, uint32_t out_s2) {
@@ -117,7 +117,7 @@ hrx_hc_post_comb(const float * __restrict__ x, const float * __restrict__ residu
 // mixes is [hc_mix_dim=(2+hc)*hc, n_tokens] f32, the comb block starts at 2*hc; scale[2] scales it, base holds the bias.
 // out is [hc, hc, n_tokens] f32, element (idst, isrc, t) = comb[idst + hc*isrc] as the CPU op writes it.
 extern "C" __global__ void __launch_bounds__(hyperconn::kThreads)
-hrx_hc_comb(const float * __restrict__ mixes, const float * __restrict__ scale, const float * __restrict__ base,
+HRX_SYM(hrx_hc_comb)(const float * __restrict__ mixes, const float * __restrict__ scale, const float * __restrict__ base,
             float * __restrict__ out, uint32_t n_tokens, uint32_t mix_s1, uint32_t n_iter, uint32_t eps_bits) {
     constexpr int hc         = 4;
     constexpr int comb_off   = 2*hc;

@@ -12,6 +12,7 @@
 //
 // usage: hc-comb-harness <code object> <dump prefix> [iters]
 #include <hip/hip_runtime.h>
+#include "../kernels/hrx_kernel_ids.h"   // the code object exports the opaque id, not the readable name
 
 #include <algorithm>
 #include <chrono>
@@ -139,7 +140,7 @@ int main(int argc, char ** argv) {
     hipModule_t   module = nullptr;
     hipFunction_t fn     = nullptr;
     CHECK(hipModuleLoad(&module, co.c_str()));
-    CHECK(hipModuleGetFunction(&fn, module, "hrx_hc_comb"));
+    CHECK(hipModuleGetFunction(&fn, module, ::ggml::hrx::addon_kernel_id("hrx_hc_comb")));
 
     const unsigned threads = 256;
     const unsigned blocks  = static_cast<unsigned>((nt + threads - 1)/threads);
