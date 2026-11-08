@@ -28,6 +28,7 @@
 #include "graph/op-params.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <map>
@@ -184,6 +185,29 @@ struct GemmShape {
     int64_t in_nb_g = 0, in_nb_r = 0, in_nb_t = 0, out_nb_g = 0, out_nb_r = 0, out_nb_t = 0, w_nb_g = 0, w_nb_n = 0;
 };
 
+// The prefill_gemm tile family resolves 16 output columns per lane group and has no representation for a partial
+// fragment, so a shape is only admissible when N is a whole number of tiles. A partial tail aliases whole lanes onto
+// row N-1 and returns garbage; measured on the generated shapes, every N not a multiple of 16 case failed (N = 17 as well as
+// N = 1), while N = 16 passed. One definition, used by every matcher that feeds these tiles.
+constexpr int64_t kTileColumns = 16;
+
+bool tile_n_ok(int64_t N) {
+    return N >= kTileColumns && N % kTileColumns == 0;
+}
+
+// Declining sends the shape to the generic matmul, which is correct but slower, so say which shape fell off and why
+// when GGML_HRX_LOG_DISPATCH is set. Silent otherwise: a healthy run must not print anything new.
+bool decline_width(int64_t N, const char * path, int64_t K, int64_t T) {
+    static const bool log = std::getenv("GGML_HRX_LOG_DISPATCH") != nullptr;
+    if (log) {
+        std::fprintf(stderr,
+                     "ggml_hrx dispatch: %s declined N=%lld (%s) K=%lld T=%lld\n", path, (long long) N,
+                     N % kTileColumns != 0 ? "not a multiple of the 16-column tile" : "shorter than one 16-column tile",
+                     (long long) K, (long long) T);
+    }
+    return false;
+}
+
 bool put_shape(Dispatch & dispatch, const GemmShape & s) {
     const int64_t values[] = { s.K,       s.N,        s.T,        s.R,        s.in_route_count, s.E,      s.in_nb_g,
                                s.in_nb_r, s.in_nb_t,  s.out_nb_g, s.out_nb_r, s.out_nb_t,       s.w_nb_g, s.w_nb_n };
@@ -197,8 +221,12 @@ bool put_shape(Dispatch & dispatch, const GemmShape & s) {
     return true;
 }
 
-bool mmid_shape(const CommonMulMatIdMatch & m, GemmShape & s) {
+bool mmid_shape(const CommonMulMatIdMatch & m, GemmShape & s, const char * path) {
     const Value & w = *m.weight;
+    // the same tile feeds both MoE entry points, so the caller says which one declined
+    if (!tile_n_ok(m.output_size)) {
+        return decline_width(m.output_size, path, m.input_size, m.token_count);
+    }
     if (!k_supported(w.type, m.input_size) || m.token_count < min_prefill_tokens(w.type) || !aligned16(*m.input) ||
         !aligned16(w) || w.nb[0] != ggml_type_size(w.type) || w.nb[1] != ggml_row_size(w.type, m.input_size)) {
         return false;
@@ -225,7 +253,7 @@ bool match_mmid_prefill(const DispatchMatchContext & context, DispatchMatch & di
     }
     const PrefillKernel * kernel = mmid_kernel_for(match.weight->type);
     GemmShape             shape;
-    if (kernel == nullptr || !mmid_shape(match, shape)) {
+    if (kernel == nullptr || !mmid_shape(match, shape, "hip.mul_mat_id_prefill")) {
         return false;
     }
     CommandPlanMoeRoutingBundle routing;
@@ -304,7 +332,7 @@ bool match_mmid_swiglu_prefill(const DispatchMatchContext & context, DispatchMat
     const CommonMulMatIdMatch & gate = root_is_gate ? root : peer;
     const CommonMulMatIdMatch & up   = root_is_gate ? peer : root;
     GemmShape                   shape;
-    if (!mmid_shape(gate, shape)) {
+    if (!mmid_shape(gate, shape, "hip.mul_mat_id_swiglu_prefill")) {
         return false;
     }
     CommandPlanMoeRoutingBundle routing;
@@ -351,6 +379,9 @@ bool match_batched_q8_0(const DispatchMatchContext & context, DispatchMatch & ma
         return false;
     }
     const int64_t K = w->ne[0], N = w->ne[1], G = w->ne[2], T = x->ne[1];
+    if (!tile_n_ok(N)) {
+        return decline_width(N, "hip.mul_mat_batched_q8_0", K, T);
+    }
     if (G < 2 || K % 32 != 0 || w->ne[3] != 1 || x->ne[0] != K || x->ne[2] != G || x->ne[3] != 1 ||
         out->ne[0] != N || out->ne[1] != T || out->ne[2] != G || out->ne[3] != 1 || T < 1) {
         return false;
@@ -413,6 +444,9 @@ bool match_dense_prefill_mm(const DispatchMatchContext & context, DispatchMatch 
         return false;
     }
     const int64_t K = w->ne[0], N = w->ne[1], T = x->ne[1];
+    if (!tile_n_ok(N)) {
+        return decline_width(N, "hip.mul_mat_q8_0_prefill", K, T);
+    }
     if (!k_supported(w->type, K) || w->ne[2] != 1 || w->ne[3] != 1 || x->ne[0] != K || x->ne[2] != 1 || x->ne[3] != 1 ||
         out->ne[0] != N || out->ne[1] != T || out->ne[2] != 1 || out->ne[3] != 1 ||
         T < min_prefill_tokens(w->type)) {
