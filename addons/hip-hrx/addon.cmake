@@ -144,3 +144,11 @@ target_compile_features(ggml-hrx-dflash-select-check PRIVATE cxx_std_17)
 add_executable(ssm-scan-bounds-check "${CMAKE_CURRENT_LIST_DIR}/tools/ssm-scan-bounds-check.cpp")
 target_include_directories(ssm-scan-bounds-check PRIVATE .)
 target_compile_features(ssm-scan-bounds-check PRIVATE cxx_std_17)
+
+# ggml-hrx-qsa-attn-select-bench: standalone check + timing of kernels/qsa_attn_select.hip (sparse / index-list
+# decode flash attention, head size 256, for the QSA layers of Qwen3.8-Flash-Next).
+add_executable(ggml-hrx-qsa-attn-select-bench "${CMAKE_CURRENT_LIST_DIR}/tools/qsa-attn-select-bench.cpp" hip/hip-code-objects.cpp)
+target_link_libraries(ggml-hrx-qsa-attn-select-bench PRIVATE hrx::hrx ggml-base)
+target_include_directories(ggml-hrx-qsa-attn-select-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(ggml-hrx-qsa-attn-select-bench PRIVATE cxx_std_17)
+add_dependencies(ggml-hrx-qsa-attn-select-bench ggml-hrx-hip-code-objects)
