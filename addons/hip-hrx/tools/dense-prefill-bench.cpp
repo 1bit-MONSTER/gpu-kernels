@@ -260,6 +260,7 @@ int main(int argc, char ** argv) {
         auto run = [&](uint32_t group_m) {
             std::vector<uint32_t> c = c0;
             c.push_back(group_m);
+            c.push_back(0);  // xs_log2: x is uploaded unscaled
             CHECK(hrx_stream_dispatch(st, exe, ord, &cfg, c.data(), c.size() * 4, refs.data(), refs.size(), 0));
         };
         std::vector<double> errs(groups.size());
@@ -287,8 +288,10 @@ int main(int argc, char ** argv) {
                     const double e = std::fabs((double) out[i] - ref[i]) / scale;
                     if (!(e <= tol)) ++bad;
                     max_err = std::max(max_err, std::isnan(e) ? 1e30 : e);
-                    if (swiglu && !(std::fabs(ggml_fp16_to_fp32(out16[i]) - out[i]) <= std::fabs(out[i]) * 1e-3f + 1e-7f)) {
-                        if (bad16++ == 0) std::printf("  f16 copy mismatch t=%u n=%u: %g vs %g\n", t, n, ggml_fp16_to_fp32(out16[i]), out[i]);
+                    // the f16 copy holds out * 2^-6 (kXs in the kernel)
+                    const float o16 = ggml_fp16_to_fp32(out16[i]) * 64.0f;
+                    if (swiglu && !(std::fabs(o16 - out[i]) <= std::fabs(out[i]) * 1e-3f + 64e-7f)) {
+                        if (bad16++ == 0) std::printf("  f16 copy mismatch t=%u n=%u: %g vs %g\n", t, n, o16, out[i]);
                     }
                 }
             }

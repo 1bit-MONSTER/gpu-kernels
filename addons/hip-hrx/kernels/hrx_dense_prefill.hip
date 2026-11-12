@@ -9,7 +9,11 @@
 //   out[t][n] = silu(G x)[t][n] * (U x)[t][n]    (hrx_dp_swiglu_*: gate and up weights of one format; also
 //                                                  writes an f16 copy of the result for the next matmul)
 //
-// x is f16 [T][K] (row stride in_nb_t elements). Weights are unmodified GGUF rows (w_nb_n bytes per row),
+// x is f16 [T][K] (row stride in_nb_t elements), holding the activation * 2^-xs_log2: hrx_dp_f32_to_f16 and the
+// swiglu f16 copy store it at 2^-6 (kXs), an F16 alternate another kernel published unscaled is read with
+// xs_log2 = 0. The f32 sums are multiplied by 2^xs_log2 before the epilogue (bias, residual, SwiGLU), which is
+// exact. Without the prescale an activation above 65504 became inf in the narrowing and the result NaN (engine
+// #2293: test-backend-ops MUL_MAT magnitude=91000 on q8_0 / iq4_xs / q5_K / q6_K). Weights stay unscaled (below). Weights are unmodified GGUF rows (w_nb_n bytes per row),
 // or for Q4_K optionally HRX's resident "q4k-packed-k256-row64" layout (16-byte fields of 64 rows
 // interleaved: field f of block b of row n at ((((n / 64) * blocks + b) * 9 + f) * 64 + n % 64) * 16).
 //
@@ -57,7 +61,18 @@ typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 struct DpParams {
     uint32_t K, N, T, in_nb_t, out_nb_t, w_nb_n;
     uint32_t group_m;  // row tiles per raster group (0: one group, the plain x = row tile order)
+    float    xs;       // 2^xs_log2: the f32 sums times this are the products with the unscaled activation
 };
+
+// The f16 activation copies this file writes (hrx_dp_f32_to_f16, the swiglu f16 output) hold value * 2^-6: the
+// window of a normal f16 moves from [6.1e-5, 6.55e4] to [3.9e-3, 4.19e6]. The same constant as the fork's
+// kCommonF16ActivationScaleLog2 (engine #1962), so the dispatch publishes them with scale_log2 = 6.
+static constexpr float kXs = 0.015625f;
+
+// 2^e as an f32 (e in 0..127), exact.
+static __device__ __forceinline__ float pow2f(uint32_t e) {
+    return __builtin_bit_cast(float, (127u + e) << 23);
+}
 
 static __device__ __forceinline__ float f16_lo(uint32_t bits) {
     return (float) __builtin_bit_cast(half2v, bits)[0];
@@ -780,12 +795,12 @@ static __device__ __forceinline__ void dense_gemm(const _Float16 * __restrict__ 
                 }
                 const size_t o = (size_t) m * p.out_nb_t + n;
                 if constexpr (SWIGLU) {
-                    const float g = frag(i, c, e);
-                    const float v = g / (1.0f + __expf(-g)) * frag(i, NF + c, e);
+                    const float g = frag(i, c, e) * p.xs;
+                    const float v = g / (1.0f + __expf(-g)) * (frag(i, NF + c, e) * p.xs);
                     out[o]        = v;
-                    out16[o]      = (_Float16) __builtin_fminf(__builtin_fmaxf(v, -65504.0f), 65504.0f);
+                    out16[o]      = (_Float16) __builtin_fminf(__builtin_fmaxf(v * kXs, -65504.0f), 65504.0f);
                 } else {
-                    float v = frag(i, c, e);
+                    float v = frag(i, c, e) * p.xs;
                     if (bias != nullptr) {
                         v += bias[n];
                     }
@@ -801,15 +816,16 @@ static __device__ __forceinline__ void dense_gemm(const _Float16 * __restrict__ 
 
 // Arguments: bindings (pointers) first, then the uint32 launch parameters, as HRX packs them.
 #define DP_ARGS uint32_t K, uint32_t N, uint32_t T, uint32_t in_nb_t, uint32_t out_nb_t, uint32_t w_nb_n
+// xs_log2 (last launch parameter): x holds the activation * 2^-xs_log2 (0 or 6)
 
 // out = W x (+ bias[n]) (+ residual laid out like out); bias / residual are bound in every dispatch and
-// read only when has_bias / has_residual.
+// read only when has_bias / has_residual. x is the activation * 2^-xs_log2.
 #define DP_MM_RF(NAME, FMT, MT, NW, NF, SB, RF)                                                                  \
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                    \
     HRX_SYM(NAME)(const _Float16 * __restrict__ x, const uint8_t * __restrict__ w, const float * bias,                \
          const float * residual, float * out, DP_ARGS, uint32_t has_bias, uint32_t has_residual,            \
-         uint32_t group_m) {                                                                                 \
-        const DpParams p = { K, N, T, in_nb_t, out_nb_t, w_nb_n, group_m };                                  \
+         uint32_t group_m, uint32_t xs_log2) {                                                               \
+        const DpParams p = { K, N, T, in_nb_t, out_nb_t, w_nb_n, group_m, pow2f(xs_log2) };                  \
         dense_gemm<FMT, MT, NW, NF, false, SB, RF>(x, w, nullptr, has_bias ? bias : nullptr,                     \
                                                has_residual ? residual : nullptr, out, nullptr, p);         \
     }
@@ -836,8 +852,8 @@ static constexpr int dp_rf_m128_sb(int fmt) {
     extern "C" __global__ void __launch_bounds__(32 * NW)                                                    \
     HRX_SYM(NAME)(const _Float16 * __restrict__ x, const uint8_t * __restrict__ w_gate,                               \
          const uint8_t * __restrict__ w_up, float * __restrict__ out, _Float16 * __restrict__ out16, DP_ARGS, \
-         uint32_t group_m) {                                                                                 \
-        const DpParams p = { K, N, T, in_nb_t, out_nb_t, w_nb_n, group_m };                                  \
+         uint32_t group_m, uint32_t xs_log2) {                                                               \
+        const DpParams p = { K, N, T, in_nb_t, out_nb_t, w_nb_n, group_m, pow2f(xs_log2) };                  \
         dense_gemm<FMT, MT, NW, NF, true, SB>(x, w_gate, w_up, nullptr, nullptr, out, out16, p);                 \
     }
 
@@ -891,17 +907,19 @@ DP_INST_M128_SB(q4_k_r64, DP_Q4_K_R64)
 DP_INST_M128_SB(q5_k, DP_Q5_K)
 DP_INST_M128_SB(q6_k, DP_Q6_K)
 
-// x (f32, n elements) -> f16, for the matmuls' shared f16 activation copy. Four elements per thread; any n.
+// x (f32, n elements) -> f16 x * 2^-6 (kXs), for the matmuls' shared f16 activation copy (published with
+// scale_log2 = 6). Four elements per thread; any n.
 extern "C" __global__ void __launch_bounds__(256) HRX_SYM(hrx_dp_f32_to_f16)(const float * __restrict__ x, _Float16 * __restrict__ y,
                                                                     uint32_t n) {
     const uint32_t i = (blockIdx.x * 256 + threadIdx.x) * 4;
     if (i + 4 <= n) {
         const float4 v = *(const float4 *) (x + i);
-        const half2v a = { (_Float16) v.x, (_Float16) v.y }, b = { (_Float16) v.z, (_Float16) v.w };
+        const half2v a = { (_Float16) (v.x * kXs), (_Float16) (v.y * kXs) },
+                     b = { (_Float16) (v.z * kXs), (_Float16) (v.w * kXs) };
         *(uint2 *) (y + i) = make_uint2(__builtin_bit_cast(uint32_t, a), __builtin_bit_cast(uint32_t, b));
     } else {
         for (uint32_t k = i; k < n; ++k) {
-            y[k] = (_Float16) x[k];
+            y[k] = (_Float16) (x[k] * kXs);
         }
     }
 }

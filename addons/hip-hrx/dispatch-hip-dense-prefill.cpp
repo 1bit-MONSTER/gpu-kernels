@@ -13,6 +13,13 @@
 // Both read x as the shared f16 copy of the input (an existing F16 alternate, or one hrx_dp_f32_to_f16
 // dispatch published as the alternate for the other matmuls of the same input).
 //
+// f16 range (engine #2293): every f16 activation copy these matchers write -- the hrx_dp_f32_to_f16 copy and the
+// swiglu f16 output -- holds value * 2^-6 and is published with scale_log2 = kF16ActivationScaleLog2 (the fork's
+// kCommonF16ActivationScaleLog2, engine #1962), so a reader that does not ask for that scale never binds it. An F16
+// alternate is looked up at 2^-6 first, then unscaled (another producer's copy, read as it is); the kernel gets
+// the bound copy's scale as xs_log2 and multiplies its f32 sums by 2^xs_log2 before bias, residual and SwiGLU.
+// Without it an activation above 65504 became inf in the narrowing and the result NaN.
+//
 // Which batches they take (GGML_HRX_HIP_DENSE_PREFILL), at least kMinTokens tokens:
 //   unset (auto)  every batch, except where a Loom f16 prefill kernel is faster: 256-aligned batches of
 //                 256..2048 tokens of Q4_K (mm, and gate/up pairs) and Q6_K (mm) weights. Measured, performance
@@ -56,6 +63,9 @@ namespace ggml::hrx {
 namespace {
 
 constexpr const char * kCodeObject = "hrx_dense_prefill";
+
+// Scale of the f16 activation copies written here (kXs in kernels/hrx_dense_prefill.hip): value * 2^-6.
+constexpr int kF16ActivationScaleLog2 = 6;
 
 // Smaller batches stay on the decode / few-token paths.
 constexpr int64_t kMinTokens = 32;
@@ -386,6 +396,7 @@ void register_kernels() {
             params.push_back("has_bias");
             params.push_back("has_residual");
             params.push_back("group_m");
+            params.push_back("xs_log2");
             register_checked_hip_kernel({ intern(symbol(false, type, t)),
                                   kCodeObject,
                                   { { "input", ResourceAccess::Read },
@@ -400,6 +411,7 @@ void register_kernels() {
         for (const Tile & t : swiglu_tiles) {
             std::vector<const char *> params = shape_parameter_names();
             params.push_back("group_m");
+            params.push_back("xs_log2");
             register_checked_hip_kernel({ intern(symbol(true, type, t)),
                                   kCodeObject,
                                   { { "input", ResourceAccess::Read },
@@ -417,14 +429,18 @@ void register_kernels() {
 // The f16 copy of x shared by the matmuls that read it: an existing F16 alternate of the input (published
 // by another matcher, e.g. the Loom prefill ones), or one hrx_dp_f32_to_f16 dispatch published as that
 // alternate. (The Loom ggml_copy_f32_f16 behind common_prepare_f16_input fails to JIT when T * K is not a
-// multiple of 1024: SUBRANGE/010 on Qwen3-4B, K = 2560, T = 507.)
+// multiple of 1024: SUBRANGE/010 on Qwen3-4B, K = 2560, T = 507.) scale_log2 returns the bound copy's scale:
+// the alternate's own, or kF16ActivationScaleLog2 for the copy made here.
 bool prepare_f16_input(const DispatchMatchContext & context, const Value & input, int64_t K, int64_t T,
-                       DispatchMatch & match, DispatchBinding & binding) {
+                       DispatchMatch & match, DispatchBinding & binding, int & scale_log2) {
     const size_t bytes = static_cast<size_t>(T * K) * sizeof(ggml_fp16_t);
-    if (const CommandPlanAlternateValue * alternate =
-            find_alternate_value(context.graph, context.plan, input.id, GGML_TYPE_F16, bytes)) {
-        binding = { alternate->alternate_value, 0, bytes };
-        return true;
+    for (const int candidate : { kF16ActivationScaleLog2, 0 }) {
+        if (const CommandPlanAlternateValue * alternate =
+                find_alternate_value(context.graph, context.plan, input.id, GGML_TYPE_F16, bytes, candidate)) {
+            binding    = { alternate->alternate_value, 0, bytes };
+            scale_log2 = candidate;
+            return true;
+        }
     }
     if (!fits_u32_n(T * K)) {
         return false;
@@ -439,11 +455,13 @@ bool prepare_f16_input(const DispatchMatchContext & context, const Value & input
     convert.bindings.push_back({ activation, 0, bytes });
     match.dispatches.push_back(std::move(convert));
     Status status;
-    if (!match.metadata.append_alternate_value({ input.id, activation, GGML_TYPE_F16, bytes, name }, status)) {
+    if (!match.metadata.append_alternate_value(
+            { input.id, activation, GGML_TYPE_F16, bytes, name, kF16ActivationScaleLog2 }, status)) {
         match.status.append(status);
         return false;
     }
-    binding = { activation, 0, bytes };
+    binding    = { activation, 0, bytes };
+    scale_log2 = kF16ActivationScaleLog2;
     return true;
 }
 
@@ -571,7 +589,8 @@ bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
     const DenseMatMul & up   = root_is_gate ? other : root;
 
     DispatchBinding activation;
-    if (!prepare_f16_input(context, *root.input, root.K, root.T, match, activation)) {
+    int             xs_log2 = 0;
+    if (!prepare_f16_input(context, *root.input, root.K, root.T, match, activation, xs_log2)) {
         return false;
     }
     const Tile tile = swiglu_tile(root.weight->type, root.T);
@@ -581,6 +600,7 @@ bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
         return false;
     }
     dispatch.kernel.integer_parameters.emplace("group_m", group_m(tile, root.K, root.T));
+    dispatch.kernel.integer_parameters.emplace("xs_log2", xs_log2);
     dispatch.bindings.push_back(activation);
     dispatch.bindings.push_back({ gate.weight->id, 0, gate.weight->byte_count });
     dispatch.bindings.push_back({ up.weight->id, 0, up.weight->byte_count });
@@ -591,8 +611,9 @@ bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
     match.transients.push_back({ f16_output, f16_name, f16_bytes, 256 });
     dispatch.bindings.push_back({ f16_output, 0, f16_bytes });
     Status status;
-    if (!match.metadata.append_alternate_value({ output->id, f16_output, GGML_TYPE_F16, f16_bytes, f16_name },
-                                               status)) {
+    // the kernel stores the f16 copy at 2^-6 (kXs)
+    if (!match.metadata.append_alternate_value(
+            { output->id, f16_output, GGML_TYPE_F16, f16_bytes, f16_name, kF16ActivationScaleLog2 }, status)) {
         match.status.append(status);
         return false;
     }
@@ -674,7 +695,8 @@ bool match_mm(const DispatchMatchContext & context, DispatchMatch & match) {
         return false;
     }
     DispatchBinding activation;
-    if (!prepare_f16_input(context, *m.input, m.K, m.T, match, activation)) {
+    int             xs_log2 = 0;
+    if (!prepare_f16_input(context, *m.input, m.K, m.T, match, activation, xs_log2)) {
         return false;
     }
     const Tile tile = mm_tile(m.weight->type, m.K, m.N, m.T);
@@ -686,6 +708,7 @@ bool match_mm(const DispatchMatchContext & context, DispatchMatch & match) {
     dispatch.kernel.integer_parameters.emplace("has_bias", bias != nullptr ? 1 : 0);
     dispatch.kernel.integer_parameters.emplace("has_residual", residual != nullptr ? 1 : 0);
     dispatch.kernel.integer_parameters.emplace("group_m", group_m(tile, m.K, m.T));
+    dispatch.kernel.integer_parameters.emplace("xs_log2", xs_log2);
     dispatch.bindings.push_back(activation);
     dispatch.bindings.push_back({ m.weight->id, 0, m.weight->byte_count });
     // an unused bias / residual slot binds the weight (read-only; the kernel does not read it)

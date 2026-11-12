@@ -19,6 +19,13 @@
 // are (two 34-byte blocks d, qs[32] per 256 values, the same code bytes); both decode as Q2_0 does, value code - 1.
 // Activation: T rows of block_q8_1_x4 (per 128 values: halves d0 s0 d1 s1 d2 s2 d3 s3, then 128 int8),
 // the layout ggml-hrx's quantize_q8_1_x4 / rmsnorm_binary_q8_1_x4 write; row t starts at t * K/128 * 144.
+// The Q4_K/Q5_K min term reads s = d * sum(q), which the producer narrows to f16: a 32-value block whose sum
+// passes 65504 (activations of ~2.9e3 and up) stores inf, and the result was NaN (engine #2293, MUL_MAT
+// magnitude=91000 at 8 tokens). The token loop (kq_tokens) uses s as before and only notes a non-finite one; a wave
+// that met one stores nothing and runs the loop again with every s formed from the int8 values (d * sum(q): an
+// integer sum, then d in f32). The 9..16-token WMMA swiglu bodies switch the same way per 32-value block, over the
+// wave (a uniform branch; the WMMA needs every lane). A finite activation range therefore computes exactly what it
+// did, at the cost of one class test per s.
 //
 // Each weight block is read and unpacked to int8 code words once per lane and then dotted (v_dot4) with
 // every token's activation: the weight stream, which bounds decode, is read once for all T tokens. The
@@ -562,7 +569,33 @@ __device__ __forceinline__ Act load_act_t16(__amdgpu_buffer_rsrc_t rsrc, uint32_
     return a;
 }
 
-template <int F> __device__ __forceinline__ float lane_dot(const Lane & l, const Act & a) {
+// Sum of the 16 int8 activation values of one segment (exact; |sum| <= 2032).
+__device__ __forceinline__ int act_sum16(const uint32_t (&a)[4]) {
+    int s = 0;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        s = __builtin_amdgcn_sudot4(true, (int) a[w], false, 0x01010101, s, false);
+    }
+    return s;
+}
+
+// The min-term s of the two segments' q8_1 blocks. EXACT = false: the f16 s, and bad is set where one is not
+// finite. EXACT = true: the s of a 32-value block formed from this segment's 16 int8 values, 2 * d * sum(q); the
+// lane pair sharing the block covers its two halves, so the pair's halved min terms add to d * sum(q) of the block.
+template <bool EXACT>
+__device__ __forceinline__ void min_s(const Act & a, const uint32_t (&alo)[4], const uint32_t (&ahi)[4], float & s_lo,
+                                      float & s_hi, bool & bad) {
+    if constexpr (EXACT) {
+        s_lo = 2.0f * half_lo(a.ds_lo) * (float) act_sum16(alo);
+        s_hi = 2.0f * half_lo(a.ds_hi) * (float) act_sum16(ahi);
+    } else {
+        s_lo = half_hi(a.ds_lo);
+        s_hi = half_hi(a.ds_hi);
+        bad  = bad || !__builtin_isfinite(s_lo) || !__builtin_isfinite(s_hi);
+    }
+}
+
+template <int F, bool EXACT = false> __device__ __forceinline__ float lane_dot(const Lane & l, const Act & a, bool & bad) {
     const uint32_t alo[4] = { a.lo.x, a.lo.y, a.lo.z, a.lo.w };
     const uint32_t ahi[4] = { a.hi.x, a.hi.y, a.hi.z, a.hi.w };
     if constexpr (F == kT2 || F == kPQ2) {
@@ -585,9 +618,16 @@ template <int F> __device__ __forceinline__ float lane_dot(const Lane & l, const
     float v = l.slo * half_lo(a.ds_lo) * (float) i_lo + l.shi * half_lo(a.ds_hi) * (float) i_hi;
     if constexpr (!is_signed<F>()) {
         // each lane holds half of a 32-value sub-block: half of its min term (s = d * sum(q) of the block)
-        v -= 0.5f * (l.mlo * half_hi(a.ds_lo) + l.mhi * half_hi(a.ds_hi));
+        float s_lo, s_hi;
+        min_s<EXACT>(a, alo, ahi, s_lo, s_hi, bad);
+        v -= 0.5f * (l.mlo * s_lo + l.mhi * s_hi);
     }
     return v;
+}
+
+template <int F> __device__ __forceinline__ float lane_dot(const Lane & l, const Act & a) {
+    bool bad = false;
+    return lane_dot<F>(l, a, bad);
 }
 
 // 9..16-token copy of lane_dot: accumulates into acc as one fma chain. lane_t16 has already folded -0.5 into
@@ -605,7 +645,8 @@ template <int F> __device__ __forceinline__ Lane lane_t16(Lane l) {
     return l;
 }
 
-template <int F> __device__ __forceinline__ float lane_dot_t16(const Lane & l, const Act & a, float acc) {
+template <int F, bool EXACT>
+__device__ __forceinline__ float lane_dot_t16(const Lane & l, const Act & a, float acc, bool & bad) {
     const uint32_t alo[4] = { a.lo.x, a.lo.y, a.lo.z, a.lo.w };
     const uint32_t ahi[4] = { a.hi.x, a.hi.y, a.hi.z, a.hi.w };
     if constexpr (t16_one_scale<F>()) {
@@ -629,8 +670,10 @@ template <int F> __device__ __forceinline__ float lane_dot_t16(const Lane & l, c
         acc = __builtin_fmaf(l.slo * half_lo(a.ds_lo), (float) i_lo, acc);
         acc = __builtin_fmaf(l.shi * half_lo(a.ds_hi), (float) i_hi, acc);
         if constexpr (!is_signed<F>()) {
-            acc = __builtin_fmaf(l.mlo, half_hi(a.ds_lo), acc);
-            acc = __builtin_fmaf(l.mhi, half_hi(a.ds_hi), acc);
+            float s_lo, s_hi;
+            min_s<EXACT>(a, alo, ahi, s_lo, s_hi, bad);
+            acc = __builtin_fmaf(l.mlo, s_lo, acc);
+            acc = __builtin_fmaf(l.mhi, s_hi, acc);
         }
         return acc;
     }
@@ -1028,8 +1071,10 @@ __device__ __forceinline__ void kq_tern1(const uint8_t * __restrict__ act, const
 // RPW rows of format F per wave (and, for swiglu, RPW rows of format UF of the up weight), WAVES waves
 // per workgroup, U blocks per lane per loop step, up to TM tokens. G = 1: plain projection; G = 2: gate/up +
 // SwiGLU. Each token has its own accumulator and the same operation order whatever TM is.
-template <int F, int UF, int G, int RPW, int WAVES, int U, uint32_t TM>
-__device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w0,
+// One pass of the token loop. EXACT = false: the min terms from the f16 s; a wave that meets a non-finite one
+// returns true before it stores anything. EXACT = true: the min terms from the int8 values (see top).
+template <int F, int UF, int G, int RPW, int WAVES, int U, uint32_t TM, bool EXACT>
+__device__ __forceinline__ bool kq_tokens_pass(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w0,
                                           const uint8_t * __restrict__ w1, const float * __restrict__ addend,
                                           float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T,
                                           uint32_t has_add) {
@@ -1045,7 +1090,7 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
         } else {
             kq_tern<F, UF, G, RPW, 8u>(act, w0, w1, addend, out, K, N, T < 8u ? T : 8u, has_add, row0);
         }
-        return;
+        return false;
     }
     const uint32_t lane       = threadIdx.x & 31u;
     const uint32_t wave       = threadIdx.x >> 5;
@@ -1064,6 +1109,7 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
     float acc0[RPW][TM] = {};
     float acc1[RPW][TM] = {};
 
+    bool bad = false;  // a non-finite f16 s met (EXACT = false)
     for (uint32_t b0 = lane >> 3; b0 < nb; b0 += 4u * U) {
         Raw  raw0[U][RPW], raw1[U][RPW];
         bool valid[U];
@@ -1108,7 +1154,7 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
                     const Act       a0  = load_act(grp + (vlo0 >> 7) * 144u, vlo0 & 127u, vhi0 & 127u);
 #pragma unroll
                     for (int r = 0; r < RPW; ++r) {
-                        acc0[r][t] += lane_dot<F>(l0[k][r], a0);
+                        acc0[r][t] += lane_dot<F, EXACT>(l0[k][r], a0, bad);
                     }
                     if constexpr (G == 2) {
                         Act a1 = a0;
@@ -1117,7 +1163,7 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
                         }
 #pragma unroll
                         for (int r = 0; r < RPW; ++r) {
-                            acc1[r][t] += lane_dot<UF>(l1[k][r], a1);
+                            acc1[r][t] += lane_dot<UF, EXACT>(l1[k][r], a1, bad);
                         }
                     }
                 }
@@ -1175,18 +1221,23 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
                     for (uint32_t j = 0; j < TG; ++j) {
 #pragma unroll
                         for (int r = 0; r < RPW; ++r) {
-                            acc0[r][t0 + j] = lane_dot_t16<F>(m0[k][r], a0[j], acc0[r][t0 + j]);
+                            acc0[r][t0 + j] = lane_dot_t16<F, EXACT>(m0[k][r], a0[j], acc0[r][t0 + j], bad);
                         }
                         if constexpr (G == 2) {
                             const Act & b = seg_class<F>() != seg_class<UF>() ? a1[j] : a0[j];
 #pragma unroll
                             for (int r = 0; r < RPW; ++r) {
-                                acc1[r][t0 + j] = lane_dot_t16<UF>(m1[k][r], b, acc1[r][t0 + j]);
+                                acc1[r][t0 + j] = lane_dot_t16<UF, EXACT>(m1[k][r], b, acc1[r][t0 + j], bad);
                             }
                         }
                     }
                 }
             }
+        }
+    }
+    if constexpr (!EXACT && (!is_signed<F>() || !is_signed<UF>())) {
+        if (__builtin_amdgcn_ballot_w32(bad) != 0u) {
+            return true;  // nothing stored: the caller runs the EXACT pass
         }
     }
 
@@ -1226,7 +1277,7 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
                 }
             }
         }
-        return;
+        return false;
     }
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
@@ -1249,6 +1300,21 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
             } else if (lane == 0) {
                 out[idx] = has_add ? v + addend[idx] : v;
             }
+        }
+    }
+    return false;
+}
+
+// The token loop: the f16-s pass, and in a wave that met a non-finite s the int8-sum pass (waves are independent
+// here: no LDS, no barrier).
+template <int F, int UF, int G, int RPW, int WAVES, int U, uint32_t TM>
+__device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w0,
+                                          const uint8_t * __restrict__ w1, const float * __restrict__ addend,
+                                          float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T,
+                                          uint32_t has_add) {
+    if (kq_tokens_pass<F, UF, G, RPW, WAVES, U, TM, false>(act, w0, w1, addend, out, K, N, T, has_add)) {
+        if constexpr (!is_signed<F>() || !is_signed<UF>()) {
+            kq_tokens_pass<F, UF, G, RPW, WAVES, U, TM, true>(act, w0, w1, addend, out, K, N, T, has_add);
         }
     }
 }
@@ -1554,6 +1620,14 @@ template <int F> __device__ __forceinline__ kqt_v8i wmma_sb(const uint4 (&a)[2],
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, as_v4i(a[1]), is_signed<F>(), as_v4i(b[1]), d, false);
 }
 
+// D[i] = sum of the 32 int8 values of A row (token) 2i + h, from a B operand of all ones (exact in i32).
+__device__ __forceinline__ kqt_v8i wmma_row_sums(const uint4 (&a)[2]) {
+    const uint4 ones = make_uint4(0x01010101u, 0x01010101u, 0x01010101u, 0x01010101u);
+    const kqt_v8i z  = {};
+    kqt_v8i       d  = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, as_v4i(a[0]), false, as_v4i(ones), z, false);
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, as_v4i(a[1]), false, as_v4i(ones), d, false);
+}
+
 template <int F> __device__ __forceinline__ void wmma_scale(float (&acc)[8], const kqt_v8i & D, float ws, float wm,
                                                             const float (&ad)[8], const float (&as)[8]) {
 #pragma unroll
@@ -1678,11 +1752,24 @@ __device__ __forceinline__ void kq16_swiglu_wmma_x(const uint8_t * __restrict__ 
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             float ad[8], as[8];
+            bool  bad = false;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const uint32_t v = q == 0 ? ds[i].x : q == 1 ? ds[i].y : q == 2 ? ds[i].z : ds[i].w;
                 ad[i]            = half_lo(v);
                 as[i]            = half_hi(v);
+                bad              = bad || !__builtin_isfinite(as[i]);
+            }
+            if constexpr (!is_signed<GF>() || !is_signed<UF>()) {
+                // a non-finite f16 s anywhere in the wave (see top): every s of this sub-block from the int8 values
+                // (wave-uniform branch, the WMMA needs every lane)
+                if (__builtin_amdgcn_ballot_w32(bad) != 0u) {
+                    const kqt_v8i qs = wmma_row_sums(a[q]);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        as[i] = ad[i] * (float) qs[i];
+                    }
+                }
             }
             const kqt_v8i Dg = wmma_sb<GF>(a[q], wg.b[q]);
             const kqt_v8i Du = wmma_sb<UF>(a[q], wu.b[q]);
@@ -1762,11 +1849,24 @@ __device__ __forceinline__ void kq16_swiglu_wmma(const uint8_t * __restrict__ ac
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             float ad[8], as[8];
+            bool  bad = false;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const uint32_t v = q == 0 ? ds[i].x : q == 1 ? ds[i].y : q == 2 ? ds[i].z : ds[i].w;
                 ad[i]            = half_lo(v);
                 as[i]            = half_hi(v);
+                bad              = bad || !__builtin_isfinite(as[i]);
+            }
+            if constexpr (!is_signed<GF>() || !is_signed<UF>()) {
+                // a non-finite f16 s anywhere in the wave (see top): every s of this sub-block from the int8 values
+                // (wave-uniform branch, the WMMA needs every lane)
+                if (__builtin_amdgcn_ballot_w32(bad) != 0u) {
+                    const kqt_v8i qs = wmma_row_sums(a[q]);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        as[i] = ad[i] * (float) qs[i];
+                    }
+                }
             }
             const kqt_v8i Dg = wmma_sb<GF>(a[q], wg.b[q]);
             const kqt_v8i Du = wmma_sb<UF>(a[q], wu.b[q]);

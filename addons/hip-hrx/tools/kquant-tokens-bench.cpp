@@ -17,6 +17,8 @@
 // given for T <= 8. KQT_DUMP=path writes the layer-0 output (f32 [T][N]) there, for bit-for-bit comparisons
 // between builds and between the 8- and 16-token kernels. KQT_CODE_OBJECT=x.hsaco loads a hand-built code object
 // instead of the embedded one; its symbols must name their geometry (_r<RPW>w<WAVES>u<U>) or KQT_GEOMETRY must.
+// KQT_ACT_SCALE=s multiplies every activation by s: at s = 1e4 most q8_1 block sums pass the f16 range, where the
+// kernels form the min term from the int8 values instead of the inf s (engine #2293); the reference does the same.
 // Ternary rows: PQ2_0 tensors go up as they are (kqt_*_pq2); Q4_0 tensors are taken as exact ternary and go up as
 // ggml-hrx's format-90 copy (kqt_*_t2), packed here the way the upload packs them; the reference stays the GGUF
 // Q4_0 rows.
@@ -360,6 +362,8 @@ int main(int argc, char ** argv) {
 
     std::mt19937                    rng(1);
     std::normal_distribution<float> nd(0.0f, 1.0f);
+    const char *                    act_scale_env = std::getenv("KQT_ACT_SCALE");
+    const float act_scale = act_scale_env != nullptr ? std::strtof(act_scale_env, nullptr) : 1.0f;
     std::vector<std::vector<float>>  x(T), xq(T);
     std::vector<std::vector<double>> sd(T);
     std::vector<uint8_t>             act;
@@ -370,6 +374,9 @@ int main(int argc, char ** argv) {
         }
         for (int i = 0; i < 8; ++i) {
             x[t][rng() % K] *= 12.0f;
+        }
+        for (auto & v : x[t]) {
+            v *= act_scale;
         }
         if (f16act) {
             // the kernel reads the f32 values; the reference takes them rounded to f16 (RNE)
@@ -384,6 +391,29 @@ int main(int argc, char ** argv) {
         }
         std::vector<uint8_t> q = quantize_q8_1_x4(x[t].data(), K, xq[t], sd[t]);
         act.insert(act.end(), q.begin(), q.end());
+    }
+    // Where an f16 s is not finite the kernels take every min term from the int8 values instead, i.e. no s
+    // correction: the token loop for the whole output (each wave reads every block of every token, and runs again
+    // when it met one), the 9..16-token WMMA swiglu (RPW * WAVES == 16) for that 32-value block of every token.
+    if (!f16act) {
+        const bool        wmma16 = !mm && t16 && rows_wg == 16;
+        std::vector<bool> exact(K / 32, false);
+        bool              any = false;
+        for (uint32_t t = 0; t < T; ++t) {
+            for (int64_t b = 0; b < K / 32; ++b) {
+                if (!std::isfinite(sd[t][b])) {
+                    exact[b] = true;
+                    any      = true;
+                }
+            }
+        }
+        for (uint32_t t = 0; t < T; ++t) {
+            for (int64_t b = 0; b < K / 32; ++b) {
+                if (wmma16 ? exact[b] : any) {
+                    sd[t][b] = 0.0;
+                }
+            }
+        }
     }
     std::vector<float> addend((size_t) T * N);
     for (auto & v : addend) {
