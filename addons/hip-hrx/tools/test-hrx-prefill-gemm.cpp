@@ -21,7 +21,7 @@
 // REF_CACHE=<dir>: keep the CPU reference in <dir> (keyed by file, tensor, mode, shape, seed, skew) and
 // reuse it. GPU_LOCK=<file>: flock it after the CPU reference and hold it for every GPU step (shared box).
 // TCTL_MAX=<C>: refuse the GPU part (exit 4) when k10temp Tctl is at or above it. REF_ONLY=1: stop after the
-// (cached) reference, before touching the GPU.
+// (cached) reference, before touching the GPU. DUMP=<file>: write the raw f32 output (bitwise compare of two tiles).
 //
 // Not part of the CMake build. Build from the source tree root:
 //   amdclang++ -O2 -std=c++17 <gpu-kernels>/addons/hip-hrx/tools/test-hrx-prefill-gemm.cpp -I ggml/include -I <hrx-system>/libhrx/include
@@ -77,6 +77,8 @@ static const char * fmt_name(ggml_type t) {
         case GGML_TYPE_IQ2_S: return "iq2_s";
         case GGML_TYPE_IQ3_S: return "iq3_s";
         case GGML_TYPE_IQ4_NL: return "iq4_nl";
+        case GGML_TYPE_IQ4_XS: return "iq4_xs";
+        case GGML_TYPE_Q5_0: return "q5_0";
         default: return nullptr;
     }
 }
@@ -344,6 +346,12 @@ int main(int argc, char ** argv) {
     CHECK(hrx_stream_synchronize(st));
     std::vector<float> out(out_elems);
     CHECK(hrx_synchronous_d2h(dev, bo, 0, out.data(), out_elems * 4));
+    if (const char * dp = getenv("DUMP")) {  // raw f32 output, for a bitwise compare of two kernels
+        if (FILE * f = fopen(dp, "wb")) {
+            fwrite(out.data(), 4, out_elems, f);
+            fclose(f);
+        }
+    }
 
     // compare per output row against the row's largest reference magnitude
     double max_err16 = 0, max_err32 = 0;

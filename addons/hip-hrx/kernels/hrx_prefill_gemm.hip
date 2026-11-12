@@ -48,6 +48,8 @@ typedef float    float8 __attribute__((ext_vector_type(8)));
 #define HRX_FMT_NVFP4  8  // Qwen3.8-27B-QUASAR-NVFP4 linears (e4m3 group scales)
 #define HRX_FMT_Q2_0   9  // 18-byte 64-value blocks, f16 d, 2-bit codes (value code - 1)
 #define HRX_FMT_IQ2_S 10  // Qwen3.8-Flash-Next UD-IQ3_XXS routed ffn_gate / ffn_up
+#define HRX_FMT_IQ4_XS 11  // Qwen3.8-Flash-Next UD-IQ4_XS routed ffn_gate / ffn_up (17 of 48 blocks)
+#define HRX_FMT_Q5_0   12  // Qwen3.8-Flash-Next UD-IQ4_XS routed ffn_down (33 of 48 blocks)
 
 // formats with a per-block min term (Q4_K/Q5_K: - dmin * m, Q5_1: + m), applied through activation block sums
 #define HRX_FMT_HAS_MIN(F) ((F) == HRX_FMT_Q4_K || (F) == HRX_FMT_Q5_1 || (F) == HRX_FMT_Q5_K)
@@ -184,6 +186,8 @@ template <> struct WeightRaw<HRX_FMT_IQ3_S>  { uint32_t q0, q1, signs, dbits, qh
 template <> struct WeightRaw<HRX_FMT_NVFP4> : Nvfp4Raw {};  // nvfp4_decode.h
 template <> struct WeightRaw<HRX_FMT_Q2_0>  { uint32_t dbits, q0, q1; };
 template <> struct WeightRaw<HRX_FMT_IQ2_S> { uint32_t dbits, qs, signs, qh, sc; };
+template <> struct WeightRaw<HRX_FMT_IQ4_XS> { uint32_t hd, sl; uint4 q; };
+template <> struct WeightRaw<HRX_FMT_Q5_0>   { uint32_t d[6]; uint32_t o; };
 
 // IQ3_S grid (512 entries of four odd magnitudes 1..15, one per byte). These values are part of the GGUF
 // IQ3_S format definition and are taken from ggml's ggml-common.h (iq3s_grid).
@@ -649,6 +653,18 @@ static __device__ __forceinline__ WeightRaw<FMT> fetch_weight_block(const uint8_
         r.signs = *(const u32_u *) (sb + 34 + 4 * j);
         r.qh    = sb[66 + j];
         r.sc    = sb[74 + j];
+    } else if constexpr (FMT == HRX_FMT_Q5_0) {
+        // 22-byte blocks (f16 d, u32 qh, qs[16]), 2-byte aligned: o is 0 or 2, and 6 dwords cover [o, o + 22)
+        // without reading past the dword holding the block's last byte
+        r.o = ld_dwords(row + (size_t) kb * 22, r.d);
+    } else if constexpr (FMT == HRX_FMT_IQ4_XS) {
+        // 136-byte super blocks, 8-byte aligned when the row is: d | scales_h | scales_l[4] | qs[128];
+        // 32-wide block j = kb & 7 reads qs[16j .. 16j + 16) (low nibbles elements 0..15, high 16..31)
+        const uint8_t * sb = row + (size_t) (kb >> 3) * 136;
+        const uint32_t  j  = kb & 7;
+        r.hd = *(const u32_u *) sb;
+        r.sl = *(const u32_u *) (sb + 4);
+        r.q  = *(const uint4_u *) (sb + 8 + 16 * j);
     } else if constexpr (FMT == HRX_FMT_NVFP4) {
         // 36-byte super blocks (d[4] e4m3 group scales, qs[32]); the 32-wide unit kb & 1 covers groups
         // 2u and 2u + 1, whose 16 code bytes are qs[16u .. 16u + 16). 36 bytes keep it 4-byte aligned.
@@ -786,6 +802,42 @@ static __device__ __forceinline__ WeightBlock decode_weight_block(const WeightRa
             const uint32_t q = take32(r.d[i], r.d[i + 1], r.o + 2);
             c0[i] = iq4nl_lookup(q & 0x0F0F0F0Fu) ^ 0x80808080u;
             c1[i] = iq4nl_lookup((q >> 4) & 0x0F0F0F0Fu) ^ 0x80808080u;
+        }
+        wb.b0 = codes_to_half16(c0, (_Float16) 128.0f);
+        wb.b1 = codes_to_half16(c1, (_Float16) 128.0f);
+        wb.s0 = sd;
+        wb.s1 = sd;
+    } else if constexpr (FMT == HRX_FMT_Q5_0) {
+        // value = d * (q - 16), q = low nibble | qh bit << 4; elements 0..15 low nibbles (qh bits 0..15),
+        // 16..31 high nibbles (qh bits 16..31); codes stored biased by 16 as exact f16 integers
+        auto high4 = [](uint32_t qh, uint32_t i) {
+            const uint32_t b = (qh >> i) & 0xFu;
+            return ((b & 1u) | ((b & 2u) << 7) | ((b & 4u) << 14) | ((b & 8u) << 21)) << 4;
+        };
+        const float    sd = f16_lo(r.o ? r.d[0] >> 16 : r.d[0]);
+        const uint32_t qh = take32(r.d[0], r.d[1], r.o + 2);
+        uint32_t       c0[4], c1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t q = take32(r.d[1 + i], r.d[2 + i], r.o + 2);
+            c0[i] = (q & 0x0F0F0F0Fu) | high4(qh, 4 * i);
+            c1[i] = ((q >> 4) & 0x0F0F0F0Fu) | high4(qh, 16 + 4 * i);
+        }
+        wb.b0 = codes_to_half16(c0, (_Float16) 16.0f);
+        wb.b1 = codes_to_half16(c1, (_Float16) 16.0f);
+        wb.s0 = sd;
+        wb.s1 = sd;
+    } else if constexpr (FMT == HRX_FMT_IQ4_XS) {
+        // the IQ4_NL code book; block scale d * (ls - 32), ls = 4 low bits from scales_l, 2 high from scales_h
+        const uint32_t j  = kb & 7;
+        const uint32_t ls = ((r.sl >> (4 * j)) & 0xFu) | (((r.hd >> (16 + 2 * j)) & 3u) << 4);
+        const float    sd = f16_lo(r.hd) * (float) ((int) ls - 32);
+        const uint32_t q[4] = { r.q.x, r.q.y, r.q.z, r.q.w };
+        uint32_t       c0[4], c1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            c0[i] = iq4nl_lookup(q[i] & 0x0F0F0F0Fu) ^ 0x80808080u;
+            c1[i] = iq4nl_lookup((q[i] >> 4) & 0x0F0F0F0Fu) ^ 0x80808080u;
         }
         wb.b0 = codes_to_half16(c0, (_Float16) 128.0f);
         wb.b1 = codes_to_half16(c1, (_Float16) 128.0f);
@@ -1224,7 +1276,7 @@ static __device__ __forceinline__ void iq2s_dec_entry(const WeightRaw<HRX_FMT_IQ
     bytes_to_half(iq3s_signed(gv.x, sg & 0xFu) ^ 0x80808080u, (_Float16) 128.0f, o[0], o[1]);
     bytes_to_half(iq3s_signed(gv.y, sg >> 4) ^ 0x80808080u, (_Float16) 128.0f, o[2], o[3]);
 }
-template <int MT, int KCT, bool SWIGLU>
+template <int MT, int KCT, bool SWIGLU, int NW = 4>
 static __device__ __forceinline__ void iq2s_mmid_tile(const float * __restrict__ x, const int32_t * __restrict__ table,
                                                       const uint8_t * const (&wrow)[2], const uint32_t (&wn)[2],
                                                       float * __restrict__ out, const PrefillGemmParams & p, uint32_t g,
@@ -1233,7 +1285,7 @@ static __device__ __forceinline__ void iq2s_mmid_tile(const float * __restrict__
     constexpr int      MF      = MT / 16;
     constexpr int      LD      = KCT + KC_PAD;
     constexpr int      NBK     = KCT / 32;
-    constexpr uint32_t THREADS = 128;
+    constexpr uint32_t THREADS = 32 * NW;
     static_assert(KCT % 256 == 0, "IQ2_S: whole super blocks per K chunk");
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31;
@@ -1380,7 +1432,7 @@ static __device__ __forceinline__ void iq2s_mmid_tile(const float * __restrict__
     }
 }
 
-template <bool SWIGLU>
+template <bool SWIGLU, int NW = 4>
 static __device__ __forceinline__ void iq2s_mmid(const float * __restrict__ x, const int32_t * __restrict__ table,
                                                  const uint8_t * __restrict__ w, const uint8_t * __restrict__ w_up,
                                                  float * __restrict__ out, const PrefillGemmParams & p) {
@@ -1395,7 +1447,7 @@ static __device__ __forceinline__ void iq2s_mmid(const float * __restrict__ x, c
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31;
     const uint32_t wave = tid >> 5;
-    const uint32_t n0   = blockIdx.x * (SWIGLU ? 16 * 4 : 32 * 4);
+    const uint32_t n0   = blockIdx.x * (SWIGLU ? 16 * NW : 32 * NW);
     const uint8_t * wg  = w + (size_t) g * p.w_nb_g;
     uint32_t        wn[2];
     const uint8_t * wrow[2];
@@ -1406,19 +1458,19 @@ static __device__ __forceinline__ void iq2s_mmid(const float * __restrict__ x, c
         wrow[j] = (SWIGLU && j == 1 ? w_up + (size_t) g * p.w_nb_g : wg) + (size_t) nn * p.w_nb_n;
     }
     // the first tile's barriers publish the grid
-    for (uint32_t i = tid; i < 1024; i += 128) {
+    for (uint32_t i = tid; i < 1024; i += 32 * NW) {
         pg_iq2s_grid_lds[i] = make_uint2(pg_iq2s_grid[2 * i], pg_iq2s_grid[2 * i + 1]);
     }
     for (uint32_t m0 = 0; m0 < row_count;) {
         const uint32_t rem = row_count - m0;
         if (HRX_IQ2S_SHAPES == 1 || rem <= 16) {
-            iq2s_mmid_tile<16, 1024, SWIGLU>(x, table, wrow, wn, out, p, g, m0, row_count, a_lds, row_in, row_out);
+            iq2s_mmid_tile<16, 1024, SWIGLU, NW>(x, table, wrow, wn, out, p, g, m0, row_count, a_lds, row_in, row_out);
             m0 += 16;
         } else if (HRX_IQ2S_SHAPES == 2 || rem <= 32) {
-            iq2s_mmid_tile<32, 512, SWIGLU>(x, table, wrow, wn, out, p, g, m0, row_count, a_lds, row_in, row_out);
+            iq2s_mmid_tile<32, 512, SWIGLU, NW>(x, table, wrow, wn, out, p, g, m0, row_count, a_lds, row_in, row_out);
             m0 += 32;
         } else {
-            iq2s_mmid_tile<64, 256, SWIGLU>(x, table, wrow, wn, out, p, g, m0, row_count, a_lds, row_in, row_out);
+            iq2s_mmid_tile<64, 256, SWIGLU, NW>(x, table, wrow, wn, out, p, g, m0, row_count, a_lds, row_in, row_out);
             m0 += 64;
         }
     }
@@ -1478,6 +1530,11 @@ HRX_PREFILL_MMID_SWIGLU(hrx_prefill_mmid_swiglu_q5_k_m64_w4, HRX_FMT_Q5_K, 64, 4
 HRX_PREFILL_MMID(hrx_prefill_mmid_iq4_nl_m64_w4, HRX_FMT_IQ4_NL, 64, 4, true)
 HRX_PREFILL_MMID(hrx_prefill_mmid_iq3_s_m64_w4, HRX_FMT_IQ3_S, 64, 4, true)
 HRX_PREFILL_MMID_SWIGLU(hrx_prefill_mmid_swiglu_iq3_s_m64_w4, HRX_FMT_IQ3_S, 64, 4, true)
+HRX_PREFILL_MMID(hrx_prefill_mmid_iq4_xs_m64_w4, HRX_FMT_IQ4_XS, 64, 4, true)
+HRX_PREFILL_MMID(hrx_prefill_mmid_q5_0_m64_w4, HRX_FMT_Q5_0, 64, 4, true)
+HRX_PREFILL_MMID(hrx_prefill_mmid_q5_0_m64_w8, HRX_FMT_Q5_0, 64, 8, true)
+HRX_PREFILL_MMID(hrx_prefill_mmid_iq4_nl_m64_w8, HRX_FMT_IQ4_NL, 64, 8, true)
+HRX_PREFILL_MMID_SWIGLU(hrx_prefill_mmid_swiglu_iq4_xs_m64_w4, HRX_FMT_IQ4_XS, 64, 4, true)
 // IQ2_S: same exports / ABI; the row tile is picked per expert at runtime (iq2s_mmid above)
 extern "C" __global__ void __launch_bounds__(128)
 HRX_SYM(hrx_prefill_mmid_iq2_s_m64_w4)(const float * __restrict__ x, const int32_t * __restrict__ table,
@@ -1491,6 +1548,14 @@ HRX_SYM(hrx_prefill_mmid_swiglu_iq2_s_m64_w4)(const float * __restrict__ x, cons
                                      float * __restrict__ out, HRX_PREFILL_ARGS) {
     const PrefillGemmParams p = HRX_PREFILL_PARAMS;
     iq2s_mmid<true>(x, table, w_gate, w_up, out, p);
+}
+// IQ2_S gate/up at 8 waves (128 gate + 128 up rows per workgroup), same row tiles: the routed fit (engine #572)
+extern "C" __global__ void __launch_bounds__(256)
+HRX_SYM(hrx_prefill_mmid_swiglu_iq2_s_m64_w8)(const float * __restrict__ x, const int32_t * __restrict__ table,
+                                     const uint8_t * __restrict__ w_gate, const uint8_t * __restrict__ w_up,
+                                     float * __restrict__ out, HRX_PREFILL_ARGS) {
+    const PrefillGemmParams p = HRX_PREFILL_PARAMS;
+    iq2s_mmid<true, 8>(x, table, w_gate, w_up, out, p);
 }
 // 128-row tiles: one 16-row weight fragment per wave (16 * waves weight rows), K chunks of 128
 HRX_PREFILL_MMID(hrx_prefill_mmid_mxfp4_m128_w8, HRX_FMT_MXFP4, 128, 8, true, 1, 128)

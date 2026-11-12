@@ -4,11 +4,12 @@
 
 // Matchers for the prompt-batch GEMMs in kernels/hrx_prefill_gemm.hip:
 //
-//   hip.mul_mat_id_prefill          MUL_MAT_ID, Q4_K / Q5_K / Q5_1 / Q6_K / MXFP4 / Q8_0 experts, >= 32 tokens;
+//   hip.mul_mat_id_prefill          MUL_MAT_ID, Q4_K / Q5_K / Q5_0 / Q5_1 / Q6_K / MXFP4 / Q8_0 / IQ4_XS experts,
+//                                   >= 32 tokens;
 //                                   NVFP4 / Q2_0 experts, >= 9 tokens;
 //                                   IQ4_NL / IQ3_S experts, >= 5 tokens
 //   hip.mul_mat_id_swiglu_prefill   MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU swiglu, Q4_K / Q5_K (>= 32 tokens),
-//                                   IQ3_S (>= 5 tokens), IQ2_S (every batch, one token included)
+//                                   IQ4_XS (>= 32 tokens), IQ3_S (>= 5 tokens), IQ2_S (every batch, one token included)
 //   hip.mul_mat_batched_q8_0        MUL_MAT with 3-D Q8_0 weights (MLA k_b / v_b), strided f32 input
 //   hip.mul_mat_q8_0_prefill        MUL_MAT with 2-D Q8_0 / NVFP4 weights (NVFP4 from 9 tokens), plus up to two
 //                                   following ADDs (a [N] bias and / or a residual shaped like the output)
@@ -123,6 +124,15 @@ const PrefillKernel kSwigluIQ3S = { "hrx_prefill_mmid_swiglu_iq3_s_m64_w4", laun
 // IQ2_S (Qwen3.8-Flash-Next UD-IQ3_XXS routed gate / up): GEAK-authored kernels, same tile geometry as IQ3_S
 const PrefillKernel kMmidIQ2S   = { "hrx_prefill_mmid_iq2_s_m64_w4", launch_prefill<128, 0, 128>, false, true };
 const PrefillKernel kSwigluIQ2S = { "hrx_prefill_mmid_swiglu_iq2_s_m64_w4", launch_prefill<64, 0, 128>, true, true };
+const PrefillKernel kSwigluIQ2SW8 = { "hrx_prefill_mmid_swiglu_iq2_s_m64_w8", launch_prefill<128, 0, 256>, true, true };
+// IQ4_XS (Qwen3.8-Flash-Next UD-IQ4_XS routed gate / up, 17 of 48 blocks): the IQ4_NL code book with 6-bit block scales
+const PrefillKernel kMmidIQ4XS   = { "hrx_prefill_mmid_iq4_xs_m64_w4", launch_prefill<128, 0, 128>, false, true };
+const PrefillKernel kSwigluIQ4XS = { "hrx_prefill_mmid_swiglu_iq4_xs_m64_w4", launch_prefill<64, 0, 128>, true, true };
+// Q5_0 (Qwen3.8-Flash-Next UD-IQ4_XS routed down, 33 of 48 blocks)
+const PrefillKernel kMmidQ5_0    = { "hrx_prefill_mmid_q5_0_m64_w4", launch_prefill<128, 0, 128>, false, true };
+// 8-wave widths of the same 64-row tile (256 weight rows per workgroup), for the routed down shape (see mmid_fitted)
+const PrefillKernel kMmidIQ4NLW8 = { "hrx_prefill_mmid_iq4_nl_m64_w8", launch_prefill<256, 0, 256>, false, true };
+const PrefillKernel kMmidQ5_0W8  = { "hrx_prefill_mmid_q5_0_m64_w8", launch_prefill<256, 0, 256>, false, true };
 const PrefillKernel kMmidNvfp4  = { "hrx_prefill_mmid_nvfp4_m128_w8", launch_prefill<128, 0, 256>, false, true };
 const PrefillKernel kMmidQ2_0   = { "hrx_prefill_mmid_q2_0_m64_w4", launch_prefill<128, 0, 128>, false, true };
 const PrefillKernel kBmmQ8_0    = { "hrx_prefill_bmm_q8_0_m64_w4", launch_prefill<128, 64, 128>, false, false };
@@ -154,15 +164,72 @@ const PrefillKernel * mmid_kernel_for(ggml_type type) {
         case GGML_TYPE_IQ4_NL: return &kMmidIQ4NL;
         case GGML_TYPE_IQ3_S: return &kMmidIQ3S;
         case GGML_TYPE_IQ2_S: return &kMmidIQ2S;
+        case GGML_TYPE_IQ4_XS: return &kMmidIQ4XS;
+        case GGML_TYPE_Q5_0: return &kMmidQ5_0;
         case GGML_TYPE_NVFP4: return &kMmidNvfp4;
         case GGML_TYPE_Q2_0: return &kMmidQ2_0;
         default: return nullptr;
     }
 }
 
+// Routed-expert fit for Qwen3.8-Flash-Next (engine #572), both GGUF files: 512 experts, 10 routes per token, so an
+// 80 / 512 / 2048-token prompt batch gives each expert ~1.6 / ~10 / ~40 routed rows. The 64-row tile is LDS-bound at
+// 3 waves per SIMD with 4 waves per workgroup; the same tile at 8 waves (twice the weight rows per workgroup, same
+// LDS) runs 6. Measured with tools/test-hrx-prefill-gemm on the files' own expert tensors (skewed routing, 4 paired
+// A/B rounds, medians, 2026-11-12, performance mode), the 8-wave width is bit-identical (each output column keeps
+// its accumulation order) and:
+//   down 640 -> 2560, IQ4_NL: 1.775 -> 1.595 ms (80 tokens), 3.451 -> 3.153 (512), 5.772 -> 5.271 (2048)
+//   down 640 -> 2560, Q5_0:   1.904 -> 1.701 ms (80),        3.589 -> 3.214 (512), 5.814 -> 5.226 (2048)
+//   gate/up 2560 -> 640 + swiglu, IQ2_S (6 pairs): 3.98 -> 3.90 ms (256 tokens), 4.985 -> 4.900 (512),
+//     9.736 -> 9.080 (2048); uniform routing 4.361 -> 4.171 (512), 9.54 -> 9.08 (2048); slower at 80 tokens
+//     (2.33 -> 2.9-3.2 ms, 2 clean pairs); see iq2s_swiglu_wide
+//   gate/up + swiglu, IQ4_XS: slower at 80 tokens (3.31 -> 4.05 ms), so it keeps 4 waves
+// GGML_HRX_HIP_MMID_TILE_FIT=0 restores the 4-wave tile everywhere.
+bool env_flag(const char * name, bool fallback) {
+    const char * env = std::getenv(name);
+    return env == nullptr || *env == '\0' ? fallback : std::atoi(env) != 0;
+}
+
+bool mmid_tile_fit_enabled() {
+    static const bool value = env_flag("GGML_HRX_HIP_MMID_TILE_FIT", true);
+    return value;
+}
+
+// IQ4_XS gate/up and Q5_0 down (UD-IQ4_XS) ran on the Loom WMMA MUL_MAT_ID before; GGML_HRX_HIP_MMID_IQ4XS_Q5_0=0 sends
+// them back there (the A/B arm, and the way out).
+bool mmid_iq4xs_q5_0_enabled() {
+    static const bool value = env_flag("GGML_HRX_HIP_MMID_IQ4XS_Q5_0", true);
+    return value;
+}
+
+bool mmid_format_enabled(ggml_type type) {
+    return (type != GGML_TYPE_IQ4_XS && type != GGML_TYPE_Q5_0) || mmid_iq4xs_q5_0_enabled();
+}
+
+// the down-projection class the 8-wave width was measured on: a wide output from a short reduction
+const PrefillKernel * mmid_fitted(const PrefillKernel * k, const CommonMulMatIdMatch & m) {
+    if (k == nullptr || !mmid_tile_fit_enabled() || m.output_size < 2048 || m.input_size > 1024) {
+        return k;
+    }
+    if (k == &kMmidIQ4NL) {
+        return &kMmidIQ4NLW8;
+    }
+    if (k == &kMmidQ5_0) {
+        return &kMmidQ5_0W8;
+    }
+    return k;
+}
+
+// IQ2_S gate/up (UD-IQ3_XXS): the 8-wave width measured faster at ~10 and ~40 routed rows per expert (512 / 2048
+// tokens), within the spread at ~5 (256 tokens) and slower at ~1.6 (80 tokens). The switch point, 8 rows per expert
+// on average, is a choice between those measured densities.
+bool iq2s_swiglu_wide(const CommonMulMatIdMatch & m) {
+    return mmid_tile_fit_enabled() && m.token_count * m.route_count >= 8 * m.expert_count;
+}
+
 bool k_supported(ggml_type type, int64_t k) {
     if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ3_S ||
-        type == GGML_TYPE_IQ2_S) {
+        type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ4_XS) {
         return k % 256 == 0;
     }
     if (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q2_0) {
@@ -251,7 +318,10 @@ bool match_mmid_prefill(const DispatchMatchContext & context, DispatchMatch & di
     if (!match.matched()) {
         return false;
     }
-    const PrefillKernel * kernel = mmid_kernel_for(match.weight->type);
+    if (!mmid_format_enabled(match.weight->type)) {
+        return false;
+    }
+    const PrefillKernel * kernel = mmid_fitted(mmid_kernel_for(match.weight->type), match);
     GemmShape             shape;
     if (kernel == nullptr || !mmid_shape(match, shape, "hip.mul_mat_id_prefill")) {
         return false;
@@ -288,7 +358,9 @@ bool match_mmid_swiglu_prefill(const DispatchMatchContext & context, DispatchMat
     }
     const CommonMulMatIdMatch root = common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan);
     if (!root.matched() || (root.weight->type != GGML_TYPE_Q4_K && root.weight->type != GGML_TYPE_Q5_K &&
-                            root.weight->type != GGML_TYPE_IQ3_S && root.weight->type != GGML_TYPE_IQ2_S)) {
+                            root.weight->type != GGML_TYPE_IQ3_S && root.weight->type != GGML_TYPE_IQ2_S &&
+                            root.weight->type != GGML_TYPE_IQ4_XS) ||
+        !mmid_format_enabled(root.weight->type)) {
         return false;
     }
     const auto & consumers = context.graph.index().consumers(context.root_node->output);
@@ -343,7 +415,8 @@ bool match_mmid_swiglu_prefill(const DispatchMatchContext & context, DispatchMat
     dispatch.kernel = make_kernel_specialization(hip_kernel_ref(
         root.weight->type == GGML_TYPE_Q5_K  ? kSwigluQ5K.symbol :
         root.weight->type == GGML_TYPE_IQ3_S ? kSwigluIQ3S.symbol :
-        root.weight->type == GGML_TYPE_IQ2_S ? kSwigluIQ2S.symbol :
+        root.weight->type == GGML_TYPE_IQ2_S ? (iq2s_swiglu_wide(gate) ? kSwigluIQ2SW8.symbol : kSwigluIQ2S.symbol) :
+        root.weight->type == GGML_TYPE_IQ4_XS ? kSwigluIQ4XS.symbol :
                                                kSwigluQ4K.symbol));
     if (!put_shape(dispatch, shape)) {
         return false;
@@ -539,7 +612,8 @@ void register_hip_prefill_gemm_dispatch(DispatchRegistryBuilder & registry) {
     }
     for (const PrefillKernel * k : { &kMmidQ4K, &kMmidQ6K, &kMmidMxfp4, &kMmidQ8_0, &kSwigluQ4K, &kBmmQ8_0, &kMmidQ5_1, &kMmidQ5K,
                                      &kSwigluQ5K, &kMmidIQ4NL, &kMmidIQ3S, &kSwigluIQ3S, &kMmidNvfp4, &kMmidQ2_0,
-                                     &kMmidIQ2S, &kSwigluIQ2S }) {
+                                     &kMmidIQ2S, &kSwigluIQ2S, &kMmidIQ4XS, &kSwigluIQ4XS, &kMmidQ5_0, &kMmidIQ4NLW8,
+                                     &kMmidQ5_0W8, &kSwigluIQ2SW8 }) {
         register_prefill_kernel(*k);
     }
     std::vector<const char *> mm_parameters = launch_parameter_names();
