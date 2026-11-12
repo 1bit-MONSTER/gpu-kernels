@@ -138,6 +138,13 @@ target_link_libraries(ggml-hrx-dflash-select-check PRIVATE ggml ggml-base ggml-c
 target_include_directories(ggml-hrx-dflash-select-check PRIVATE ../../include)
 target_compile_features(ggml-hrx-dflash-select-check PRIVATE cxx_std_17)
 
+# ggml-hrx-qsa-pool-check: the QSA indexer's block mean (hip.qsa_pool_blocks) on an f16 or f32 indexer cache,
+# bit-identical to the CPU backend (engine #679: the default f16 cache used to leave the gather on the CPU).
+add_executable(ggml-hrx-qsa-pool-check "${CMAKE_CURRENT_LIST_DIR}/tools/qsa-pool-check.cpp")
+target_link_libraries(ggml-hrx-qsa-pool-check PRIVATE ggml ggml-base ggml-cpu)
+target_include_directories(ggml-hrx-qsa-pool-check PRIVATE ../../include)
+target_compile_features(ggml-hrx-qsa-pool-check PRIVATE cxx_std_17)
+
 # ssm-scan-bounds-check: host-side assertion of hip.ssm_scan_f32's admission (ssm-scan-bounds.h, the same
 # functions dispatch-hip-ssm-scan.cpp calls). No device, no HRX, no code objects: it only checks the arithmetic
 # that decides whether the kernel can write inside the flat output ggml_ssm_scan allocates.

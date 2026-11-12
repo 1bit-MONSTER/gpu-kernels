@@ -12,8 +12,8 @@
 // block mean. At n_kv 18,816 / r 4 that is ~40 MB of traffic and 8 dispatches per layer per decode step.
 //
 // What this does. out[:, b, s] = (1/r) * sum_{i<r} cache[:, cells[b*r + i], s], read straight through the cell list
-// in one pass: ~9.63 MB read + 2.4 MB written, one dispatch, no intermediate. The cache is the raw f32 indexer cache
-// (llama-model.cpp maps the indexer cache to F32), and `cells` is the same blk_cells the gather used, so the result
+// in one pass: ~9.63 MB read + 2.4 MB written, one dispatch, no intermediate. The cache is the raw indexer cache, f16
+// or f32 as type_k makes it (qsa_pool_blocks_f16 / _f32), and `cells` is the same blk_cells the gather used, so the result
 // is the same block mean for any cell mapping, including a wrapped ring buffer.
 //
 // Arithmetic order is the graph's own, not a re-associated one: the members are summed in ascending i, starting from
@@ -39,18 +39,21 @@ constexpr uint32_t kMaxDim = 256;  // launch bounds; the matcher declines a wide
 
 }  // namespace
 
-// HRX_SYM: the code object ships an opaque id, not the readable name (kernels/hrx_kernel_names.txt is the source of
-// truth for the id; the dispatcher still refers to the kernel by name through addon_kernel_id()).
-extern "C" __global__ void __launch_bounds__(kMaxDim)
-HRX_SYM(qsa_pool_blocks_f32)(
-        const float * __restrict__ cache,   // [idx_dim, n_kv, n_stream], the indexer cache view
-        const int32_t * __restrict__ cells, // [r * n_blocks, n_stream], blk_cells: (block, member) -> cache cell
-        float * __restrict__ out,           // [idx_dim, n_blocks, n_stream]
+// The members are read as f32, whatever the cache stores. llama_memory_hybrid_idx builds the indexer cache with the
+// context's type_k (llama-memory-hybrid-idx.cpp: `type_k, type_v, ...` into llama_kv_cache), so with the default
+// `-ctk f16` it is f16, and only `-ctk f32` makes it f32. The graph's own GET_ROWS converts f16 -> f32 per element
+// before the adds, and f16 -> f32 is exact, so loading the f16 value and widening it here gives the same floats in the
+// same order: the f16 arm is as bit-identical to the chain as the f32 one (engine #679).
+template <typename T> __device__ __forceinline__ float load_member(const T * p);
+template <> __device__ __forceinline__ float load_member<float>(const float * p) { return *p; }
+template <> __device__ __forceinline__ float load_member<_Float16>(const _Float16 * p) { return (float) *p; }
+
+template <typename T>
+__device__ __forceinline__ void qsa_pool_blocks_body(
+        const T * __restrict__ cache, const int32_t * __restrict__ cells, float * __restrict__ out,
         uint32_t dim, uint32_t r, uint32_t n_blocks, uint32_t n_kv,
-        uint32_t cache_tok, uint32_t cache_stream,   // strides in elements
-        uint32_t cells_block, uint32_t cells_stream, // strides in elements
-        uint32_t out_block, uint32_t out_stream,     // strides in elements
-        uint32_t n_stream) {                         // grid.y: streams in this ubatch
+        uint32_t cache_tok, uint32_t cache_stream, uint32_t cells_block, uint32_t cells_stream,
+        uint32_t out_block, uint32_t out_stream, uint32_t n_stream) {
     const uint32_t d = threadIdx.x;
     const uint32_t b = blockIdx.x;
     const uint32_t s = blockIdx.y;
@@ -59,7 +62,7 @@ HRX_SYM(qsa_pool_blocks_f32)(
     }
 
     const int32_t * idx = cells + (size_t) s * cells_stream + (size_t) b * cells_block;
-    const float *   cs  = cache + (size_t) s * cache_stream;
+    const T *       cs  = cache + (size_t) s * cache_stream;
 
     float acc = 0.0f;
     for (uint32_t i = 0; i < r; ++i) {
@@ -67,8 +70,24 @@ HRX_SYM(qsa_pool_blocks_f32)(
         if (cell >= n_kv) {
             cell = n_kv - 1;
         }
-        const float v = cs[(size_t) cell * cache_tok + d];
+        const float v = load_member(cs + (size_t) cell * cache_tok + d);
         acc = i == 0 ? v : acc + v;  // member 0 is the seed, so no 0.0f + (-0.0f) can change a sign
     }
     out[(size_t) s * out_stream + (size_t) b * out_block + d] = acc * (1.0f / (float) r);
 }
+
+// HRX_SYM: the code object ships an opaque id, not the readable name (kernels/hrx_kernel_names.txt is the source of
+// truth for the id; the dispatcher still refers to the kernel by name through addon_kernel_id()).
+// Strides are in elements of the cache's own type.
+#define QSA_POOL_BLOCKS_ENTRY(NAME, T)                                                                              \
+    extern "C" __global__ void __launch_bounds__(kMaxDim) HRX_SYM(NAME)(                                            \
+            const T * __restrict__ cache, const int32_t * __restrict__ cells, float * __restrict__ out,             \
+            uint32_t dim, uint32_t r, uint32_t n_blocks, uint32_t n_kv, uint32_t cache_tok, uint32_t cache_stream,  \
+            uint32_t cells_block, uint32_t cells_stream, uint32_t out_block, uint32_t out_stream,                   \
+            uint32_t n_stream) {                                                                                    \
+        qsa_pool_blocks_body<T>(cache, cells, out, dim, r, n_blocks, n_kv, cache_tok, cache_stream, cells_block,    \
+                                cells_stream, out_block, out_stream, n_stream);                                     \
+    }
+
+QSA_POOL_BLOCKS_ENTRY(qsa_pool_blocks_f32, float)
+QSA_POOL_BLOCKS_ENTRY(qsa_pool_blocks_f16, _Float16)

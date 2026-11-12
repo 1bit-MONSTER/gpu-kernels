@@ -46,6 +46,7 @@
 #include "graph/op-params.h"
 #include "hip-hrx-addon.h"
 #include "hip-node-sources.h"
+#include "hip/hip-capabilities.h"
 #include "hip/hip-kernel-registry.h"
 
 #include "ggml.h"
@@ -54,6 +55,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace ggml::hrx {
@@ -93,6 +95,7 @@ struct Pool {
     const Value * out   = nullptr;
     int64_t       dim = 0, r = 0, n_blocks = 0, n_kv = 0, n_stream = 0;
     int64_t       cache_tok = 0, cache_stream = 0, cells_block = 0, cells_stream = 0, out_block = 0, out_stream = 0;
+    size_t        cache_elem = 0;  // bytes per cache element: 2 (f16, the default type_k) or 4 (f32)
 };
 
 const GraphNode * producer(const Graph & graph, ValueId id) {
@@ -118,8 +121,17 @@ bool match_chain_forward(const Graph & graph, const GraphNode * root, Pool & c, 
     if (c.cache == nullptr || c.cells == nullptr) {
         return pool_reject(__LINE__);
     }
-    if (c.cache->type != GGML_TYPE_F32 || c.cache->nb[0] != sizeof(float) ||
-        c.cache->storage_offset % sizeof(float) != 0) {
+    // The indexer cache takes the context's type_k (llama-memory-hybrid-idx.cpp), so f16 unless -ctk f32. Until
+    // engine #679 this arm took f32 only, which is why it never claimed a default-config graph: the f16 gather then
+    // ran on the CPU in every QSA layer, with a 4.85 MB copy out and a 9.7 MB copy back per layer per decode step.
+    if (c.cache->type == GGML_TYPE_F32) {
+        c.cache_elem = sizeof(float);
+    } else if (c.cache->type == GGML_TYPE_F16) {
+        c.cache_elem = sizeof(ggml_fp16_t);
+    } else {
+        return pool_reject(__LINE__);
+    }
+    if (c.cache->nb[0] != c.cache_elem || c.cache->storage_offset % c.cache_elem != 0) {
         return pool_reject(__LINE__);
     }
     if (c.cells->type != GGML_TYPE_I32 || c.cells->nb[0] != sizeof(int32_t) ||
@@ -247,13 +259,16 @@ bool match_chain_forward(const Graph & graph, const GraphNode * root, Pool & c, 
     const auto elem_stride = [](size_t bytes, int64_t limit) {
         return bytes % sizeof(float) == 0 && bytes / sizeof(float) <= (size_t) limit;
     };
-    if (!elem_stride(c.cache->nb[1], UINT32_MAX) || !elem_stride(c.cache->nb[2], UINT32_MAX) ||
+    const auto cache_stride = [&c](size_t bytes) {
+        return bytes % c.cache_elem == 0 && bytes / c.cache_elem <= (size_t) UINT32_MAX;
+    };
+    if (!cache_stride(c.cache->nb[1]) || !cache_stride(c.cache->nb[2]) ||
         !elem_stride(c.cells->nb[1], UINT32_MAX) || !elem_stride(c.out->nb[1], UINT32_MAX) ||
         !elem_stride(c.out->nb[2], UINT32_MAX)) {
         return pool_reject(__LINE__);
     }
-    c.cache_tok    = (int64_t) (c.cache->nb[1] / sizeof(float));
-    c.cache_stream = (int64_t) (c.cache->nb[2] / sizeof(float));
+    c.cache_tok    = (int64_t) (c.cache->nb[1] / c.cache_elem);  // in cache elements, as the kernel indexes them
+    c.cache_stream = (int64_t) (c.cache->nb[2] / c.cache_elem);
     // the cell list is flat along ne0 (llama-memory-hybrid-idx.cpp writes cur_blk_cells[block*r + member]), so a block
     // starts r ELEMENTS in and only the stream stride comes from nb[1]: using nb[1] here read n_kv cells past the block
     c.cells_block  = c.r;
@@ -263,7 +278,7 @@ bool match_chain_forward(const Graph & graph, const GraphNode * root, Pool & c, 
 
     // --- bounds inside the views: the last cell read, the last feature written
     const size_t cache_extent = (size_t) (c.n_kv - 1) * c.cache->nb[1] +
-                                (size_t) (c.n_stream - 1) * c.cache->nb[2] + (size_t) dim * sizeof(float);
+                                (size_t) (c.n_stream - 1) * c.cache->nb[2] + (size_t) dim * c.cache_elem;
     if (cache_extent > c.cache->byte_count) {
         return pool_reject(__LINE__);
     }
@@ -307,7 +322,8 @@ bool match_qsa_pool_blocks(const DispatchMatchContext & context, DispatchMatch &
     }
 
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(hip_kernel_ref("qsa_pool_blocks_f32"));
+    dispatch.kernel = make_kernel_specialization(
+        hip_kernel_ref(c.cache_elem == sizeof(ggml_fp16_t) ? "qsa_pool_blocks_f16" : "qsa_pool_blocks_f32"));
     auto & ip       = dispatch.kernel.integer_parameters;
     ip.emplace("dim", c.dim);
     ip.emplace("r", c.r);
@@ -352,11 +368,41 @@ bool match_qsa_pool_blocks(const DispatchMatchContext & context, DispatchMatch &
     }
     if (debug()) {
         std::fprintf(stderr,
-                     "qsa_pool_blocks MATCHED dim=%lld r=%lld n_blocks=%lld n_stream=%lld n_kv=%lld covered=%zu\n",
-                     (long long) c.dim, (long long) c.r, (long long) c.n_blocks, (long long) c.n_stream,
-                     (long long) c.n_kv, match.covered_nodes.size());
+                     "qsa_pool_blocks MATCHED cache=%s dim=%lld r=%lld n_blocks=%lld n_stream=%lld n_kv=%lld covered=%zu\n",
+                     c.cache_elem == sizeof(ggml_fp16_t) ? "f16" : "f32", (long long) c.dim, (long long) c.r,
+                     (long long) c.n_blocks, (long long) c.n_stream, (long long) c.n_kv, match.covered_nodes.size());
     }
     return true;
+}
+
+// The scheduler's question, asked of the gather alone before any graph exists. HRX's supports_op cannot run an f16
+// GET_ROWS of this shape standalone, so without this claim the scheduler put the gather on the CPU and this matcher
+// never saw it in a model graph - only in a single-backend graph like tools/qsa-pool-check.cpp (engine #679: the
+// fused arm reported MATCHED in the check and 0 times in Flash-Next decode). The claim is the matcher's own root
+// conditions, plus the one thing that makes the node the QSA indexer's gather: its source is a view of the indexer
+// cache, which llama_kv_cache names "cache_idx_k_l<layer>" (llama_memory_hybrid_idx, prefix "idx_"). Nothing else in a
+// graph reads that cache, so a claim cannot reach a GET_ROWS this matcher would refuse for not being the chain.
+bool qsa_pool_gather_claim(const ggml_tensor * op) {
+    if (!enabled() || op == nullptr || op->op != GGML_OP_GET_ROWS || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * cache = op->src[0];
+    const ggml_tensor * cells = op->src[1];
+    if (cache == nullptr || cells == nullptr || cells->type != GGML_TYPE_I32 || cells->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+    if (cache->type != GGML_TYPE_F16 && cache->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const size_t elem = ggml_type_size(cache->type);
+    if (cache->nb[0] != elem || cache->nb[1] % elem != 0 || cache->nb[2] % elem != 0 || cache->view_offs % elem != 0) {
+        return false;
+    }
+    if (op->ne[0] < 1 || op->ne[0] > kMaxDim || cache->ne[0] != op->ne[0] || cache->ne[3] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    const ggml_tensor * root = cache->view_src != nullptr ? cache->view_src : cache;
+    return std::strncmp(root->name, "cache_idx_k_l", 13) == 0;
 }
 
 bool launch_qsa_pool_blocks(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
@@ -378,22 +424,27 @@ void register_hip_qsa_pool_blocks_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("qsa_pool_blocks")) {
         return;
     }
-    register_checked_hip_kernel({
-        "qsa_pool_blocks_f32",
-        "qsa_pool_blocks",
-        { { "cache", ResourceAccess::Read },
-          { "cells", ResourceAccess::Read },
-          { "out", ResourceAccess::Write } },
-        { "dim", "r", "n_blocks", "n_kv", "cache_tok", "cache_stream", "cells_block", "cells_stream", "out_block",
-          "out_stream", "n_stream" },
-        { "dim", "n_blocks", "n_stream" },  // the launch geometry is read from these three
-        launch_qsa_pool_blocks,
-    });
+    for (const char * name : { "qsa_pool_blocks_f32", "qsa_pool_blocks_f16" }) {
+        register_checked_hip_kernel({
+            name,
+            "qsa_pool_blocks",
+            { { "cache", ResourceAccess::Read },
+              { "cells", ResourceAccess::Read },
+              { "out", ResourceAccess::Write } },
+            { "dim", "r", "n_blocks", "n_kv", "cache_tok", "cache_stream", "cells_block", "cells_stream", "out_block",
+              "out_stream", "n_stream" },
+            { "dim", "n_blocks", "n_stream" },  // the launch geometry is read from these three
+            launch_qsa_pool_blocks,
+        });
+    }
     // Priority 1100: this fusion is rooted at the gather and has to be tried before any other GET_ROWS matcher claims
     // the root (common.gather_add_f32 sits at 1000, gated-delta-net at 250, common.get_rows.f32_next at 150,
     // common.get_rows.f32 at 100). The claim is bounded by the structural walk above (every consumer is checked node by
     // node) - a wrong match would be a wrong model, not a slow one, which is why the arm is the model's exact fold and
     // anything else declines.
+#ifdef GGML_HRX_HIP_TENSOR_CLAIM
+    hip_declare_tensor_claim(qsa_pool_gather_claim);
+#endif
     registry.add({ "hip.qsa_pool_blocks", GGML_OP_GET_ROWS, DispatchMatchKind::Fused, 1100, DispatchSource::Common,
                    match_qsa_pool_blocks });
 }
