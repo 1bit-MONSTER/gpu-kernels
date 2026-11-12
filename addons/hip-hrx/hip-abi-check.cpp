@@ -385,6 +385,20 @@ std::vector<std::string> hip_kernel_id_mismatches() {
 }
 
 void register_checked_hip_kernel(const HipKernel & kernel) {
+    // A HipKernel is an aggregate whose LAST member is launch, so an initialiser list that stops one member
+    // short leaves it nullptr and registration still succeeds. check_hip_kernel_abis() compares binding,
+    // parameter and constant counts but never launch, so the mistake surfaced as
+    // "HIP kernel <name> is not registered" (hip-kernel-loader.cpp:40) on the first dispatch that reached the
+    // kernel (engine#1618: an add-on 91 commits stale reported it for a Q8_0 matmul at ubatch >= 256, and was
+    // diagnosed as a flash-attention defect). A kernel with no launch function can never dispatch.
+    // The name is the code object's opaque id (hrx-kernel-ids.h translates before calling in) and there is no
+    // id -> readable-name table, so name the code object too: it narrows the search to one .hip file.
+    if (kernel.launch == nullptr) {
+        GGML_ABORT("ggml_hrx: HIP kernel %s of code object '%s' is registered without a launch function - its "
+                   "HipKernel initialiser list is one member short (the struct last member is launch)",
+                   kernel.name != nullptr && kernel.name[0] != '\0' ? kernel.name : "<unnamed>",
+                   kernel.code_object != nullptr && kernel.code_object[0] != '\0' ? kernel.code_object : "<none>");
+    }
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         bool                        seen = false;
