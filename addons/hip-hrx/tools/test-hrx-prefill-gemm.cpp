@@ -15,6 +15,9 @@
 // Exit 0 when the result matches the reference with f16-rounded activations to 2e-3 of the row scale.
 // Environment: KERNEL (export name; default hrx_prefill_<mode>_<fmt>_m<m_tile>_w<NW>), NW (waves, default 4),
 // COLS (output columns per workgroup), SKEW (routing popularity 1 / (1 + rank / SKEW), 0 = uniform), SEED.
+// ASCALE=<s>: multiply every activation by s (default 1). ASCALE=1e5 puts activations above f16's 65504, the
+// regime the kernels' 2^-6 prescale (kXs) is for: a tile that rounds activations straight to f16 gives inf -> NaN
+// and fails. The f16 reference rounds x * 2^-6 to f16 and scales back, as the kernels stage it.
 // REF_CACHE=<dir>: keep the CPU reference in <dir> (keyed by file, tensor, mode, shape, seed, skew) and
 // reuse it. GPU_LOCK=<file>: flock it after the CPU reference and hold it for every GPU step (shared box).
 // TCTL_MAX=<C>: refuse the GPU part (exit 4) when k10temp Tctl is at or above it. REF_ONLY=1: stop after the
@@ -79,6 +82,8 @@ static const char * fmt_name(ggml_type t) {
 }
 
 static float round_f16(float v) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(v)); }
+// the kernels' activation staging: f16 of x * 2^-6, undone in f32 (power-of-two scaling, exact for normals)
+static float stage_f16(float v) { return round_f16(v * 0.015625f) * 64.0f; }
 
 template <typename F> static void parallel_for(size_t n, F f) {
     const unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
@@ -214,7 +219,8 @@ int main(int argc, char ** argv) {
         out_elems = (size_t) N * T * G;
     }
     std::vector<float> x(x_elems);
-    for (auto & v : x) v = nd(rng);
+    const float ascale = getenv("ASCALE") ? (float) atof(getenv("ASCALE")) : 1.0f;
+    for (auto & v : x) v = nd(rng) * ascale;
 
     // reference (f32 activations and f16-rounded activations)
     std::vector<float> ref(out_elems, 0.0f), ref16(out_elems, 0.0f);
@@ -223,7 +229,7 @@ int main(int argc, char ** argv) {
         struct stat sb = {};
         stat(argv[2], &sb);
         std::string key = std::string(argv[2]) + "|" + argv[3] + "|" + mode + "|" + std::to_string(T) + "|" + std::to_string(A6) +
-                          "|" + std::to_string(A7) + "|" + std::to_string(seed) + "|" + (getenv("SKEW") ? getenv("SKEW") : "4") +
+                          "|" + std::to_string(A7) + "|" + std::to_string(seed) + "|" + (getenv("SKEW") ? getenv("SKEW") : "4") + "|" + std::to_string(ascale) + "|stage" +
                           "|" + std::to_string((long long) sb.st_size) + "|" + std::to_string((long long) sb.st_mtime);
         cache_path = std::string(rc) + "/ref-" + std::to_string(std::hash<std::string>{}(key)) + ".bin";
     }
@@ -250,7 +256,7 @@ int main(int argc, char ** argv) {
         }
         std::vector<float> xh(K);
         for (auto [io, oo] : rows) {
-            for (uint32_t k = 0; k < K; ++k) xh[k] = round_f16(x[io + k]);
+            for (uint32_t k = 0; k < K; ++k) xh[k] = stage_f16(x[io + k]);
             for (uint32_t n = 0; n < N; ++n) {
                 const float * wr = wf.data() + (size_t) n * K;
                 double s = 0, s16 = 0;

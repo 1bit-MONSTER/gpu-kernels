@@ -19,7 +19,7 @@
 // Q4_K 0..15, Q6_K -32..31, MXFP4 e2m1 values x2 = -12..12) and the per-block scale is applied
 // to the f32 WMMA result of that block, per lane (each lane of the f32 result owns one weight
 // row). Q4_K's "- dmin * m" term uses per-row block sums of the f16 activations. Activations
-// are rounded to f16 once; every sum is f32.
+// are rounded to f16 once, after a 2^-6 prescale (kXs, undone before the epilogue); every sum is f32.
 //
 // Workgroup: NW wave32 (_w<NW>). Tile: MT rows x 32 * NW weight rows; wave w owns weight rows
 // [32w, 32w + 32) as two 16-wide WMMA columns and all MT/16 row fragments (with _swiglu: 16 gate
@@ -53,6 +53,13 @@ typedef float    float8 __attribute__((ext_vector_type(8)));
 #define HRX_FMT_HAS_MIN(F) ((F) == HRX_FMT_Q4_K || (F) == HRX_FMT_Q5_1 || (F) == HRX_FMT_Q5_K)
 
 #define KC      256          // K chunk staged in LDS per step
+// Activations are staged as f16 after a 2^-6 prescale and every result is multiplied back by 2^6 before the
+// epilogue (bias, residual, SwiGLU), so an activation up to 64 x 65504 survives the narrowing; without it a value
+// above the f16 range became inf and the f32 result NaN (MUL_MAT_ID activation_scale=1e5 against the CPU). The
+// same constant as the Loom WMMA tile's narrowing (#2127). Every activation term is linear in x (the WMMA, the
+// per-block min sums), so the power-of-two scale is exact above the f16 subnormal range.
+static constexpr float kXs    = 0.015625f;
+static constexpr float kXsInv = 64.0f;
 #define KC_PAD  8            // f16 padding per LDS row
 
 struct PrefillGemmParams {
@@ -967,7 +974,8 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
                     #pragma unroll
                     for (int q = 0; q < 8; ++q) {
                         const float4 v = src[q];
-                        const _Float16 h0 = (_Float16) v.x, h1 = (_Float16) v.y, h2 = (_Float16) v.z, h3 = (_Float16) v.w;
+                        const _Float16 h0 = (_Float16) (v.x * kXs), h1 = (_Float16) (v.y * kXs), h2 = (_Float16) (v.z * kXs),
+                                       h3 = (_Float16) (v.w * kXs);
                         h[q >> 1][(q & 1) * 4 + 0] = h0;
                         h[q >> 1][(q & 1) * 4 + 1] = h1;
                         h[q >> 1][(q & 1) * 4 + 2] = h2;
@@ -1169,13 +1177,13 @@ static __device__ __forceinline__ void prefill_gemm(const float * __restrict__ x
                 const uint32_t r   = i * 16 + 2 * e + (lane >> 4);
                 const uint32_t off = row_out[r];
                 if (SWIGLU && off != ~0u && wn[0] < p.N) {
-                    const float gt = acc[i][0][e];
-                    out[(size_t) off + wn[0]] = gt / (1.0f + __expf(-gt)) * acc[i][1][e];
+                    const float gt = acc[i][0][e] * kXsInv;
+                    out[(size_t) off + wn[0]] = gt / (1.0f + __expf(-gt)) * (acc[i][1][e] * kXsInv);
                 } else if (!SWIGLU && off != ~0u) {
                     #pragma unroll
                     for (int j = 0; j < NF; ++j) {
                         if (wn[j] < p.N) {
-                            float v = acc[i][j][e];
+                            float v = acc[i][j][e] * kXsInv;
                             if (bias != nullptr) {
                                 v += bias[wn[j]];
                             }
@@ -1273,10 +1281,10 @@ static __device__ __forceinline__ void iq2s_mmid_tile(const float * __restrict__
                     #pragma unroll
                     for (int q = 0; q < 8; ++q) {
                         const float4 v = src[q];
-                        h[q >> 1][(q & 1) * 4 + 0] = (_Float16) v.x;
-                        h[q >> 1][(q & 1) * 4 + 1] = (_Float16) v.y;
-                        h[q >> 1][(q & 1) * 4 + 2] = (_Float16) v.z;
-                        h[q >> 1][(q & 1) * 4 + 3] = (_Float16) v.w;
+                        h[q >> 1][(q & 1) * 4 + 0] = (_Float16) (v.x * kXs);
+                        h[q >> 1][(q & 1) * 4 + 1] = (_Float16) (v.y * kXs);
+                        h[q >> 1][(q & 1) * 4 + 2] = (_Float16) (v.z * kXs);
+                        h[q >> 1][(q & 1) * 4 + 3] = (_Float16) (v.w * kXs);
                     }
                 } else {
                     #pragma unroll
@@ -1358,13 +1366,13 @@ static __device__ __forceinline__ void iq2s_mmid_tile(const float * __restrict__
             const uint32_t r   = i * 16 + 2 * e + (lane >> 4);
             const uint32_t off = row_out[r];
             if (SWIGLU && off != ~0u && wn[0] < p.N) {
-                const float gt = acc[i][0][e];
-                out[(size_t) off + wn[0]] = gt / (1.0f + __expf(-gt)) * acc[i][1][e];
+                const float gt = acc[i][0][e] * kXsInv;
+                out[(size_t) off + wn[0]] = gt / (1.0f + __expf(-gt)) * (acc[i][1][e] * kXsInv);
             } else if (!SWIGLU && off != ~0u) {
                 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     if (wn[j] < p.N) {
-                        out[(size_t) off + wn[j]] = acc[i][j][e];
+                        out[(size_t) off + wn[j]] = acc[i][j][e] * kXsInv;
                     }
                 }
             }
