@@ -104,10 +104,18 @@ int main(int argc, char ** argv) {
     CHECK(hrx_gpu_device_get(0, &device));
     char gpu[64] = {};
     CHECK(hrx_device_get_property(device, HRX_DEVICE_PROPERTY_ARCHITECTURE, gpu, sizeof(gpu)));
-    size_t       co_size = 0;
-    const void * co      = ggml::hrx::hip_code_object_data("fa_prompt_f16", gpu, &co_size);
+    size_t co_size = 0;
+    // FA_BENCH_SYM names any add-on kernel, so load the code object that DEFINES that symbol instead of a
+    // hard-coded stem: with the stem fixed to fa_prompt_f16, every other name (the whole q8 family included)
+    // failed hrx_executable_lookup_export_by_name and read as a missing kernel.
+    const char * stem = ggml::hrx::addon_kernel_code_object(sym);
+    if (stem == nullptr) {
+        std::fprintf(stderr, "FA_BENCH_SYM=%s is not an add-on kernel\n", sym);
+        return 1;
+    }
+    const void * co = ggml::hrx::hip_code_object_data(stem, gpu, &co_size);
     if (co == nullptr) {
-        std::fprintf(stderr, "no fa_prompt_f16 code object\n");
+        std::fprintf(stderr, "no %s code object for %s\n", stem, gpu);
         return 1;
     }
     hrx_executable_t exe = nullptr;

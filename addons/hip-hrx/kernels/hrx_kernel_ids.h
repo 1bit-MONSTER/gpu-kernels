@@ -924,6 +924,27 @@ constexpr const char * addon_kernel_id(const char * symbol) {
     return symbol;
 }
 
+// The code object (the kernels/<stem>.hip stem) that defines |symbol|, or nullptr when |symbol| is not an
+// add-on kernel. A harness that loads ONE code object has to know which one to load before it can look the
+// export up by id, so it cannot derive this from addon_kernel_id() alone.
+constexpr const char * addon_kernel_code_object(const char * symbol) {
+    const uint64_t key = kernel_name_key(symbol);
+    size_t         lo  = 0;
+    size_t         hi  = detail::kKernelIdCount;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (detail::kKernelIds[mid].key == key) {
+            return detail::kKernelIds[mid].code_object;
+        }
+        if (detail::kKernelIds[mid].key < key) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return nullptr;
+}
+
 }  // namespace ggml::hrx
 
 #endif  // HRX_KERNEL_IDS_H
