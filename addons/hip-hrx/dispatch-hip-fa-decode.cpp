@@ -337,7 +337,26 @@ bool match_fa_decode(const DispatchMatchContext & context, DispatchMatch & match
 // cache. head 128, any head count and GQA ratio, f16 mask [n_kv, n_q], no ALiBi / softcap / sinks. Also
 // takes n_q = 1 when hip.fa_decode declined the node (few KV heads or a KV cache shorter than its
 // threshold). GGML_HRX_DISABLE_DISPATCH=hip.fa_prompt_q8 turns it off.
-bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & match) {
+// engine#679 item 3b: fa_prompt_q8w is fa_prompt_f16's body over a q8_0 tile, so it launches with THAT kernel's
+// geometry -- 128 query rows per workgroup (8 waves x 16) and 256 threads -- not the scalar q8 kernel's 32/256.
+// Defined here rather than reusing dispatch-hip-fa-prompt-f16.cpp's, which sits in an anonymous namespace.
+bool launch_fa_prompt_q8w(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    const auto n_q = parameters.find("n_q");
+    const auto hq  = parameters.find("Hq");
+    if (n_q == parameters.end() || hq == parameters.end() || n_q->second <= 0 || hq->second <= 0) {
+        return false;
+    }
+    constexpr int64_t kTileQ = 128, kThreads = 256;
+    const int64_t     tiles   = (n_q->second + kTileQ - 1) / kTileQ;
+    if (hq->second * tiles > static_cast<int64_t>(UINT32_MAX)) {
+        return false;
+    }
+    geometry.workgroup_count = { static_cast<uint32_t>(hq->second * tiles), 1, 1 };
+    geometry.workgroup_size  = { static_cast<uint32_t>(kThreads), 1, 1 };
+    return true;
+}
+
+static bool match_fa_prompt_q8_impl(const DispatchMatchContext & context, DispatchMatch & match, bool q8w) {
     const Graph &     graph = context.graph;
     const GraphNode * node  = context.root_node;
     // q, k, v and the mask in src[0..3], no sinks (src[4]): node->inputs drops null sources (hip-node-sources.h)
@@ -413,7 +432,11 @@ bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & ma
     uint32_t scale_bits;
     std::memcpy(&scale_bits, &fp->scale, 4);
     Dispatch dispatch;
-    const char * prompt_kernel = head_size == 576   ? "fa_prompt_q8_mla"
+    // engine#679 item 3b: the scalar q8 kernel does the QK dot product with fmaf; fa_prompt_q8w runs the WMMA
+    // body over the same q8_0 blocks, dequantised into the f16 LDS tile it already stages. head 128 only --
+    // the other head sizes keep their scalar kernels.
+    const char * prompt_kernel = q8w && head_size == kD ? "fa_prompt_q8w_d128"
+                                 : head_size == 576   ? "fa_prompt_q8_mla"
                                  : head_size == 256 ? "fa_prompt_q8_d256"
                                  : head_size == kD  ? "fa_prompt_q8_d128"
                                                     : "fa_prompt_q8_d64";
@@ -463,6 +486,16 @@ bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & ma
     }
     match.dispatches.push_back(std::move(dispatch));
     return true;
+}
+
+bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & match) {
+    return match_fa_prompt_q8_impl(context, match, /*q8w=*/false);
+}
+
+bool match_fa_prompt_q8w(const DispatchMatchContext & context, DispatchMatch & match) {
+    const Value * k = context.root_node == nullptr ? nullptr : node_source(context.graph, *context.root_node, 1);
+    if (k == nullptr || k->ne[0] != kD) { return false; }
+    return match_fa_prompt_q8_impl(context, match, /*q8w=*/true);
 }
 
 }  // namespace
@@ -582,6 +615,24 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
             { "n_q", "Hq" },
             launch_fa_prompt_wide,   // WMMA body: 128 query rows per workgroup, not 32
         });
+        // engine#679 item 3b. Registering the kernel is what makes the plan resolvable: a dispatch naming an id
+        // with no definition here is rejected as "kernel not resolvable" before it ever reaches the loader.
+        if (hip_code_object_embedded("fa_prompt_q8w")) {
+            register_checked_hip_kernel({ "fa_prompt_q8w_d128",
+                                          "fa_prompt_q8w",
+                                          { { "q", ResourceAccess::Read },
+                                            { "k", ResourceAccess::Read },
+                                            { "v", ResourceAccess::Read },
+                                            { "mask", ResourceAccess::Read },
+                                            { "out", ResourceAccess::Write } },
+                                          { "n_kv", "n_q", "Hq", "Hkv", "scale_bits", "q_row_stride", "q_head_stride",
+                                            "k_row_blocks", "k_head_blocks", "v_row_blocks", "v_head_blocks",
+                                            "mask_row_stride", "v_f16" },
+                                          { "n_q", "Hq" },
+                                          launch_fa_prompt_q8w });
+        }
+        registry.add({ "hip.fa_prompt_q8w", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 90,
+                       DispatchSource::Common, match_fa_prompt_q8w });
         registry.add({ "hip.fa_prompt_q8", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 89,
                        DispatchSource::Common, match_fa_prompt_q8 });
         // The same kernel also has to claim a FLASH_ATTN_EXT node outside a fused chain: a model graph whose

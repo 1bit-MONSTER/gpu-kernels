@@ -35,6 +35,7 @@ fa_prompt_q8_d128 fa_prompt_q8
 fa_prompt_q8_d256 fa_prompt_q8
 fa_prompt_q8_d64 fa_prompt_q8
 fa_prompt_q8_mla fa_prompt_q8
+fa_prompt_q8w_d128 fa_prompt_q8w
 fill_f16 f16_mask
 fill_f32 dflash_select
 gemv_add_norm_w16r2 gemv_add_norm_decode
