@@ -2,7 +2,7 @@
 // Proprietary and confidential. Distributed only as compiled binaries under the
 // 1bit Binary License (LICENSE-BINARY).
 
-// SET_ROWS into a q8_0 cache: the KV-cache write that `-ctk q8_0 -ctv q8_0` needs. Without it the node cannot
+// SET_ROWS into a q8_0 cache: the KV-cache write that `-ctk q8_0 -ctv q8_0` needs (q4_0: set_rows_q4_0.hip). Without it the node cannot
 // be claimed by any backend, an unclaimed node fails the whole graph, and every chat model answers HTTP 500
 // with a quantized KV cache (placement census 2026-10-20, gap 2).
 //
@@ -57,3 +57,4 @@ HRX_SYM(set_rows_q8)(const float * __restrict__ rows, const void * __restrict__ 
         }
     }
 }
+

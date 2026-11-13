@@ -2,14 +2,14 @@
 // Proprietary and confidential. Distributed only as compiled binaries under the
 // 1bit Binary License (LICENSE-BINARY).
 
-// SET_ROWS with a q8_0 cache (kernels/set_rows_q8.hip): the quantized-KV write. There is no matcher here:
+// SET_ROWS with a q8_0 or q4_0 cache (kernels/set_rows_q8.hip): the quantized-KV write (q4_0: engine #679, `-ctv q4_0`). There is no matcher here:
 // ggml-hrx's dispatch-rope-set-rows.cpp matches F16/F32 caches itself and offers a cache format outside that
 // table to the hook installed by register_hip_set_rows_q8_dispatch (set_hip_set_rows_hook). Its node contract
 // (indices contiguous I64, cache contiguous, output->type == cache->type, same storage, rows [hidden][tokens])
 // has already been checked when the hook runs; this file adds what the kernel needs on top of it: hidden a
-// multiple of 32 (one q8_0 block), and at most 2^31 elements per row stride.
+// multiple of 32 (one q8_0 / q4_0 block), and at most 2^31 elements per row stride.
 //
-// GGML_HRX_HIP_SET_ROWS=0 keeps the kernel installed but refuses every node (the Loom table has no q8_0).
+// GGML_HRX_HIP_SET_ROWS=0 keeps the kernels installed but refuses every node (the Loom table has no q8_0 or q4_0).
 
 #include "hip-hrx-addon.h"
 #include "hip/hip-kernel-registry.h"
@@ -21,8 +21,26 @@
 namespace ggml::hrx {
 namespace {
 
-constexpr const char * kCodeObject = "set_rows_q8";
-bool                   g_registered = false;
+bool g_registered = false;
+
+// The cache formats this hook writes: the kernel, its code object (kernels/<stem>.hip), the bytes of one
+// 32-element block, and whether that code object is in this build (a format whose kernel is absent is declined).
+struct SetRowsFormat {
+    const char * kernel;
+    const char * code_object;
+    size_t       block_bytes;
+    bool         registered;
+};
+
+SetRowsFormat g_formats[] = {
+    { "set_rows_q8", "set_rows_q8", 34u, false },      // half scale + 32 int8
+    { "set_rows_q4_0", "set_rows_q4_0", 18u, false },  // half scale + 16 bytes of nibbles
+};
+
+const SetRowsFormat * set_rows_format(ggml_type type) {
+    const SetRowsFormat * f = type == GGML_TYPE_Q8_0 ? &g_formats[0] : type == GGML_TYPE_Q4_0 ? &g_formats[1] : nullptr;
+    return f != nullptr && f->registered ? f : nullptr;
+}
 
 bool launch_set_rows_q8(const std::map<std::string, int64_t> & p, HipLaunchGeometry & geometry) {
     const auto hidden = p.find("hidden"), rows = p.find("n_rows");
@@ -42,7 +60,7 @@ bool hip_set_rows_q8(const HipSetRowsArgs & a, DispatchMatch & match) {
         return false;
     }
     if (a.rows == nullptr || a.indices == nullptr || a.cache == nullptr || a.output == nullptr ||
-        a.rows->type != GGML_TYPE_F32 || a.output->type != GGML_TYPE_Q8_0 ||
+        a.rows->type != GGML_TYPE_F32 || set_rows_format(a.output->type) == nullptr ||
         (a.indices->type != GGML_TYPE_I64 && a.indices->type != GGML_TYPE_I32) || a.hidden_size % 32 != 0 ||
         a.hidden_size > (1 << 20) || a.token_count < 1 || a.token_count > (1 << 20) || a.rows_stride < a.hidden_size ||
         a.rows_stride > (1 << 26)) {
@@ -52,7 +70,8 @@ bool hip_set_rows_q8(const HipSetRowsArgs & a, DispatchMatch & match) {
     const Value & indices  = *a.indices;
     const Value & output   = *a.output;
     const int64_t idx_size = indices.type == GGML_TYPE_I64 ? 8 : 4;
-    const size_t  row_bytes   = static_cast<size_t>(a.hidden_size) / 32u * 34u;   // one q8_0 cache row
+    const SetRowsFormat & format = *set_rows_format(a.output->type);
+    const size_t  row_bytes   = static_cast<size_t>(a.hidden_size) / 32u * format.block_bytes;   // one cache row
     const size_t  slice_rows  = static_cast<size_t>(a.token_count) * static_cast<size_t>(a.rows_stride) * sizeof(float);
     const size_t  slice_idx   = static_cast<size_t>(a.token_count) * static_cast<size_t>(idx_size);
     const size_t  slice_cache = static_cast<size_t>(a.cache_row_count) * row_bytes;
@@ -75,7 +94,7 @@ bool hip_set_rows_q8(const HipSetRowsArgs & a, DispatchMatch & match) {
             const size_t off_out =
                 static_cast<size_t>(i2) * output.nb[2] + static_cast<size_t>(i3) * output.nb[3];
             Dispatch dispatch;
-            dispatch.kernel = make_kernel_specialization(hip_kernel_ref("set_rows_q8"));
+            dispatch.kernel = make_kernel_specialization(hip_kernel_ref(format.kernel));
             dispatch.kernel.integer_parameters.emplace("hidden", a.hidden_size);
             dispatch.kernel.integer_parameters.emplace("n_rows", a.token_count);
             dispatch.kernel.integer_parameters.emplace("rows_stride", a.rows_stride);
@@ -92,20 +111,26 @@ bool hip_set_rows_q8(const HipSetRowsArgs & a, DispatchMatch & match) {
 }  // namespace
 
 void register_hip_set_rows_q8_dispatch(DispatchRegistryBuilder &) {
-    if (!hip_code_object_embedded(kCodeObject)) {
+    for (SetRowsFormat & format : g_formats) {
+        if (!hip_code_object_embedded(format.code_object)) {
+            continue;
+        }
+        register_checked_hip_kernel({
+            format.kernel,
+            format.code_object,
+            { { "rows", ResourceAccess::Read },
+              { "indices", ResourceAccess::Read },
+              { "cache", ResourceAccess::ReadWrite } },
+            { "hidden", "n_rows", "rows_stride", "idx_bytes" },
+            { "hidden", "n_rows" },
+            launch_set_rows_q8,
+        });
+        format.registered = true;
+        g_registered      = true;
+    }
+    if (!g_registered) {
         return;
     }
-    register_checked_hip_kernel({
-        "set_rows_q8",
-        kCodeObject,
-        { { "rows", ResourceAccess::Read },
-          { "indices", ResourceAccess::Read },
-          { "cache", ResourceAccess::ReadWrite } },
-        { "hidden", "n_rows", "rows_stride", "idx_bytes" },
-        { "hidden", "n_rows" },
-        launch_set_rows_q8,
-    });
-    g_registered = true;
     set_hip_set_rows_hook(hip_set_rows_q8);
 }
 

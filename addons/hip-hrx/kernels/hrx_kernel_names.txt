@@ -408,6 +408,7 @@ qkv_rope_decode_w8r2 qkv_rope_decode
 qsa_attn_select_g4 qsa_attn_select
 qsa_pool_blocks_f16 qsa_pool_blocks
 qsa_pool_blocks_f32 qsa_pool_blocks
+set_rows_q4_0 set_rows_q4_0
 set_rows_q8 set_rows_q8
 softmax_mask_f32 softmax_mask_f32
 topk_f32_chunks_k16 dflash_select
