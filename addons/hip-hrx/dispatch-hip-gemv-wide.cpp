@@ -5,6 +5,7 @@
 // hip.gemv_wide (Fused MUL_MAT, 330): one-token projection out = MUL_MAT(W, x) whose output is ragged (N not a
 // multiple of 16) or wider than the 262144 rows the Loom one-token matchers bound themselves to, with W
 // unmodified GGUF Q4_K / Q6_K / Q8_0 -> gemv_wide_* (kernels/gemv_wide_decode.hip), x read as block_q8_1_x4.
+// Also any width of a Q4_K weight whose q8_1 input already exists (no standalone quantize; see match_gemv_wide).
 //
 // That is ZAYA1's lm_head (Q6_K or Q8_0, 262147 x 2048). Before this matcher it ran on the dense prefill
 // 16-column tile (hip.dense_prefill.mm takes ragged outputs at any token count): one 1-column tile of 2049
@@ -104,13 +105,22 @@ bool match_gemv_wide(const DispatchMatchContext & context, DispatchMatch & match
     const Variant * variant = variant_for(w->type);
     const int64_t   K = w->ne[0], N = w->ne[1];
     if (variant == nullptr || K < 256 || K % 256 != 0 || K > 65536 || w->nb[1] != ggml_row_size(w->type, K) ||
-        N < 16 || N >= (int64_t(1) << 31) || (N % 16 == 0 && N <= 262144) || !f32_vector(x, K) ||
+        N < 16 || N >= (int64_t(1) << 31) || !f32_vector(x, K) ||
         !f32_vector(out, N) || out->storage == x->storage || out->storage == w->storage) {
+        return false;
+    }
+    // A ragged or very wide output (the original case) takes any weight format and quantizes the input if it must. Below
+    // that, only Q4_K, and only when the q8_1 input already exists: on Qwen3.8-27B Q4_K_M the Loom one-token Q4_K GEMVs read
+    // 140-212 GB/s and these 186-222 (ffn_down, the mixed layers' gate, attn q/gate), +1.0-1.2 % decode; the same width for
+    // Q6_K was 2-12 % slower, and a standalone quantize for every input added 188 dispatches per token (DECODE-BW 11-14).
+    const bool ragged_or_wide = !(N % 16 == 0 && N <= 262144);
+    if (!ragged_or_wide && w->type != GGML_TYPE_Q4_K) {
         return false;
     }
     DispatchBinding activation;
     if (!common_prepare_q8_1_x4_input(context, *x, K, 1, match, activation,
-                                      CommonQ8ActivationPolicy::AllowStandaloneQuantize)) {
+                                      ragged_or_wide ? CommonQ8ActivationPolicy::AllowStandaloneQuantize
+                                                     : CommonQ8ActivationPolicy::ExistingAlternateOnly)) {
         return false;
     }
     if (!append_covered_node_index_once(graph, context.covered_nodes, root, match.covered_nodes)) {
