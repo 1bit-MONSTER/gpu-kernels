@@ -190,6 +190,9 @@ int m128_mode() {
 // Every one of those twelve rows has the _sb tile slowest, and m128 is best or within 4.5 % of best in eleven of them,
 // so the exclusion is removed rather than re-tuned. Its own shape caveat stays true and is why the guard below is
 // unchanged: m128 still needs tokens >= 256, N >= 1024 and >= 16 workgroups.
+// Below 256 tokens the m64 tile wins on its own terms, not just on availability: at T=192 an m128 tile
+// carries 256 rows of which 64 are padding, while three m64 tiles carry exactly 192 -- measured 0.679 ms
+// (m64 plain) against 0.773 ms (m128), and 2.9x against the _sb tile that used to be the only m64 built.
 bool m128_fits(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
     if (tokens < 256 || type == GGML_TYPE_IQ3_S) {
         return false;
