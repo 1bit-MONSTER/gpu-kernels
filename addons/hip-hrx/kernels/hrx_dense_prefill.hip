@@ -881,6 +881,7 @@ static constexpr int dp_rf_m128_sb(int fmt) {
     DP_MM(hrx_dp_mm_##fname##_m16_w2_f1, FMT, 16, 2, 1, false)               \
     DP_SWIGLU(hrx_dp_swiglu_##fname##_m128_w8_f1, FMT, 128, 8, 1, false)     \
     DP_SWIGLU(hrx_dp_swiglu_##fname##_m128_w8_f1_sb, FMT, 128, 8, 1, true)   \
+    DP_SWIGLU(hrx_dp_swiglu_##fname##_m64_w8_f1, FMT, 64, 8, 1, false)     \
     DP_SWIGLU(hrx_dp_swiglu_##fname##_m64_w8_f1_sb, FMT, 64, 8, 1, true)
 
 DP_FORMATS(DP_INST)

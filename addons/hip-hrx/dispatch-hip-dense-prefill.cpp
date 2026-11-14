@@ -289,7 +289,11 @@ int64_t group_m(const Tile & t, int64_t K, int64_t tokens) {
 // The <256-token m64 branch keeps _sb because DP_INST instantiates m64_w8_f1 only with _sb (there is no plain build).
 Tile swiglu_tile(ggml_type type, int64_t tokens) {
     const bool sb = m128_sb(type);
-    return tokens >= 256 ? Tile{ 128, 8, 1, sb } : Tile{ 64, 8, 1, true };
+    // gpu-kernels#76: the <256-token branch used to hardcode `true` because DP_INST built m64_w8_f1 only
+    // with _sb. The plain m64 tile is instantiated now (it was a build gap, not a choice), and the _sb
+    // variant is measurably slower (the table above: 1.55-2.07x at 255/256), so the small branch takes the
+    // plain tile for the formats the knob does not govern, and _sb only where the knob asks for it.
+    return tokens >= 256 ? Tile{ 128, 8, 1, sb } : Tile{ 64, 8, 1, sb };
 }
 
 std::string symbol(bool swiglu, ggml_type type, const Tile & t) {
