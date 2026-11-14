@@ -14,11 +14,13 @@
 //
 // The fork has one routed-down hook, so this file installs one hook that serves both formats, each behind its own
 // gate and only when its code object is embedded:
-//   GGML_HRX_HIP_MOE_DOWN=1      Q6_K experts with f32 input (Qwen3-Coder-30B-A3B's Q6_K down layers); unset or 0
-//                                keeps the Loom kernel qwen3_moe_routed_down_q6k_f32_wave64_next_q8.
-//   GGML_HRX_HIP_MOE_DOWN_Q4K=1  Q4_K experts with the q8_1_x4 input alternate (the Q4_K down layers); unset or 0
-//                                keeps the Loom kernel qwen3_moe_routed_down_q4k_q8_1_x4_next_q8.
-// The gates are independent: GGML_HRX_HIP_MOE_DOWN=1 alone leaves Q4_K on Loom.
+//   GGML_HRX_HIP_MOE_DOWN        Q6_K experts with f32 input (Qwen3-Coder-30B-A3B's Q6_K down layers). Default ON;
+//                                =0 keeps the Loom kernel qwen3_moe_routed_down_q6k_f32_wave64_next_q8.
+//   GGML_HRX_HIP_MOE_DOWN_Q4K    Q4_K experts with the q8_1_x4 input alternate (the Q4_K down layers). Default ON;
+//                                =0 keeps the Loom kernel qwen3_moe_routed_down_q4k_q8_1_x4_next_q8.
+// The gates are independent: either one set to 0 leaves only that format on Loom.
+// Read with atoi: a non-numeric value ("true", "yes") parses as 0 and turns that format OFF; use 1 or leave unset. Default-on after the CL-220GBS
+// gate (KLD vs the Loom path, greedy text on 8 prompts, the test-hrx-routed-down-hip device test).
 
 #include "hip-hrx-addon.h"
 #include "hip/hip-kernel-registry.h"
@@ -46,7 +48,7 @@ bool g_q4k_embedded = false;
 bool enabled() {
     static const bool on = [] {
         const char * env = std::getenv("GGML_HRX_HIP_MOE_DOWN");
-        return env != nullptr && std::atoi(env) != 0;
+        return env == nullptr || std::atoi(env) != 0;  // default on; =0 opts out
     }();
     return on;
 }
@@ -54,7 +56,7 @@ bool enabled() {
 bool q4k_enabled() {
     static const bool on = [] {
         const char * env = std::getenv("GGML_HRX_HIP_MOE_DOWN_Q4K");
-        return env != nullptr && std::atoi(env) != 0;
+        return env == nullptr || std::atoi(env) != 0;  // default on; =0 opts out
     }();
     return on;
 }
