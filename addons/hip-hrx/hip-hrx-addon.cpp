@@ -51,6 +51,7 @@ void ggml_hrx_hip_addon_register(DispatchRegistryBuilder & registry) {
     register_hip_glm_decode_dispatches(registry);
     register_hip_qkv_rope_dispatch(registry);
     register_hip_gemv_add_norm_dispatch(registry);
+    register_hip_moe_down_q6k_dispatch(registry);
     register_hip_gemv_wide_dispatch(registry);
     register_hip_fa_decode_dispatch(registry);
     register_hip_fa_decode_d256_dispatch(registry);

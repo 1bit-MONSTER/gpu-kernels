@@ -381,6 +381,7 @@ moe_decode_swiglu_q5_1 moe_decode_mmid
 moe_decode_swiglu_q5_k moe_decode_mmid
 moe_decode_swiglu_q6_k moe_decode_mmid
 moe_decode_swiglu_q8_0 moe_decode_mmid
+moe_down_q6k_f32_next_q8 moe_down_q6k
 moe_top1_down_iq4xs moe_top1_q8
 moe_top1_down_q40 moe_top1_q8
 moe_top1_down_q4k moe_top1_q8
