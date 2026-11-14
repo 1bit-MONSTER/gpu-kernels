@@ -15,6 +15,7 @@
 // exact. Without the prescale an activation above 65504 became inf in the narrowing and the result NaN (engine
 // #2293: test-backend-ops MUL_MAT magnitude=91000 on q8_0 / iq4_xs / q5_K / q6_K). Weights stay unscaled (below). Weights are unmodified GGUF rows (w_nb_n bytes per row),
 // or for Q4_K optionally HRX's resident "q4k-packed-k256-row64" layout (16-byte fields of 64 rows
+// (Q4_1: 20-byte blocks of 32, w = code * d + m, rows 4-byte aligned for K a multiple of 64), or for Q4_K optionally HRX's resident "q4k-packed-k256-row64" layout (16-byte fields of 64 rows
 // interleaved: field f of block b of row n at ((((n / 64) * blocks + b) * 9 + f) * 64 + n % 64) * 16).
 //
 // Numerics: each lane dequantizes its weight row to f16, one rounding per weight: the code byte becomes
@@ -53,6 +54,7 @@ typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 #define DP_NVFP4   9   // 36-byte 64-value super blocks: d[4] UE4M3 (one per 16 values), qs[32] e2m1 nibbles
 #define DP_Q2_0    10  // 18-byte 64-value blocks: f16 d, qs[16] 2-bit codes (value = code - 1)
 #define DP_PQ2_0   11  // PrismML PQ2_0: 34-byte 128-value blocks, f16 d, qs[32], the Q2_0 code layout (value = code - 1)
+#define DP_Q4_1    12  // 40-byte step = two 20-byte blocks (d|m, 16 nibble codes each; w = code*d + m)
 
 #define KS     64            // K per step
 #define KS_PAD 8             // f16 padding per LDS row
@@ -107,6 +109,7 @@ template <> struct Raw<DP_IQ3_S>    { uint32_t q[4], sg[2], qh, sc, d; };  // qs
 template <> struct Raw<DP_NVFP4>    { uint32_t w[9]; };                // one super block (4-byte aligned)
 template <> struct Raw<DP_Q2_0>     { uint32_t q[4], d; };             // qs re-aligned to dwords, d f16 in bits 0..15
 template <> struct Raw<DP_PQ2_0>    { uint32_t q[4], d; };             // the half block of one step, as Q2_0
+template <> struct Raw<DP_Q4_1>     { uint32_t w[10]; };               // two 20-byte blocks (4-aligned)
 
 template <int ND>
 static __device__ __forceinline__ void ld_dw_aligned(const uint8_t * p, uint32_t (&d)[ND]) {
@@ -335,6 +338,8 @@ static __device__ __forceinline__ Raw<FMT> fetch(const uint8_t * row, uint32_t s
             r.d = *(const uint32_t *) b & 0xFFFFu;
             ld_dw_off2(b + h, r.q);
         }
+    } else if constexpr (FMT == DP_Q4_1) {
+        ld_dw_aligned(row + (size_t) s * 40, r.w);
     } else if constexpr (FMT == DP_IQ4_XS) {
         const uint8_t * sb = row + (size_t) (s >> 2) * 136;
         const uint32_t  p  = s & 3;
@@ -518,6 +523,21 @@ static __device__ __forceinline__ void prepare(const Raw<FMT> & r, uint32_t s, P
             o.mn[kk] = 0.0f;
         }
         o.bias = 1.0f;
+    } else if constexpr (FMT == DP_Q4_1) {
+        // block a: w[0] = d | m, codes w[1..4] (slice 0 low nibbles, 1 high); block b: w[5], w[6..9] (slices 2, 3);
+        // weight = code * d + m
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            o.c[i]      = r.w[1 + i] & M;
+            o.c[4 + i]  = (r.w[1 + i] >> 4) & M;
+            o.c[8 + i]  = r.w[6 + i] & M;
+            o.c[12 + i] = (r.w[6 + i] >> 4) & M;
+        }
+        o.sc[0] = o.sc[1] = f16_lo(r.w[0]);
+        o.mn[0] = o.mn[1] = f16_hi(r.w[0]);
+        o.sc[2] = o.sc[3] = f16_lo(r.w[5]);
+        o.mn[2] = o.mn[3] = f16_hi(r.w[5]);
+        o.bias  = 0.0f;
     } else if constexpr (FMT == DP_IQ4_XS) {
         // block 2p: q0 (slice 0 low nibbles, 1 high); block 2p+1: q1 (slices 2, 3)
         const uint32_t p   = s & 3;
@@ -869,7 +889,8 @@ static constexpr int dp_rf_m128_sb(int fmt) {
     X(iq3_s, DP_IQ3_S)               \
     X(nvfp4, DP_NVFP4)               \
     X(q2_0, DP_Q2_0)                 \
-    X(pq2_0, DP_PQ2_0)
+    X(pq2_0, DP_PQ2_0)               \
+    X(q4_1, DP_Q4_1)
 
 // <fmt>_m<rows>_w<waves>_f<column fragments per wave>[_sb: B lane-half pairs]
 #define DP_INST(fname, FMT)                                                         \
@@ -899,6 +920,7 @@ DP_INST_M128(q3_k, DP_Q3_K)
 DP_INST_M128(nvfp4, DP_NVFP4)
 DP_INST_M128(q2_0, DP_Q2_0)
 DP_INST_M128(pq2_0, DP_PQ2_0)
+DP_INST_M128(q4_1, DP_Q4_1)
 
 // m128_w8_f2_sb: Q4_K, Q5_K, Q6_K (see dp_rf_m128_sb)
 #define DP_INST_M128_SB(fname, FMT) \
@@ -907,6 +929,7 @@ DP_INST_M128_SB(q4_k, DP_Q4_K)
 DP_INST_M128_SB(q4_k_r64, DP_Q4_K_R64)
 DP_INST_M128_SB(q5_k, DP_Q5_K)
 DP_INST_M128_SB(q6_k, DP_Q6_K)
+DP_INST_M128_SB(q4_1, DP_Q4_1)
 
 // x (f32, n elements) -> f16 x * 2^-6 (kXs), for the matmuls' shared f16 activation copy (published with
 // scale_log2 = 6). Four elements per thread; any n.

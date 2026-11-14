@@ -2,7 +2,7 @@
 // Proprietary and confidential. Distributed only as compiled binaries under the
 // 1bit Binary License (LICENSE-BINARY).
 
-// Prompt-batch dense matmuls on K-quant (Q3_K..Q6_K) / IQ4 / Q8_0 / NVFP4 / Q2_0 / PrismML PQ2_0 weights for any token count
+// Prompt-batch dense matmuls on K-quant (Q3_K..Q6_K) / IQ4 / Q8_0 / NVFP4 / Q2_0 / Q4_1 / PrismML PQ2_0 weights for any token count
 // (kernels/hrx_dense_prefill.hip):
 //
 //   hip.dense_prefill.swiglu  gate = MUL_MAT(Wg, x), up = MUL_MAT(Wu, x), out = SWIGLU(gate, up) with Wg and Wu
@@ -153,6 +153,7 @@ const char * format_name(ggml_type type) {
         case GGML_TYPE_NVFP4: return "nvfp4";
         case GGML_TYPE_Q2_0: return "q2_0";
         case GGML_TYPE_PQ2_0: return "pq2_0";
+        case GGML_TYPE_Q4_1: return "q4_1";
         default: return nullptr;
     }
 }
@@ -418,8 +419,8 @@ bool tile_registered(ggml_type type, const Tile & t, bool swiglu) {
         return false;  // not built (see mm_tile)
     }
     if (!swiglu && t.mt == 128 && t.nf == 2 && t.sb && type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
-        type != GGML_TYPE_Q6_K) {
-        return false;  // m128_w8_f2_sb is built for these three only
+        type != GGML_TYPE_Q6_K && type != GGML_TYPE_Q4_1) {
+        return false;  // m128_w8_f2_sb is built for these four only
     }
     return true;
 }
@@ -440,7 +441,7 @@ void register_kernels() {
     const auto & swiglu_tiles = kSwigluTiles;
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
                             GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S, GGML_TYPE_NVFP4, GGML_TYPE_Q2_0,
-                            GGML_TYPE_PQ2_0 }) {
+                            GGML_TYPE_PQ2_0, GGML_TYPE_Q4_1 }) {
         for (const Tile & t : mm_tiles) {
             if (!tile_registered(type, t, false)) {
                 continue;

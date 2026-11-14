@@ -6,7 +6,8 @@
 // (kernels/dense_decode_kquant.hip).
 //
 // Pattern: gate = MUL_MAT(Wg, x), up = MUL_MAT(Wu, x), out = SWIGLU(gate, up) (split GLU), with
-// Wg and Wu unmodified GGUF Q4_K, Q5_K or NVFP4, one token. The activation is the shared block_q8_1_x4 copy of x
+// Wg and Wu unmodified GGUF Q4_K, Q5_K or NVFP4 / Q2_0, or both Q4_1, one token. The activation is
+// the shared block_q8_1_x4
 // (the one rmsnorm_binary_q8_1_x4 publishes, or a standalone quantize). The kernel also publishes
 // its output as a block_q8_1_x4 alternate when a Q4_K/Q6_K projection reads it, so the down
 // projection skips its own quantize, as the Loom kernel it replaces does.
@@ -20,6 +21,8 @@
 #include "ggml.h"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -33,15 +36,49 @@ constexpr const char * kQ4Q5 = "dense_q4k_q5k_swiglu_q8_decode";
 constexpr const char * kQ5Q4 = "dense_q5k_q4k_swiglu_q8_decode";
 constexpr const char * kNV   = "dense_nvfp4_swiglu_q8_decode";
 constexpr const char * kQ2   = "dense_q2_0_swiglu_q8_decode";
+// Q4_1 gate/up (kernels/q41_decode.hip): 32 rows per workgroup, 32 / 16 / 8 waves. GGML_HRX_HIP_Q41_SWIGLU=<symbol>
+// picks one; default by K (see q41_variant).
+struct Q41Variant {
+    const char * symbol;
+    uint32_t     waves;
+};
+constexpr Q41Variant kQ41Variants[] = {
+    { "q41_swiglu_w32r1u1", 32 }, { "q41_swiglu_w32r1u3", 32 }, { "q41_swiglu_w16r2u1", 16 }, { "q41_swiglu_w8r4u1", 8 },
+};
+constexpr const char * kQ41CodeObject = "q41_decode";
+
+const Q41Variant & q41_variant(int64_t K) {
+    static const Q41Variant * forced = [] {
+        const char * env = std::getenv("GGML_HRX_HIP_Q41_SWIGLU");
+        for (const Q41Variant & v : kQ41Variants) {
+            if (env != nullptr && std::strcmp(env, v.symbol) == 0) {
+                return &v;
+            }
+        }
+        return static_cast<const Q41Variant *>(nullptr);
+    }();
+    if (forced != nullptr) {
+        return *forced;
+    }
+    return K <= 1024 ? kQ41Variants[0] : kQ41Variants[1];
+}
+
 // Only used to fill CommonMulMatMatch::kernel; the match itself does not depend on it.
 constexpr KernelCatalogRef kAnyMulMatKernel = hip_kernel_ref(kQ4Q4);
 
 bool supported_type(ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q2_0;
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_NVFP4 ||
+           type == GGML_TYPE_Q2_0 ||
+           (type == GGML_TYPE_Q4_1 && hip_code_object_embedded(kQ41CodeObject));
 }
 
-// Q4_K and Q5_K may be mixed; NVFP4 and Q2_0 only pair with themselves (no kernel mixes them).
+// Q4_1 pairs only with Q4_1 (one kernel family) and only when its code object is embedded;
+// NVFP4 and Q2_0 only pair with themselves (no kernel mixes them); Q4_K / Q5_K mix freely.
 bool supported_pair(ggml_type gate, ggml_type up) {
+    const bool g41 = gate == GGML_TYPE_Q4_1, u41 = up == GGML_TYPE_Q4_1;
+    if (g41 || u41) {
+        return g41 && u41 && hip_code_object_embedded(kQ41CodeObject);
+    }
     for (ggml_type t : { GGML_TYPE_NVFP4, GGML_TYPE_Q2_0 }) {
         if (gate == t || up == t) {
             return gate == t && up == t;
@@ -65,6 +102,21 @@ KernelCatalogRef kernel_for(ggml_type gate, ggml_type up) {
 
 constexpr uint32_t kRowsPerWorkgroup    = 32;
 constexpr uint32_t kThreadsPerWorkgroup = 1024;
+
+template <uint32_t WAVES>
+bool launch_q41_swiglu(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    const auto n = parameters.find("output_size");
+    if (n == parameters.end() || n->second <= 0 || n->second % kRowsPerWorkgroup != 0) {
+        return false;
+    }
+    geometry.workgroup_count = { static_cast<uint32_t>(n->second / kRowsPerWorkgroup), 1, 1 };
+    geometry.workgroup_size  = { 32u * WAVES, 1, 1 };
+    return true;
+}
+
+HipLaunchFunction q41_launch(uint32_t waves) {
+    return waves == 32 ? launch_q41_swiglu<32> : waves == 16 ? launch_q41_swiglu<16> : launch_q41_swiglu<8>;
+}
 
 bool launch_dense_kquant_swiglu(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
     const auto n = parameters.find("output_size");
@@ -162,7 +214,7 @@ bool match_pair(const DispatchMatchContext & context, SwiGLUPair & pair) {
            distinct(*pair.output, *pair.up_weight);
 }
 
-// The q8 copy of the output pays off when a Q4_K/Q6_K projection reads it (the ffn down matmul).
+// The q8 copy of the output pays off when a Q4_K/Q6_K/Q4_1 projection reads it (the ffn down matmul).
 bool has_q8_projection_consumer(const Graph & graph, const Value & output) {
     for (const GraphNode * consumer : graph.index().consumers(output.id)) {
         if (consumer == nullptr || consumer->op != GGML_OP_MUL_MAT || consumer->inputs.size() != 2 ||
@@ -170,7 +222,8 @@ bool has_q8_projection_consumer(const Graph & graph, const Value & output) {
             continue;
         }
         const Value * weight = common_graph_value(graph, consumer->inputs[0]);
-        if (weight != nullptr && (weight->type == GGML_TYPE_Q4_K || weight->type == GGML_TYPE_Q6_K)) {
+        if (weight != nullptr &&
+            (weight->type == GGML_TYPE_Q4_K || weight->type == GGML_TYPE_Q6_K || weight->type == GGML_TYPE_Q4_1)) {
             return true;
         }
     }
@@ -191,7 +244,9 @@ bool match_dense_kquant_swiglu(const DispatchMatchContext & context, DispatchMat
     const size_t q8_bytes = ggml_row_size(GGML_TYPE_Q8_1, pair.output_size);
 
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(kernel_for(pair.gate_weight->type, pair.up_weight->type));
+    dispatch.kernel = make_kernel_specialization(pair.gate_weight->type == GGML_TYPE_Q4_1 ?
+                                                     hip_kernel_ref(q41_variant(pair.input_size).symbol) :
+                                                     kernel_for(pair.gate_weight->type, pair.up_weight->type));
     dispatch.kernel.integer_parameters.emplace("input_size", pair.input_size);
     dispatch.kernel.integer_parameters.emplace("output_size", pair.output_size);
     dispatch.kernel.integer_parameters.emplace("publish_q8", publish_q8 ? 1 : 0);
@@ -240,6 +295,22 @@ void register_hip_dense_kquant_swiglu_dispatch(DispatchRegistryBuilder & registr
             { "output_size" },
             launch_dense_kquant_swiglu,
         });
+    }
+    if (hip_code_object_embedded(kQ41CodeObject)) {
+        for (const Q41Variant & v : kQ41Variants) {
+            register_checked_hip_kernel({
+                v.symbol,
+                kQ41CodeObject,
+                { { "activation", ResourceAccess::Read },
+                  { "gate_weight", ResourceAccess::Read },
+                  { "up_weight", ResourceAccess::Read },
+                  { "output", ResourceAccess::Write },
+                  { "q8_output", ResourceAccess::Write } },
+                { "input_size", "output_size", "publish_q8" },
+                { "output_size" },
+                q41_launch(v.waves),
+            });
+        }
     }
     // Above the Loom gate/up matchers (common.mul_mat_swiglu.* 290..310, kquant swiglu 315).
     registry.add({ "hip.dense_kquant_swiglu", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 330, DispatchSource::Common,

@@ -11,6 +11,9 @@
 // per step. Q4_K: a lane reads 16 code bytes (two sub-blocks' halves) and the matching 32 int8
 // activations; Q6_K: a lane reads 8 l-positions of one 128-value half (8 + 8 bytes of ql, 8 of qh:
 // 32 values in four sub-blocks). Q6_K blocks (210 bytes) are only 2-byte aligned (see rows_dot's UA).
+// Q4_1 (20-byte blocks of 32 values: f16 d, f16 m, 16 bytes of nibbles, w = d q + m): lane `sub` of the
+// eight takes Q4_1 block 8b + sub of the 256-value group b, i.e. one q8_1 group of the activation:
+// d_w d_a sum(q a) + m_w s_a with s_a = d_a sum(a), the q8_1 s half, so x is summed once per input.
 
 #pragma once
 
@@ -20,6 +23,12 @@
 namespace kqd {
 constexpr uint32_t kQ4K  = 0;
 constexpr uint32_t kQ6K  = 1;
+constexpr uint32_t kQ41  = 2;
+
+// Bytes per 256 weights of a format code.
+__device__ __forceinline__ uint32_t group_bytes(uint32_t fmt) {
+    return fmt == kQ6K ? 210u : fmt == kQ41 ? 160u : 144u;
+}
 
 __device__ __forceinline__ float half_lo(uint32_t w) {
     return (float) __builtin_bit_cast(_Float16, (uint16_t) (w & 0xFFFFu));
@@ -71,6 +80,64 @@ __device__ __forceinline__ void q4k_scales(uint32_t s0, uint32_t s1, uint32_t s2
 __device__ __forceinline__ uint32_t q6_signed(uint32_t lo4, uint32_t hi2) {
     const uint32_t raw = lo4 | (hi2 << 4);                                // bytes 0..63
     return (raw ^ 0x20202020u) | (((~raw) & 0x20202020u) * 6u);          // bytes raw - 32 (two's complement)
+}
+
+// One loop step of the Q4_1 dot (see the header): NM matrices (e.g. gate and up) of RPW rows each, rows[m]
+// the first row of matrix m (row stride row_bytes), sharing one load of the activation; U groups of 256
+// values per lane (b0, b0 + 4, ...), groups past nb skipped.
+template <int NM, int RPW, int U>
+__device__ __forceinline__ void q41_step(const uint8_t * __restrict__ act, const uint8_t * const (&rows)[NM],
+                                         size_t row_bytes, uint32_t nb, uint32_t b0, uint32_t sub,
+                                         float (&acc)[NM][RPW]) {
+    uint4    wq[U][NM][RPW];   // d|m, codes 0..11
+    uint32_t wt[U][NM][RPW];   // codes 12..15
+    uint4    alo[U], ahi[U];
+    uint32_t ds[U];
+    bool     valid[U];
+#pragma unroll
+    for (int k = 0; k < U; ++k) {
+        const uint32_t b  = b0 + 4u * k;
+        valid[k]          = k == 0 || b < nb;
+        const uint32_t bs = valid[k] ? b : b0;
+        const uint8_t * ag = act + (size_t) (2u * bs + (sub >> 2)) * 144u;
+        ds[k]              = *(const uint32_t *) (ag + 4u * (sub & 3u));
+        alo[k]             = *(const uint4 *) (ag + 16u + 32u * (sub & 3u));
+        ahi[k]             = *(const uint4 *) (ag + 32u + 32u * (sub & 3u));
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                // 20-byte blocks are 4-byte aligned; gfx1151 runs with unaligned access enabled (see UA below)
+                const uint8_t * blk = rows[m] + r * row_bytes + (size_t) (8u * bs + sub) * 20u;
+                wq[k][m][r]         = *(const uint4 *) blk;
+                wt[k][m][r]         = *(const uint32_t *) (blk + 16u);
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < U; ++k) {
+        if (!valid[k]) {
+            continue;
+        }
+        const float    da      = half_lo(ds[k]), sa = half_hi(ds[k]);
+        const uint32_t a_lo[4] = { alo[k].x, alo[k].y, alo[k].z, alo[k].w };
+        const uint32_t a_hi[4] = { ahi[k].x, ahi[k].y, ahi[k].z, ahi[k].w };
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const uint32_t q[4] = { wq[k][m][r].y, wq[k][m][r].z, wq[k][m][r].w, wt[k][m][r] };
+                int            iq   = 0;
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    iq = __builtin_amdgcn_sudot4(true, (int) a_lo[w], false, (int) (q[w] & 0x0F0F0F0Fu), iq, false);
+                    iq = __builtin_amdgcn_sudot4(true, (int) a_hi[w], false, (int) ((q[w] >> 4) & 0x0F0F0F0Fu), iq,
+                                                 false);
+                }
+                acc[m][r] += half_lo(wq[k][m][r].x) * da * (float) iq + half_hi(wq[k][m][r].x) * sa;
+            }
+        }
+    }
 }
 
 // RPW rows of format F, starting at w_rows (row stride row_bytes), dotted with the q8_1_x4
@@ -134,6 +201,10 @@ __device__ __forceinline__ void rows_dot(const uint8_t * __restrict__ act, const
                               0.5f * dmin * (m_lo * slo + m_hi * shi);
                 }
             }
+        } else if constexpr (F == kQ41) {
+            const uint8_t * rows[1] = { w_rows };
+            float(&acc1)[1][RPW]    = reinterpret_cast<float(&)[1][RPW]>(acc);
+            q41_step<1, RPW, U>(act, rows, row_bytes, nb, b0, sub, acc1);
         } else {
             const uint32_t n  = sub >> 2;   // 128-value half of the block
             const uint32_t t  = sub & 3u;   // l = 8t .. 8t+7

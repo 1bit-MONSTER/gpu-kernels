@@ -7,7 +7,7 @@
 //
 //   y = ADD(MUL_MAT(W, x), residual);  n = MUL(RMS_NORM(y), norm_w)
 //
-// with W unmodified GGUF Q4_K or Q6_K, x one token. One dispatch writes y, n and the
+// with W unmodified GGUF Q4_K, Q6_K or Q4_1, x one token. One dispatch writes y, n and the
 // block_q8_1_x4 copy of n, published as n's Q8_1 alternate so the next projections (the HIP QKV
 // and gate/up kernels, the Loom q8 matmuls) read it without their own quantize. On Qwen3 this
 // takes the attention output projection with ffn_norm, and the ffn down projection with the next
@@ -175,7 +175,8 @@ bool match_gemv_add_norm(const DispatchMatchContext & context, DispatchMatch & m
     const Value * x  = value_of(graph, root->inputs[1]);
     const Value * mo = value_of(graph, root->output);
     if (w == nullptr || x == nullptr || mo == nullptr ||
-        (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K) || !w->contiguous || w->alias_source.value >= 0 ||
+        (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q4_1) || !w->contiguous ||
+        w->alias_source.value >= 0 ||
         w->ne[2] != 1 || w->ne[3] != 1) {
         return false;
     }
@@ -268,7 +269,7 @@ bool match_gemv_add_norm(const DispatchMatchContext & context, DispatchMatch & m
     auto & ip       = dispatch.kernel.integer_parameters;
     ip.emplace("K", K);
     ip.emplace("N", N);
-    ip.emplace("fmt", w->type == GGML_TYPE_Q6_K ? 1 : 0);
+    ip.emplace("fmt", w->type == GGML_TYPE_Q6_K ? 1 : w->type == GGML_TYPE_Q4_1 ? 2 : 0);
     ip.emplace("eps_bits", static_cast<int64_t>(eps_bits));
     dispatch.bindings.push_back(activation);
     dispatch.bindings.push_back({ w->id, 0, w->byte_count });

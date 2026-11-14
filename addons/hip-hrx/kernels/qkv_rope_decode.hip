@@ -10,7 +10,7 @@
 //
 // Head size 128, NEOX rope over all 128 dims (theta_i = freq_scale * pos * theta_scale^i, the same
 // running product ggml's CPU rope cache uses), per-head RMS norm over 128 values.
-// Weights: unmodified GGUF rows, Q4_K (144-byte blocks) or Q6_K (210-byte blocks), chosen per
+// Weights: unmodified GGUF rows, Q4_K (144-byte blocks), Q6_K (210-byte blocks) or Q4_1 (20-byte blocks of 32), chosen per
 // projection. Activation: block_q8_1_x4 (per 128 values: halves d0 s0 d1 s1 d2 s2 d3 s3, then 128 int8),
 // as ggml-hrx's rmsnorm_binary_q8_1_x4 publishes it.
 //
@@ -67,7 +67,7 @@ __device__ __forceinline__ void qkv_rope_decode(
     } else {
         section = 2; local0 = row0 - q_rows - kv_rows; w = wv; fmt = (formats >> 8) & 0xFu;
     }
-    const uint32_t row_bytes = nb * (fmt == kQ6K ? 210u : 144u);
+    const uint32_t row_bytes = nb * group_bytes(fmt);
     const uint8_t * w_rows   = w + (size_t) (local0 + wave * RPW) * row_bytes;
 
     float acc[RPW];
@@ -77,6 +77,8 @@ __device__ __forceinline__ void qkv_rope_decode(
     }
     if (fmt == kQ6K) {
         rows_dot<kQ6K, RPW, U>(act, w_rows, row_bytes, nb, lane, acc);
+    } else if (fmt == kQ41) {
+        rows_dot<kQ41, RPW, U>(act, w_rows, row_bytes, nb, lane, acc);
     } else {
         rows_dot<kQ4K, RPW, U>(act, w_rows, row_bytes, nb, lane, acc);
     }
@@ -182,7 +184,7 @@ __device__ __forceinline__ void qkv_rope_decode(
 // Bindings: q8_1_x4 activation, Wq, Wk, Wv, q_norm (f32[128]), k_norm (f32[128]), positions (i32[1]),
 // k cache index, v cache index (i32 or i64 by flags bit 0), q_out (f32[128 Hq]), k_scratch
 // (f32[128 Hkv]), k cache (f16), v cache (f16), counters (u32[Hq + Hkv], zero at entry).
-// Parameters: K (multiple of 256), Hq, Hkv, formats (q | k << 4 | v << 8; 0 Q4_K, 1 Q6_K),
+// Parameters: K (multiple of 256), Hq, Hkv, formats (q | k << 4 | v << 8; 0 Q4_K, 1 Q6_K, 2 Q4_1),
 // rms eps, rope theta_scale, rope freq_scale (f32 bit patterns), k/v cache row and head strides in
 // elements, flags. Grid: 128 (Hq + 2 Hkv) / (WAVES RPW) workgroups of 32 WAVES threads.
 #define QKV_ROPE_DECODE(NAME, WAVES, RPW, U)                                                                     \

@@ -8,7 +8,7 @@
 //   K: MUL_MAT(Wk, x) -> RESHAPE [128, Hkv, 1] -> RMS_NORM -> MUL(k_norm) -> ROPE -> layout* -> SET_ROWS(k cache)
 //   V: MUL_MAT(Wv, x) -> layout* -> SET_ROWS(v cache)
 //
-// all reading the same x, with Wq/Wk/Wv unmodified GGUF Q4_K or Q6_K, f16 caches, one token. The
+// all reading the same x, with Wq/Wk/Wv unmodified GGUF Q4_K, Q6_K or Q4_1, f16 caches, one token. The
 // whole block becomes one dispatch (it was eight on Qwen3-0.6B: three projections, two norms, two
 // ropes and the V cache write). Root: whichever of the three projections comes first in the
 // graph; every other node of the block comes after it, and their inputs (positions, cache indices,
@@ -125,7 +125,8 @@ bool ready(const DispatchMatchContext & context, ValueId id) {
 }
 
 bool weight_ok(const Value * w, int64_t k, int64_t n) {
-    return w != nullptr && (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K) && w->contiguous &&
+    return w != nullptr && (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q4_1) &&
+           w->contiguous &&
            w->alias_source.value < 0 && w->ne[0] == k && w->ne[1] == n && w->ne[2] == 1 && w->ne[3] == 1;
 }
 
@@ -383,7 +384,7 @@ bool match_qkv_rope(const DispatchMatchContext & context, DispatchMatch & match)
     const ValueId  counters      = next_value();
     match.completion_counter_requests.push_back({ counters, "hip.qkv_rope.completion_counters", counter_count });
 
-    auto fmt = [](const Value * w) { return w->type == GGML_TYPE_Q6_K ? 1 : 0; };
+    auto fmt = [](const Value * w) { return w->type == GGML_TYPE_Q6_K ? 1 : w->type == GGML_TYPE_Q4_1 ? 2 : 0; };
     auto bits = [](float f) {
         uint32_t u;
         std::memcpy(&u, &f, 4);

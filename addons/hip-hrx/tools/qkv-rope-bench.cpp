@@ -98,7 +98,7 @@ hrx_buffer_t device_buffer(hrx_device_t device, size_t size) {
 }
 
 uint32_t format_code(ggml_type t) {
-    return t == GGML_TYPE_Q6_K ? 1u : 0u;
+    return t == GGML_TYPE_Q6_K ? 1u : t == GGML_TYPE_Q4_1 ? 2u : 0u;
 }
 
 }  // namespace
@@ -264,7 +264,7 @@ int main(int argc, char ** argv) {
     // ---- reference (layer index 0 of `layers`)
     auto proj_ref = [&](const Tensor & w, uint32_t rows, std::vector<double> & out) {
         const auto * tr     = ggml_get_type_traits(w.type);
-        const size_t rb     = (K / 256) * ggml_type_size(w.type);
+        const size_t rb     = ggml_row_size(w.type, K);
         std::vector<float> row(K), wz(K);
         std::vector<uint8_t> zrow(rb);
         // q8_1 s term (see dense-decode-bench): the Q4_K kernel takes its min term from s.
@@ -286,10 +286,17 @@ int main(int argc, char ** argv) {
             for (uint32_t i = 0; i < K; ++i) {
                 acc += (double) row[i] * xq[i];
             }
-            if (w.type == GGML_TYPE_Q4_K) {
+            if (w.type == GGML_TYPE_Q4_K || w.type == GGML_TYPE_Q4_1) {
+                // codes zeroed: the dequantized value of each 32-value block is its min / offset term
                 std::memcpy(zrow.data(), src, rb);
-                for (uint32_t b = 0; b < K / 256; ++b) {
-                    std::memset(zrow.data() + b * 144 + 16, 0, 128);
+                if (w.type == GGML_TYPE_Q4_1) {
+                    for (uint32_t b = 0; b < K / 32; ++b) {
+                        std::memset(zrow.data() + b * 20 + 4, 0, 16);
+                    }
+                } else {
+                    for (uint32_t b = 0; b < K / 256; ++b) {
+                        std::memset(zrow.data() + b * 144 + 16, 0, 128);
+                    }
                 }
                 tr->to_float(zrow.data(), wz.data(), K);
                 for (uint32_t blk = 0; blk < K / 32; ++blk) {

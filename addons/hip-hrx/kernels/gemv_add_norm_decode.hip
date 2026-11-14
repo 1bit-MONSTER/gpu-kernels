@@ -8,7 +8,7 @@
 //   normed = y / sqrt(mean(y^2) + eps) * norm_w     (f32 [N])
 //   q8     = block_q8_1_x4(normed)                  (the activation the next projections read)
 //
-// W: unmodified GGUF Q4_K or Q6_K rows [N][K/256]; x: block_q8_1_x4 (kq_dot.h). Each workgroup
+// W: unmodified GGUF Q4_K, Q6_K or Q4_1 rows [N][K/256 groups]; x: block_q8_1_x4 (kq_dot.h). Each workgroup
 // computes ROWS rows of y; the last workgroup to finish (one completion counter, zeroed by the
 // runtime before every program execution) normalizes the whole vector and quantizes it.
 // A thread reads residual[r] before it writes y[r], so y may be the residual buffer itself.
@@ -36,7 +36,7 @@ __device__ __forceinline__ void gemv_add_norm(const uint8_t * __restrict__ act, 
     const uint32_t wave      = threadIdx.x >> 5;
     const uint32_t row0      = blockIdx.x * ROWS;
     const uint32_t nb        = K >> 8;
-    const uint32_t row_bytes = nb * (fmt == kQ6K ? 210u : 144u);
+    const uint32_t row_bytes = nb * group_bytes(fmt);
     const uint8_t * w_rows   = w + (size_t) (row0 + wave * RPW) * row_bytes;
 
     float acc[RPW];
@@ -46,6 +46,8 @@ __device__ __forceinline__ void gemv_add_norm(const uint8_t * __restrict__ act, 
     }
     if (fmt == kQ6K) {
         rows_dot<kQ6K, RPW, U, UA>(act, w_rows, row_bytes, nb, lane, acc);
+    } else if (fmt == kQ41) {
+        rows_dot<kQ41, RPW, U>(act, w_rows, row_bytes, nb, lane, acc);
     } else {
         rows_dot<kQ4K, RPW, U>(act, w_rows, row_bytes, nb, lane, acc);
     }
@@ -105,7 +107,7 @@ __device__ __forceinline__ void gemv_add_norm(const uint8_t * __restrict__ act, 
 
 // Bindings: q8_1_x4 activation (K values), W, residual (f32 [N]), y (f32 [N]), norm_w (f32 [N]),
 // normed (f32 [N]), q8 output (block_q8_1_x4 of N values), counter (u32, zero at entry).
-// Parameters: K (multiple of 256), N (multiple of ROWS and of 128), fmt (0 Q4_K, 1 Q6_K), rms eps
+// Parameters: K (multiple of 256), N (multiple of ROWS and of 128), fmt (0 Q4_K, 1 Q6_K, 2 Q4_1), rms eps
 // (f32 bit pattern). Grid: N / (WAVES RPW) workgroups of 32 WAVES threads.
 #define GEMV_ADD_NORM(NAME, WAVES, RPW, U)                                                                      \
     extern "C" __global__ void __launch_bounds__(32 * WAVES) HRX_SYM(NAME)(                                              \

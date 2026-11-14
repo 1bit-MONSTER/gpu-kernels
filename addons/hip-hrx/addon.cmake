@@ -159,3 +159,10 @@ target_link_libraries(ggml-hrx-qsa-attn-select-bench PRIVATE hrx::hrx ggml-base)
 target_include_directories(ggml-hrx-qsa-attn-select-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(ggml-hrx-qsa-attn-select-bench PRIVATE cxx_std_17)
 add_dependencies(ggml-hrx-qsa-attn-select-bench ggml-hrx-hip-code-objects)
+# ggml-hrx-q41-decode-bench: standalone check + timing of kernels/q41_decode.hip on real GGUF Q4_1 tensors, against
+# ggml-cpu's own Q4_1 x Q8_1 vec_dot.
+add_executable(ggml-hrx-q41-decode-bench "${CMAKE_CURRENT_LIST_DIR}/tools/q41-decode-bench.cpp" hip/hip-code-objects.cpp)
+target_link_libraries(ggml-hrx-q41-decode-bench PRIVATE hrx::hrx ggml-base ggml-cpu)
+target_include_directories(ggml-hrx-q41-decode-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(ggml-hrx-q41-decode-bench PRIVATE cxx_std_17)
+add_dependencies(ggml-hrx-q41-decode-bench ggml-hrx-hip-code-objects)

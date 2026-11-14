@@ -98,7 +98,7 @@ hrx_buffer_t device_buffer(hrx_device_t device, size_t size) {
 }
 
 uint32_t format_code(ggml_type t) {
-    return t == GGML_TYPE_Q6_K ? 1u : 0u;
+    return t == GGML_TYPE_Q6_K ? 1u : t == GGML_TYPE_Q4_1 ? 2u : 0u;
 }
 
 }  // namespace
@@ -152,7 +152,7 @@ int main(int argc, char ** argv) {
     }
     std::fclose(f);
     gguf_free(g);
-    const uint32_t K = (uint32_t) (wt[0].bytes.size() / N / ggml_type_size(wt[0].type) * 256);
+    const uint32_t K = (uint32_t) (wt[0].bytes.size() / N / ggml_type_size(wt[0].type) * ggml_blck_size(wt[0].type));
     std::printf("%s %s layer %d: %s K=%u N=%u eps=%g; symbol %s\n", arch.c_str(), which.c_str(), layer,
                 ggml_type_name(wt[0].type), K, N, eps, symbol.c_str());
 
@@ -232,7 +232,7 @@ int main(int argc, char ** argv) {
 
     // reference
     const auto *        tr = ggml_get_type_traits(wt[0].type);
-    const size_t        rbytes = (K / 256) * ggml_type_size(wt[0].type);
+    const size_t        rbytes = ggml_row_size(wt[0].type, K);
     std::vector<float>  row(K), wz(K);
     std::vector<uint8_t> zrow(rbytes);
     std::vector<double> sdelta(K / 32), ry(N), rn(N);
@@ -252,10 +252,17 @@ int main(int argc, char ** argv) {
         for (uint32_t i = 0; i < K; ++i) {
             a += (double) row[i] * xq[i];
         }
-        if (wt[0].type == GGML_TYPE_Q4_K) {
+        if (wt[0].type == GGML_TYPE_Q4_K || wt[0].type == GGML_TYPE_Q4_1) {
+            // codes zeroed: the dequantized value of each 32-value block is its min / offset term
             std::memcpy(zrow.data(), src, rbytes);
-            for (uint32_t b = 0; b < K / 256; ++b) {
-                std::memset(zrow.data() + b * 144 + 16, 0, 128);
+            if (wt[0].type == GGML_TYPE_Q4_1) {
+                for (uint32_t b = 0; b < K / 32; ++b) {
+                    std::memset(zrow.data() + b * 20 + 4, 0, 16);
+                }
+            } else {
+                for (uint32_t b = 0; b < K / 256; ++b) {
+                    std::memset(zrow.data() + b * 144 + 16, 0, 128);
+                }
             }
             tr->to_float(zrow.data(), wz.data(), K);
             for (uint32_t blk = 0; blk < K / 32; ++blk) {

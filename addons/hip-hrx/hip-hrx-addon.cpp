@@ -67,6 +67,7 @@ void ggml_hrx_hip_addon_register(DispatchRegistryBuilder & registry) {
     register_hip_kquant_tokens_dispatch(registry);
     register_hip_ptq1_dispatch(registry);
     register_hip_dflash_select_dispatch(registry);
+    register_hip_q41_gemv_dispatch(registry);
     // every registration above against its compiled code object, before any graph is scheduled
     check_hip_kernel_abis();
 }
