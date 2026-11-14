@@ -22,6 +22,11 @@
 #
 # Runs are declared per probe below, because the knob each probe tests is read once per process (static), so the two
 # settings are two runs rather than two cases.
+#
+# MANUAL ONLY: no workflow runs this script (gpu-kernels has no CI of its own, and the engine's hrx_build builds the
+# add-on but not these probes). Run it by hand after changing any tile or matcher decision in dispatch-hip-dense-prefill.cpp:
+# gpu-kernels#84 found swiglu-tile-probe red since #79 (its decode section still asserted the _sb-only m64 tile), and
+# the registration gap it now checks for had already shipped to main.
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)

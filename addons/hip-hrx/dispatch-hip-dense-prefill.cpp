@@ -55,6 +55,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <string>
@@ -107,9 +108,19 @@ bool loom_aligned(int64_t tokens) {
 // the file mapping and read stored by decode) that kernel was 69 % of a 512-token ubatch; with these kernels
 // instead the 2k-token prefill went 410 -> 489 tok/s at ubatch 512 (503 at 1024), KLD vs the q8_1_x4 path
 // 0.000248 over 16 x 512 wikitext tokens (same top token 99.27 %), and no packed copy (Q4K-PREFILL, 2026-11-14).
+// GGML_HRX_HIP_DENSE_PREFILL_Q4K_STORED=0 restores the routing before this rule (every 256-aligned Q4_K batch to Loom,
+// including the stored-read weights its q8_1_x4 kernel takes): one variable to bisect a regression with. Default 1.
+bool q4k_stored_enabled() {
+    static const bool value = [] {
+        const char * env = std::getenv("GGML_HRX_HIP_DENSE_PREFILL_Q4K_STORED");
+        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
+    }();
+    return value;
+}
+
 bool loom_fast(const Value & weight, bool swiglu) {
     if (weight.type == GGML_TYPE_Q4_K) {
-        return !q4k_aligned_prefill_reads_stored(weight);
+        return !q4k_stored_enabled() || !q4k_aligned_prefill_reads_stored(weight);
     }
     return !swiglu && weight.type == GGML_TYPE_Q6_K;
 }
@@ -300,7 +311,8 @@ int64_t group_m(const Tile & t, int64_t K, int64_t tokens) {
 // mm_tile() takes the plain m128_w8_f2 tile for those formats. The plain m128 swiglu tile is built for every format
 // (kernels/hrx_dense_prefill.hip, DP_INST), and dense-prefill-bench was run per format on this box's real GGUF tensors
 // (q4_k/q5_k/q6_k/iq4_xs/q8_0/iq4_nl/q3_k/iq3_s): plain bad=0 and byte-identical to _sb on every output value.
-// The <256-token m64 branch keeps _sb because DP_INST instantiates m64_w8_f1 only with _sb (there is no plain build).
+// The <256-token m64 branch follows the same sb rule: both m64_w8_f1 builds exist since gpu-kernels#79 (and both are
+// registered since #84, see kSwigluTiles).
 Tile swiglu_tile(ggml_type type, int64_t tokens) {
     const bool sb = m128_sb(type);
     // gpu-kernels#76: the <256-token branch used to hardcode `true` because DP_INST built m64_w8_f1 only
@@ -381,6 +393,37 @@ const char * intern(const std::string & s) {
     return strings->emplace(s, s).first->second.c_str();
 }
 
+// The tiles register_kernels() registers per format; swiglu-tile-probe asserts that every tile mm_tile() and
+// swiglu_tile() can return is one of them (a tile the helpers ask for but nobody registered fails at run time with
+// "cataloged kernel ... is not available in the active corpus": gpu-kernels#79's plain m64 swiglu tile, until #84).
+// The plain 128-row swiglu tile is built for every format (kernels/hrx_dense_prefill.hip, DP_INST) but was never
+// registered because nothing could ask for it: swiglu_tile() returned sb=true unconditionally (engine#1064). Both
+// 64-row swiglu builds exist since #79.
+constexpr Tile kMmTiles[]     = { { 64, 4, 2, false }, { 64, 8, 2, true }, { 128, 4, 1, false }, { 128, 8, 2, false },
+                                  { 128, 8, 2, true } };
+constexpr Tile kSwigluTiles[] = { { 128, 8, 1, true }, { 128, 8, 1, false }, { 64, 8, 1, true }, { 64, 8, 1, false } };
+
+// Whether register_kernels() registers tile t of this format (the build exclusions of kernels/hrx_dense_prefill.hip).
+bool tile_registered(ggml_type type, const Tile & t, bool swiglu) {
+    const Tile * begin = swiglu ? std::begin(kSwigluTiles) : std::begin(kMmTiles);
+    const Tile * end   = swiglu ? std::end(kSwigluTiles) : std::end(kMmTiles);
+    bool         listed = false;
+    for (const Tile * c = begin; c != end; ++c) {
+        listed = listed || (c->mt == t.mt && c->nw == t.nw && c->nf == t.nf && c->sb == t.sb);
+    }
+    if (!listed) {
+        return false;
+    }
+    if (!swiglu && type == GGML_TYPE_IQ3_S && t.mt == 128 && t.nf == 2) {
+        return false;  // not built (see mm_tile)
+    }
+    if (!swiglu && t.mt == 128 && t.nf == 2 && t.sb && type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
+        type != GGML_TYPE_Q6_K) {
+        return false;  // m128_w8_f2_sb is built for these three only
+    }
+    return true;
+}
+
 void register_kernels() {
     static bool done = false;
     if (done) {
@@ -393,25 +436,14 @@ void register_kernels() {
                           { "n" },
                           { "n" },
                           launch_convert });
-    const Tile mm_tiles[]     = { { 64, 4, 2, false }, { 64, 8, 2, true }, { 128, 4, 1, false }, { 128, 8, 2, false },
-                                  { 128, 8, 2, true } };
-    // The plain 128-row swiglu tile is built for every format (kernels/hrx_dense_prefill.hip, DP_INST) but was never
-    // registered because nothing could ask for it: swiglu_tile() returned sb=true unconditionally (engine#1064).
-    // The 64-row tile has both builds since gpu-kernels#79 (DP_INST: m64_w8_f1 and m64_w8_f1_sb), and swiglu_tile()
-    // asks for the plain one below 256 tokens wherever the m128 _sb knob does not govern the format. #79 left it
-    // unregistered, so every HIP swiglu batch under 256 tokens failed to resolve ("cataloged kernel ... is not
-    // available in the active corpus"; 1bit serve's warm-up returned 500 on Qwen3.8-27B, 2026-11-14).
-    const Tile swiglu_tiles[] = { { 128, 8, 1, true }, { 128, 8, 1, false }, { 64, 8, 1, true }, { 64, 8, 1, false } };
+    const auto & mm_tiles = kMmTiles;
+    const auto & swiglu_tiles = kSwigluTiles;
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
                             GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S, GGML_TYPE_NVFP4, GGML_TYPE_Q2_0,
                             GGML_TYPE_PQ2_0 }) {
         for (const Tile & t : mm_tiles) {
-            if (type == GGML_TYPE_IQ3_S && t.mt == 128 && t.nf == 2) {
-                continue;  // not built (see mm_tile)
-            }
-            if (t.mt == 128 && t.nf == 2 && t.sb && type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
-                type != GGML_TYPE_Q6_K) {
-                continue;  // m128_w8_f2_sb is built for these three only
+            if (!tile_registered(type, t, false)) {
+                continue;
             }
             std::vector<const char *> params = shape_parameter_names();
             params.push_back("has_bias");
@@ -430,6 +462,9 @@ void register_kernels() {
                                   launch_for(t) });
         }
         for (const Tile & t : swiglu_tiles) {
+            if (!tile_registered(type, t, true)) {
+                continue;
+            }
             std::vector<const char *> params = shape_parameter_names();
             params.push_back("group_m");
             params.push_back("xs_log2");
@@ -783,7 +818,7 @@ void register_hip_dense_prefill_dispatch(DispatchRegistryBuilder & registry) {
     // which declines exactly these weights (it reads Q4_K only packed), and the 300-level projection pairs and
     // attention output already lost them to 305, so taking them at 306 changes only the kernel. Auto policy only:
     // policy 2 has the 320 entry above, 1 and 0 leave aligned batches to Loom.
-    if (policy() == -1) {
+    if (policy() == -1 && q4k_stored_enabled()) {
         registry.add({ "hip.dense_prefill.mm_q4k_stored", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 306,
                        DispatchSource::Common, match_mm_q4k_stored });
     }
