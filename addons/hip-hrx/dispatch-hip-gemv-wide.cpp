@@ -2,10 +2,17 @@
 // Proprietary and confidential. Distributed only as compiled binaries under the
 // 1bit Binary License (LICENSE-BINARY).
 
-// hip.gemv_wide (Fused MUL_MAT, 330): one-token projection out = MUL_MAT(W, x) whose output is ragged (N not a
+// hip.gemv_wide (Fused MUL_MAT, 329): one-token projection out = MUL_MAT(W, x) whose output is ragged (N not a
 // multiple of 16) or wider than the 262144 rows the Loom one-token matchers bound themselves to, with W
 // unmodified GGUF Q4_K / Q6_K / Q8_0 -> gemv_wide_* (kernels/gemv_wide_decode.hip), x read as block_q8_1_x4.
 // Also any width of a Q4_K weight whose q8_1 input already exists (no standalone quantize; see match_gemv_wide).
+// 329, one below hip.dense_kquant_swiglu (330): since #86 this matcher accepts an ordinary-width Q4_K gate or up
+// projection, so at a tied priority the fused pair stayed fused only because hip-hrx-addon.cpp registers the swiglu
+// matcher first (the registry's stable_sort keeps registration order within a priority). Below it, gemv_wide only
+// sees the projections the fused matcher declines, whatever the order. It must also stay ABOVE hip.dense_prefill.mm,
+// which it has to beat on ragged outputs; that matcher's priority is dynamic (policy() >= 2 ? 320 : 299), so it is
+// 320 under policy 2. The usable band is therefore 321..329: at 320 or below, the prefill mm takes the one-token
+// path back. No literal-priority MUL_MAT matcher sits in 321..329 (add-on or fork).
 //
 // That is ZAYA1's lm_head (Q6_K or Q8_0, 262147 x 2048). Before this matcher it ran on the dense prefill
 // 16-column tile (hip.dense_prefill.mm takes ragged outputs at any token count): one 1-column tile of 2049
@@ -154,7 +161,7 @@ void register_hip_gemv_wide_dispatch(DispatchRegistryBuilder & registry) {
             kLaunches[i],
         });
     }
-    registry.add({ "hip.gemv_wide", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 330, DispatchSource::Common,
+    registry.add({ "hip.gemv_wide", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 329, DispatchSource::Common,
                    match_gemv_wide });
 }
 
