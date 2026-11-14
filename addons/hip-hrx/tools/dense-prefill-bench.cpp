@@ -288,10 +288,13 @@ int main(int argc, char ** argv) {
                     const double e = std::fabs((double) out[i] - ref[i]) / scale;
                     if (!(e <= tol)) ++bad;
                     max_err = std::max(max_err, std::isnan(e) ? 1e30 : e);
-                    // the f16 copy holds out * 2^-6 (kXs in the kernel)
-                    const float o16 = ggml_fp16_to_fp32(out16[i]) * 64.0f;
-                    if (swiglu && !(std::fabs(o16 - out[i]) <= std::fabs(out[i]) * 1e-3f + 64e-7f)) {
-                        if (bad16++ == 0) std::printf("  f16 copy mismatch t=%u n=%u: %g vs %g\n", t, n, o16, out[i]);
+                    // the f16 copy holds out * 2^-6 (kXs in the kernel); only swiglu writes one, so mm never reads
+                    // out16 (it is empty there: reading it was the SIGSEGV every mm run of this bench hit)
+                    if (swiglu) {
+                        const float o16 = ggml_fp16_to_fp32(out16[i]) * 64.0f;
+                        if (!(std::fabs(o16 - out[i]) <= std::fabs(out[i]) * 1e-3f + 64e-7f)) {
+                            if (bad16++ == 0) std::printf("  f16 copy mismatch t=%u n=%u: %g vs %g\n", t, n, o16, out[i]);
+                        }
                     }
                 }
             }

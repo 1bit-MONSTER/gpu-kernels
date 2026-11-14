@@ -22,7 +22,8 @@
 //
 // Which batches they take (GGML_HRX_HIP_DENSE_PREFILL), at least kMinTokens tokens:
 //   unset (auto)  every batch, except where a Loom f16 prefill kernel is faster: 256-aligned batches of
-//                 256..2048 tokens of Q4_K (mm, and gate/up pairs) and Q6_K (mm) weights. Measured, performance
+//                 256..2048 tokens of Q4_K (mm, and gate/up pairs) and Q6_K (mm) weights. A Q4_K weight Loom
+//                 reads stored (its 8-bit-block kernel, not the f16 one; see loom_fast) is taken here too. Measured, performance
 //                 mode: Qwen3-8B pp512 Q4_K/Q6_K Loom f16 2394 tok/s vs these kernels ~2130 at pp507; Qwen3.8-27B
 //                 UD-Q4_K_XL pp512 (Q5_K/IQ4_XS on the Loom q8_1 x4 path, mixed gate/up pairs on the f32 WMMA
 //                 fallback) 360 tok/s Loom vs 498 with every batch here.
@@ -44,6 +45,7 @@
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "dispatch_registration/common/dispatch-mul-mat-id-common.h"
+#include "dispatch_registration/common/dispatch-q4k-packed-tail.h"
 #include "graph/graph-matcher.h"
 #include "graph/op-params.h"
 #include "hip-hrx-addon.h"
@@ -99,12 +101,21 @@ bool loom_aligned(int64_t tokens) {
     return tokens % 256 == 0 && tokens >= 256 && tokens <= 2048;
 }
 
-// Loom has a faster f16 prefill kernel for this format at aligned batches (see the policy note above).
-bool loom_fast(ggml_type type, bool swiglu) {
-    return type == GGML_TYPE_Q4_K || (!swiglu && type == GGML_TYPE_Q6_K);
+// Loom has a faster f16 prefill kernel for this format at aligned batches (see the policy note above). For Q4_K
+// that kernel reads only the packed-rows copy (engine #2137): a weight Loom reads in the stored layout goes to its
+// 8-bit-block q8_1_x4 kernel instead, which is slower than these kernels. On Qwen3.8-27B Q4_K_M (every Q4_K weight in
+// the file mapping and read stored by decode) that kernel was 69 % of a 512-token ubatch; with these kernels
+// instead the 2k-token prefill went 410 -> 489 tok/s at ubatch 512 (503 at 1024), KLD vs the q8_1_x4 path
+// 0.000248 over 16 x 512 wikitext tokens (same top token 99.27 %), and no packed copy (Q4K-PREFILL, 2026-11-14).
+bool loom_fast(const Value & weight, bool swiglu) {
+    if (weight.type == GGML_TYPE_Q4_K) {
+        return !q4k_aligned_prefill_reads_stored(weight);
+    }
+    return !swiglu && weight.type == GGML_TYPE_Q6_K;
 }
 
-bool take(ggml_type type, int64_t tokens, bool swiglu) {
+bool take(const Value & weight, int64_t tokens, bool swiglu) {
+    const ggml_type type = weight.type;
     const int p = policy();
     if (p == 0 || tokens < min_tokens(type)) {
         return false;
@@ -115,7 +126,7 @@ bool take(ggml_type type, int64_t tokens, bool swiglu) {
     if (p == 1) {
         return !loom_aligned(tokens);
     }
-    return !loom_aligned(tokens) || !loom_fast(type, swiglu);
+    return !loom_aligned(tokens) || !loom_fast(weight, swiglu);
 }
 
 const char * format_name(ggml_type type) {
@@ -386,8 +397,11 @@ void register_kernels() {
                                   { 128, 8, 2, true } };
     // The plain 128-row swiglu tile is built for every format (kernels/hrx_dense_prefill.hip, DP_INST) but was never
     // registered because nothing could ask for it: swiglu_tile() returned sb=true unconditionally (engine#1064).
-    // The 64-row tile has no plain build -- m64_w8_f1 is _sb-only in DP_INST -- so it stays single-entry.
-    const Tile swiglu_tiles[] = { { 128, 8, 1, true }, { 128, 8, 1, false }, { 64, 8, 1, true } };
+    // The 64-row tile has both builds since gpu-kernels#79 (DP_INST: m64_w8_f1 and m64_w8_f1_sb), and swiglu_tile()
+    // asks for the plain one below 256 tokens wherever the m128 _sb knob does not govern the format. #79 left it
+    // unregistered, so every HIP swiglu batch under 256 tokens failed to resolve ("cataloged kernel ... is not
+    // available in the active corpus"; 1bit serve's warm-up returned 500 on Qwen3.8-27B, 2026-11-14).
+    const Tile swiglu_tiles[] = { { 128, 8, 1, true }, { 128, 8, 1, false }, { 64, 8, 1, true }, { 64, 8, 1, false } };
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
                             GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S, GGML_TYPE_NVFP4, GGML_TYPE_Q2_0,
                             GGML_TYPE_PQ2_0 }) {
@@ -546,7 +560,7 @@ bool match_swiglu(const DispatchMatchContext & context, DispatchMatch & match) {
     const Graph & graph = context.graph;
     DenseMatMul   root;
     if (!graph.has_index() || !match_dense(graph, context.root_node, root) || root.batched ||
-        !take(root.weight->type, root.T, true)) {
+        !take(*root.weight, root.T, true)) {
         // a flattened multi-sequence batch stays on the mm path: the gate/up pair's own 3-D case is not
         // measured, and widening it would put an untested shape on the fused SwiGLU dispatch
         return false;
@@ -657,7 +671,7 @@ bool match_mm(const DispatchMatchContext & context, DispatchMatch & match) {
     // it at any token count: ZAYA's lm_head has 262147 outputs at 2-4 tokens, where hundreds of nodes would
     // otherwise run on the CPU for a matvec the 16-column tile runs in the ordinary way (census gap 6).
     const bool ragged_output = m.N % 16 != 0;
-    if (!(take(m.weight->type, m.T, false) || (m.batched && policy() != 0) ||
+    if (!(take(*m.weight, m.T, false) || (m.batched && policy() != 0) ||
           (ragged_output && policy() != 0))) {
         return false;
     }
@@ -736,6 +750,17 @@ bool match_mm(const DispatchMatchContext & context, DispatchMatch & match) {
     return true;
 }
 
+// The 306 entry in register_hip_dense_prefill_dispatch: only what the 299 entry cannot win, a 256-aligned Q4_K
+// batch on a weight Loom reads stored.
+bool match_mm_q4k_stored(const DispatchMatchContext & context, DispatchMatch & match) {
+    DenseMatMul m;
+    if (!context.graph.has_index() || !match_dense(context.graph, context.root_node, m) ||
+        m.weight->type != GGML_TYPE_Q4_K || !loom_aligned(m.T) || !q4k_aligned_prefill_reads_stored(*m.weight)) {
+        return false;
+    }
+    return match_mm(context, match);
+}
+
 }  // namespace
 
 void register_hip_dense_prefill_dispatch(DispatchRegistryBuilder & registry) {
@@ -753,6 +778,15 @@ void register_hip_dense_prefill_dispatch(DispatchRegistryBuilder & registry) {
     // Policy 2 (every batch) goes above all of them.
     registry.add({ "hip.dense_prefill.mm", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, policy() >= 2 ? 320 : 299,
                    DispatchSource::Common, match_mm });
+    // mm on a 256-aligned Q4_K batch whose weight Loom reads stored (see loom_fast): the claimant to beat is
+    // common.mul_mat.q4_k_q8_1_x4_prefill (305, the 8-bit-block kernel). 306 is the SSM conv's fused projection,
+    // which declines exactly these weights (it reads Q4_K only packed), and the 300-level projection pairs and
+    // attention output already lost them to 305, so taking them at 306 changes only the kernel. Auto policy only:
+    // policy 2 has the 320 entry above, 1 and 0 leave aligned batches to Loom.
+    if (policy() == -1) {
+        registry.add({ "hip.dense_prefill.mm_q4k_stored", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 306,
+                       DispatchSource::Common, match_mm_q4k_stored });
+    }
 }
 
 }  // namespace ggml::hrx
