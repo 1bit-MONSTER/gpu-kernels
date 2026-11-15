@@ -72,13 +72,21 @@ __device__ __forceinline__ void dequant_block(const uint8_t * __restrict__ base,
 #undef FA_D
 #undef FA_KERNEL_NAME
 
-// Head 128 (Qwen/Llama family): the f16 prompt kernel's WMMA schedule with a q8_0 loader - the scalar body below runs
-// at 6.9 GFLOP/s on this shape (57.1 t/s of prefill at a 29,150-token prompt) against 117 GFLOP/s for the WMMA one, and
-// head 128 is where that 17x was measured. See fa_prompt_q8_wmma.inc for the schedule and the binding contract.
+// Head 128 (Qwen/Llama family) is back on the scalar body (engine#2502). The WMMA schedule (fa_prompt_q8_wmma.inc, #58)
+// is 17x faster here, but in a live llama-server its logits depend on what earlier requests did (fresh server -1.1446,
+// after any request -1.1470 at the same token; it flips a gate KAT answer), while this body is invariant in every state
+// and passes the gate goldens. Every isolated test-backend-ops case passes on the WMMA body too, so the state it reads is
+// outside one call and not found yet. Re-enable it with that found and the gate's kq8/kvq8 rows green.
 #define FA_KERNEL_NAME fa_prompt_q8_d128
 #define FA_D 128u
 #define FA_KVD 128u
-#include "fa_prompt_q8_wmma.inc"
+#define FA_TQ 32u
+#define FA_C 32u
+#define FA_T 256u
+#include "fa_prompt_q8_body.inc"
+#undef FA_T
+#undef FA_C
+#undef FA_TQ
 #undef FA_KVD
 #undef FA_D
 #undef FA_KERNEL_NAME

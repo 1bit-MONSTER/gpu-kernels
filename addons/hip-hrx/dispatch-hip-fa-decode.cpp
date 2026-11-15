@@ -134,7 +134,7 @@ static bool launch_fa_prompt(const std::map<std::string, int64_t> & parameters, 
 // workgroup with 256 threads. It is NOT the scalar body's 32/256 tiling: with the old tile the grid is 4x too wide, the
 // body's inverted tile index (tiles - 1 - blockIdx.x/Hq) underflows for the extra workgroups and they index well past the
 // quantised cache and the output. That mismatch is what the 2026-11-05T09:35 reset ran into.
-static bool launch_fa_prompt_wide(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+[[maybe_unused]] static bool launch_fa_prompt_wide(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
     return launch_fa_prompt_tiled(parameters, geometry, 128, 256);
 }
 
@@ -492,7 +492,7 @@ bool match_fa_prompt_q8(const DispatchMatchContext & context, DispatchMatch & ma
     return match_fa_prompt_q8_impl(context, match, /*q8w=*/false);
 }
 
-bool match_fa_prompt_q8w(const DispatchMatchContext & context, DispatchMatch & match) {
+[[maybe_unused]] bool match_fa_prompt_q8w(const DispatchMatchContext & context, DispatchMatch & match) {
     const Value * k = context.root_node == nullptr ? nullptr : node_source(context.graph, *context.root_node, 1);
     if (k == nullptr || k->ne[0] != kD) { return false; }
     return match_fa_prompt_q8_impl(context, match, /*q8w=*/true);
@@ -613,7 +613,7 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
             { "n_kv", "n_q", "Hq", "Hkv", "scale_bits", "q_row_stride", "q_head_stride", "k_row_blocks", "k_head_blocks",
               "v_row_blocks", "v_head_blocks", "mask_row_stride", "v_f16" },
             { "n_q", "Hq" },
-            launch_fa_prompt_wide,   // WMMA body: 128 query rows per workgroup, not 32
+            launch_fa_prompt,        // scalar body (32 query rows per workgroup) again, engine#2502
         });
         // engine#679 item 3b. Registering the kernel is what makes the plan resolvable: a dispatch naming an id
         // with no definition here is rejected as "kernel not resolvable" before it ever reaches the loader.
@@ -631,8 +631,11 @@ void register_hip_fa_decode_dispatch(DispatchRegistryBuilder & registry) {
                                           { "n_q", "Hq" },
                                           launch_fa_prompt_q8w });
         }
-        registry.add({ "hip.fa_prompt_q8w", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 90,
-                       DispatchSource::Common, match_fa_prompt_q8w });
+        // engine#2502: the q8w matcher (the WMMA body over a q8_0 K tile, #74) is not registered; its kernel stays
+        // registered above so a plan naming it still resolves. Its logits depend on earlier requests in a live server.
+        // Re-add this line with that found and the gate's kq8/kvq8 rows green:
+        //   registry.add({ "hip.fa_prompt_q8w", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 90,
+        //                  DispatchSource::Common, match_fa_prompt_q8w });
         registry.add({ "hip.fa_prompt_q8", GGML_OP_FLASH_ATTN_EXT, DispatchMatchKind::Fused, 89,
                        DispatchSource::Common, match_fa_prompt_q8 });
         // The same kernel also has to claim a FLASH_ATTN_EXT node outside a fused chain: a model graph whose
