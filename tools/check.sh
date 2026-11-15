@@ -61,4 +61,10 @@ ls "$ADDON"/*.cpp | xargs -P "$JOBS" -I{} sh -c '
 
 echo "== fingerprint check"
 python3 "$HERE/fingerprint-check.py" "$OUT/kernels" "$OUT/addon" || exit 1
+
+# Every kernel in the objects just built must have a registry entry: the host can only dispatch an
+# id it has, and an object can contain a kernel no matcher can select (three such gaps were fixed
+# by hand before anything compared the two sets).
+echo "== kernel id check"
+python3 "$HERE/check-kernel-ids.py" --objects "$OUT/kernels" || exit 1
 echo "== check passed"
