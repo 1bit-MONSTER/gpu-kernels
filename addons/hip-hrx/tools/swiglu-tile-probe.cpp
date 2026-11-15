@@ -64,7 +64,7 @@ int main(int argc, char ** argv) {
 
     // 2. every format the knob does not govern takes the plain tile at >=256 tokens, exactly as mm_tile() does
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S,
-                            GGML_TYPE_NVFP4, GGML_TYPE_Q2_0, GGML_TYPE_PQ2_0 }) {
+                            GGML_TYPE_NVFP4, GGML_TYPE_Q2_0, GGML_TYPE_PQ2_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0 }) {
         const Tile t = swiglu_tile(type, 4096);
         expect(t.mt == 128 && t.nw == 8 && t.nf == 1 && !t.sb,
                std::string("ffn ") + format_name(type) + " T=4096 -> " + describe(t) + " (want m128_w8_f1 plain, as mm)");
@@ -74,7 +74,7 @@ int main(int argc, char ** argv) {
     //    the rest (both m64_w8_f1 builds exist since gpu-kernels#79, and both are registered since #84)
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
                             GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S, GGML_TYPE_NVFP4, GGML_TYPE_Q2_0,
-                            GGML_TYPE_PQ2_0 }) {
+                            GGML_TYPE_PQ2_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0 }) {
         const bool governed = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
         const bool sb       = governed && want_sb;
         for (int64_t tokens : { int64_t{ 1 }, int64_t{ 128 }, int64_t{ 255 } }) {
@@ -99,7 +99,7 @@ int main(int argc, char ** argv) {
     int checked = 0, missing = 0;
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
                             GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S, GGML_TYPE_NVFP4, GGML_TYPE_Q2_0,
-                            GGML_TYPE_PQ2_0 }) {
+                            GGML_TYPE_PQ2_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0 }) {
         for (int64_t tokens : { 1, 32, 128, 255, 256, 512, 1024, 2048, 4096 }) {
             const Tile sw = swiglu_tile(type, tokens);
             ++checked;

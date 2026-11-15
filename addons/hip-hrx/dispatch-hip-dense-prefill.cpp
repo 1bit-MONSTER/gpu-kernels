@@ -154,13 +154,14 @@ const char * format_name(ggml_type type) {
         case GGML_TYPE_Q2_0: return "q2_0";
         case GGML_TYPE_PQ2_0: return "pq2_0";
         case GGML_TYPE_Q4_1: return "q4_1";
+        case GGML_TYPE_Q4_0: return "q4_0";  // IQ4_NL's layout, linear code map (MTP heads, e.g. Qwen3.8-27B's)
         default: return nullptr;
     }
 }
 
-// K is consumed in steps of 64; the kernel reads Q3_K / Q6_K / Q8_0 / IQ4_NL rows (110-, 210-, 34-, 18-byte
+// K is consumed in steps of 64; the kernel reads Q3_K / Q6_K / Q8_0 / IQ4_NL / Q4_0 rows (110-, 210-, 34-, 18-byte
 // blocks) with 4-byte loads, so their rows must start 4-byte aligned: an even number of Q3_K / Q6_K
-// superblocks per row (K a multiple of 512), Q8_0 / IQ4_NL K a multiple of 64.
+// superblocks per row (K a multiple of 512), Q8_0 / IQ4_NL / Q4_0 K a multiple of 64.
 bool k_supported(ggml_type type, int64_t k) {
     if (k <= 0 || k > (1 << 20)) {
         return false;
@@ -441,7 +442,7 @@ void register_kernels() {
     const auto & swiglu_tiles = kSwigluTiles;
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
                             GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S, GGML_TYPE_NVFP4, GGML_TYPE_Q2_0,
-                            GGML_TYPE_PQ2_0, GGML_TYPE_Q4_1 }) {
+                            GGML_TYPE_PQ2_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0 }) {
         for (const Tile & t : mm_tiles) {
             if (!tile_registered(type, t, false)) {
                 continue;

@@ -54,6 +54,8 @@ typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 #define DP_NVFP4   9   // 36-byte 64-value super blocks: d[4] UE4M3 (one per 16 values), qs[32] e2m1 nibbles
 #define DP_Q2_0    10  // 18-byte 64-value blocks: f16 d, qs[16] 2-bit codes (value = code - 1)
 #define DP_PQ2_0   11  // PrismML PQ2_0: 34-byte 128-value blocks, f16 d, qs[32], the Q2_0 code layout (value = code - 1)
+#define DP_Q4_0    13  // 18-byte 32-value blocks, f16 d + 16 nibble codes, value = (code - 8) * d: IQ4_NL's layout with a
+                        // linear code map (12 is Q4_1, gpu-kernels#76)
 #define DP_Q4_1    12  // 40-byte step = two 20-byte blocks (d|m, 16 nibble codes each; w = code*d + m)
 
 #define KS     64            // K per step
@@ -104,6 +106,7 @@ template <> struct Raw<DP_Q6_K>     { uint32_t l[16], h[8], sc, d; };  // 2-byte
 template <> struct Raw<DP_Q8_0>     { uint32_t w[17]; };               // two blocks: a 4-aligned, b 2 mod 4
 template <> struct Raw<DP_IQ4_XS>   { uint4 q0, q1; uint32_t d_sh, sl; };
 template <> struct Raw<DP_IQ4_NL>   { uint32_t w[9]; };                // two blocks: a 4-aligned, b 2 mod 4
+template <> struct Raw<DP_Q4_0>     { uint32_t w[9]; };                // as IQ4_NL: two 18-byte blocks per 64-value step
 template <> struct Raw<DP_Q3_K>     { uint32_t hm[8], q[8], sc[3], d; };  // 2-byte aligned fields re-aligned
 template <> struct Raw<DP_IQ3_S>    { uint32_t q[4], sg[2], qh, sc, d; };  // qs, signs re-aligned; qh u16, sc u8, d f16
 template <> struct Raw<DP_NVFP4>    { uint32_t w[9]; };                // one super block (4-byte aligned)
@@ -349,7 +352,7 @@ static __device__ __forceinline__ Raw<FMT> fetch(const uint8_t * row, uint32_t s
         const uint2   a = q[0], b = q[1], c = q[2], d = q[3];
         r.q0               = make_uint4(a.x, a.y, b.x, b.y);
         r.q1               = make_uint4(c.x, c.y, d.x, d.y);
-    } else {  // IQ4_NL
+    } else {  // IQ4_NL, Q4_0 (same 18-byte block layout)
         ld_dw_aligned(row + (size_t) s * 36, r.w);
     }
     return r;
@@ -561,6 +564,25 @@ static __device__ __forceinline__ void prepare(const Raw<FMT> & r, uint32_t s, P
             o.mn[k] = 0.0f;
         }
         o.bias = 128.0f;
+    } else if constexpr (FMT == DP_Q4_0) {
+        // IQ4_NL's layout (block a at byte 0, scale w[0] low; b at byte 18, scale w[4] high) with the linear map:
+        // the raw nibble is the code and bias 8 gives (code - 8) * d, ggml's dequantize_row_q4_0
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t qa = __builtin_amdgcn_alignbit(r.w[i + 1], r.w[i], 16);
+            const uint32_t qb = r.w[5 + i];
+            o.c[i]      = qa & M;
+            o.c[4 + i]  = (qa >> 4) & M;
+            o.c[8 + i]  = qb & M;
+            o.c[12 + i] = (qb >> 4) & M;
+        }
+        o.sc[0] = o.sc[1] = f16_lo(r.w[0]);
+        o.sc[2] = o.sc[3] = f16_hi(r.w[4]);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            o.mn[k] = 0.0f;
+        }
+        o.bias = 8.0f;
     } else {  // IQ4_NL: block a at byte 0 (scale w[0] low, codes from byte 2), b at byte 18 (w[4] high, w[5..8])
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -885,6 +907,7 @@ static constexpr int dp_rf_m128_sb(int fmt) {
     X(q8_0, DP_Q8_0)                 \
     X(iq4_xs, DP_IQ4_XS)             \
     X(iq4_nl, DP_IQ4_NL)             \
+    X(q4_0, DP_Q4_0)                 \
     X(q3_k, DP_Q3_K)                 \
     X(iq3_s, DP_IQ3_S)               \
     X(nvfp4, DP_NVFP4)               \
@@ -916,6 +939,7 @@ DP_INST_M128(q6_k, DP_Q6_K)
 DP_INST_M128(q8_0, DP_Q8_0)
 DP_INST_M128(iq4_xs, DP_IQ4_XS)
 DP_INST_M128(iq4_nl, DP_IQ4_NL)
+DP_INST_M128(q4_0, DP_Q4_0)
 DP_INST_M128(q3_k, DP_Q3_K)
 DP_INST_M128(nvfp4, DP_NVFP4)
 DP_INST_M128(q2_0, DP_Q2_0)
