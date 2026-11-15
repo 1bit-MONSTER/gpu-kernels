@@ -310,6 +310,19 @@ __device__ __forceinline__ void kq_scale_min(uint32_t s0, uint32_t s1, uint32_t 
     }
 }
 
+// Branchless copy of kq_scale_min (the same values): the lane-varying sb < 4 test as a select, so that no
+// divergent branch splits a block step (the batched Q4_K path keeps its loads in one basic block).
+__device__ __forceinline__ void kq_scale_min_sel(uint32_t s0, uint32_t s1, uint32_t s2, uint32_t sb, float & sc,
+                                                 float & m) {
+    const uint32_t sh  = 8u * (sb & 3u);
+    const uint32_t sc0 = (s0 >> sh) & 63u;
+    const uint32_t m0  = (s1 >> sh) & 63u;
+    const uint32_t sc1 = ((s2 >> sh) & 15u) | (((s0 >> (sh + 6u)) & 3u) << 4);
+    const uint32_t m1  = ((s2 >> (sh + 4u)) & 15u) | (((s1 >> (sh + 6u)) & 3u) << 4);
+    sc                 = (float) (sb < 4u ? sc0 : sc1);
+    m                  = (float) (sb < 4u ? m0 : m1);
+}
+
 // The raw bytes one lane reads from one weight block.
 struct Raw {
     uint4 a;  // Q4_K/Q5_K: header (d, dmin, scales); Q6_K: ql; IQ4_XS: x = d | scales_h, y = scales_l; IQ4_NL: x = d
@@ -395,7 +408,7 @@ template <int F> __device__ __forceinline__ Raw load_raw(const uint8_t * blk, ui
     return r;
 }
 
-template <int F> __device__ __forceinline__ Lane unpack(const Raw & r, uint32_t s) {
+template <int F, bool SEL = false> __device__ __forceinline__ Lane unpack(const Raw & r, uint32_t s) {
     Lane           l;
     const uint32_t q[4] = { r.b.x, r.b.y, r.b.z, r.b.w };
     if constexpr (F == kQ4K || F == kQ5K) {
@@ -411,8 +424,13 @@ template <int F> __device__ __forceinline__ Lane unpack(const Raw & r, uint32_t 
             }
         }
         float sc_lo, m_lo, sc_hi, m_hi;
-        kq_scale_min(r.a.y, r.a.z, r.a.w, 2u * j, sc_lo, m_lo);
-        kq_scale_min(r.a.y, r.a.z, r.a.w, 2u * j + 1u, sc_hi, m_hi);
+        if constexpr (SEL) {
+            kq_scale_min_sel(r.a.y, r.a.z, r.a.w, 2u * j, sc_lo, m_lo);
+            kq_scale_min_sel(r.a.y, r.a.z, r.a.w, 2u * j + 1u, sc_hi, m_hi);
+        } else {
+            kq_scale_min(r.a.y, r.a.z, r.a.w, 2u * j, sc_lo, m_lo);
+            kq_scale_min(r.a.y, r.a.z, r.a.w, 2u * j + 1u, sc_hi, m_hi);
+        }
         const float d    = half_lo(r.a.x);
         const float dmin = half_hi(r.a.x);
         l.slo            = d * sc_lo;
@@ -540,6 +558,23 @@ template <int F> constexpr int seg_class() {
     return F == kQ4K || F == kQ5K ? 0 : F == kQ6K ? 1 : F == kQ3K ? 3 : 2;
 }
 
+#ifndef KQT_Q4K_PIPE
+#define KQT_Q4K_PIPE(G) ((G) == 1)
+#endif
+// the pipelined loop unrolled by two (buffers swapped, no copy): mm yes; swiglu no (130+ VGPRs, 10 waves)
+#ifndef KQT_Q4K_UNROLL2
+#define KQT_Q4K_UNROLL2(G) ((G) == 1)
+#endif
+#ifndef KQT_Q4K_DS64
+#define KQT_Q4K_DS64(G) ((G) == 2)
+#endif
+#ifndef KQT_Q4K_PBAR
+#define KQT_Q4K_PBAR 1
+#endif
+#ifndef KQT_Q4K_BAR
+#define KQT_Q4K_BAR 1
+#endif
+
 // One token's activation for one lane and one block.
 struct Act {
     uint4    lo, hi;
@@ -566,6 +601,21 @@ __device__ __forceinline__ Act load_act_t16(__amdgpu_buffer_rsrc_t rsrc, uint32_
     a.hi    = make_uint4(hi[0], hi[1], hi[2], hi[3]);
     a.ds_lo = __builtin_amdgcn_raw_buffer_load_b32(rsrc, (int) (off + 4u * (vlo >> 5)), (int) row, 0);
     a.ds_hi = __builtin_amdgcn_raw_buffer_load_b32(rsrc, (int) (off + 4u * (vhi >> 5)), (int) row, 0);
+    return a;
+}
+
+// Q4_K/Q5_K copy of load_act_t16: the two segments' (d, s) words are adjacent (q8_1 blocks 2m and 2m + 1 of the
+// 128-value group, m = (s / 2) % 2), so one 8-byte load fetches both.
+__device__ __forceinline__ Act load_act_q4k(__amdgpu_buffer_rsrc_t rsrc, uint32_t row, uint32_t off, uint32_t vlo,
+                                            uint32_t vhi) {
+    Act        a;
+    const auto lo = __builtin_amdgcn_raw_buffer_load_b128(rsrc, (int) (off + 16u + vlo), (int) row, 0);
+    const auto hi = __builtin_amdgcn_raw_buffer_load_b128(rsrc, (int) (off + 16u + vhi), (int) row, 0);
+    const auto ds = __builtin_amdgcn_raw_buffer_load_b64(rsrc, (int) (off + 4u * (vlo >> 5)), (int) row, 0);
+    a.lo          = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+    a.hi          = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+    a.ds_lo       = ds[0];
+    a.ds_hi       = ds[1];
     return a;
 }
 
@@ -1073,7 +1123,7 @@ __device__ __forceinline__ void kq_tern1(const uint8_t * __restrict__ act, const
 // SwiGLU. Each token has its own accumulator and the same operation order whatever TM is.
 // One pass of the token loop. EXACT = false: the min terms from the f16 s; a wave that meets a non-finite one
 // returns true before it stores anything. EXACT = true: the min terms from the int8 values (see top).
-template <int F, int UF, int G, int RPW, int WAVES, int U, uint32_t TM, bool EXACT>
+template <int F, int UF, int G, int RPW, int WAVES, int U, uint32_t TM, bool EXACT, bool CL = false>
 __device__ __forceinline__ bool kq_tokens_pass(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w0,
                                           const uint8_t * __restrict__ w1, const float * __restrict__ addend,
                                           float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T,
@@ -1110,6 +1160,113 @@ __device__ __forceinline__ bool kq_tokens_pass(const uint8_t * __restrict__ act,
     float acc1[RPW][TM] = {};
 
     bool bad = false;  // a non-finite f16 s met (EXACT = false)
+    if constexpr (CL && KQT_Q4K_PIPE(G) && U == 1) {
+        // Batched Q4_K body with the weight stream software-pipelined: block b + 4's raw bytes are loaded
+        // before block b is dotted (double buffer in registers). The last step re-reads its own block (never
+        // used). The activation of all TM tokens is loaded with the next block's weights.
+        const __amdgpu_buffer_rsrc_t act_rsrc =
+            __builtin_amdgcn_make_buffer_rsrc((void *) act, (short) 0, (int) (T * (uint32_t) act_row), 0x31004000);
+        uint32_t trow[TM];
+#pragma unroll
+        for (uint32_t t = 0; t < TM; ++t) {
+            trow[t] = __builtin_amdgcn_readfirstlane((t < T ? t : T - 1u) * (uint32_t) act_row);
+        }
+        uint32_t b = lane >> 3;
+        Raw      c0[RPW], c1[RPW];
+        {
+            const uint32_t bf = b < nb ? b : 0u;
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                c0[r] = load_raw<F>(rows0 + r * row_bytes0 + (size_t) bf * block_bytes<F>(), s);
+                if constexpr (G == 2) {
+                    c1[r] = load_raw<UF>(rows1 + r * row_bytes1 + (size_t) bf * block_bytes<UF>(), s);
+                }
+            }
+        }
+        // one block step: dot block b from (cr0, cr1) while loading block b + 4 into (nx0, nx1). Unrolled by
+        // two with the buffers swapped, so that no register copy (and no wait for the prefetch) sits at the
+        // top of the loop.
+        auto step = [&](const Raw (&cr0)[RPW], const Raw (&cr1)[RPW], Raw (&nx0)[RPW], Raw (&nx1)[RPW],
+                        uint32_t bb) __attribute__((always_inline)) {
+            Act            a[TM];
+            const uint32_t off = 2u * bb * 144u + (vlo0 >> 7) * 144u;
+#pragma unroll
+            for (uint32_t t = 0; t < TM; ++t) {
+                if constexpr (KQT_Q4K_DS64(G)) {
+                    a[t] = load_act_q4k(act_rsrc, trow[t], off, vlo0 & 127u, vhi0 & 127u);
+                } else {
+                    a[t] = load_act_t16(act_rsrc, trow[t], off, vlo0 & 127u, vhi0 & 127u);
+                }
+            }
+            const uint32_t bn = bb + 4u < nb ? bb + 4u : bb;
+            if constexpr (KQT_Q4K_PBAR) {
+                __builtin_amdgcn_sched_barrier(0);  // the prefetch issues after this step's activation
+            }
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                nx0[r] = load_raw<F>(rows0 + r * row_bytes0 + (size_t) bn * block_bytes<F>(), s);
+                if constexpr (G == 2) {
+                    nx1[r] = load_raw<UF>(rows1 + r * row_bytes1 + (size_t) bn * block_bytes<UF>(), s);
+                }
+            }
+            if constexpr (KQT_Q4K_PBAR) {
+                __builtin_amdgcn_sched_barrier(0);
+            }
+            Lane l0[RPW], l1[RPW];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                l0[r] = unpack<F, true>(cr0[r], s);
+                if constexpr (G == 2) {
+                    l1[r] = unpack<UF, true>(cr1[r], s);
+                }
+            }
+#pragma unroll
+            for (uint32_t t = 0; t < TM; ++t) {
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    acc0[r][t] += lane_dot<F, EXACT>(l0[r], a[t], bad);
+                }
+                if constexpr (G == 2) {
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        acc1[r][t] += lane_dot<UF, EXACT>(l1[r], a[t], bad);
+                    }
+                }
+            }
+        };
+        Raw d0[RPW], d1[RPW];
+        if constexpr (!KQT_Q4K_UNROLL2(G)) {
+            // a rolled loop: the prefetch is copied into the current buffer at the end of each step
+            for (; b < nb; b += 4u) {
+                step(c0, c1, d0, d1, b);
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    c0[r] = d0[r];
+                    if constexpr (G == 2) {
+                        c1[r] = d1[r];
+                    }
+                }
+            }
+        } else {
+        // an odd step count: one step first (its prefetch copied back), then whole pairs, so that the second
+        // step of a pair always runs and the compiler cannot sink the first step's prefetch below a break
+        if (b < nb && (((nb - b + 3u) >> 2) & 1u)) {
+            step(c0, c1, d0, d1, b);
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                c0[r] = d0[r];
+                if constexpr (G == 2) {
+                    c1[r] = d1[r];
+                }
+            }
+            b += 4u;
+        }
+        for (; b < nb; b += 8u) {
+            step(c0, c1, d0, d1, b);
+            step(d0, d1, c0, c1, b + 4u);
+        }
+        }
+    } else {
     for (uint32_t b0 = lane >> 3; b0 < nb; b0 += 4u * U) {
         Raw  raw0[U][RPW], raw1[U][RPW];
         bool valid[U];
@@ -1127,18 +1284,66 @@ __device__ __forceinline__ bool kq_tokens_pass(const uint8_t * __restrict__ act,
                 }
             }
         }
+        // CL (Q4_K/Q4_K, T <= TM): every token's activation is loaded in the same batch as the weights, a
+        // token past T reads the last token's row (its sums are never stored), so the block step has no
+        // per-token branch and one memory round trip. Each accumulator sums the blocks in the same order.
+        Act ca[CL ? TM : 1][U];
+        if constexpr (CL) {
+            static_assert(seg_class<F>() == seg_class<UF>(), "CL path shares one activation load per token");
+            // the T activation rows as one raw buffer: the token row offset is an SGPR (soffset) and the lane's
+            // offset (voffset) is shared by all tokens
+            const __amdgpu_buffer_rsrc_t act_rsrc =
+                __builtin_amdgcn_make_buffer_rsrc((void *) act, (short) 0, (int) (T * (uint32_t) act_row), 0x31004000);
+#pragma unroll
+            for (uint32_t t = 0; t < TM; ++t) {
+                const uint32_t tt  = t < T ? t : T - 1u;
+                const uint32_t row = __builtin_amdgcn_readfirstlane(tt * (uint32_t) act_row);
+#pragma unroll
+                for (int k = 0; k < U; ++k) {
+                    const uint32_t off = 2u * bs[k] * 144u + (vlo0 >> 7) * 144u;
+                    if constexpr (KQT_Q4K_DS64(G)) {
+                        ca[t][k] = load_act_q4k(act_rsrc, row, off, vlo0 & 127u, vhi0 & 127u);
+                    } else {
+                        ca[t][k] = load_act_t16(act_rsrc, row, off, vlo0 & 127u, vhi0 & 127u);
+                    }
+                }
+            }
+        }
+        if constexpr (CL && KQT_Q4K_BAR) {
+            __builtin_amdgcn_sched_barrier(0);
+        }
         Lane l0[U][RPW], l1[U][RPW];
 #pragma unroll
         for (int k = 0; k < U; ++k) {
 #pragma unroll
             for (int r = 0; r < RPW; ++r) {
-                l0[k][r] = unpack<F>(raw0[k][r], s);
+                l0[k][r] = unpack<F, CL>(raw0[k][r], s);
                 if constexpr (G == 2) {
-                    l1[k][r] = unpack<UF>(raw1[k][r], s);
+                    l1[k][r] = unpack<UF, CL>(raw1[k][r], s);
                 }
             }
         }
-        if constexpr (TM <= 8) {
+        if constexpr (CL) {
+#pragma unroll
+            for (uint32_t t = 0; t < TM; ++t) {
+#pragma unroll
+                for (int k = 0; k < U; ++k) {
+                    if (!valid[k]) {
+                        continue;
+                    }
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        acc0[r][t] += lane_dot<F, EXACT>(l0[k][r], ca[t][k], bad);
+                    }
+                    if constexpr (G == 2) {
+#pragma unroll
+                        for (int r = 0; r < RPW; ++r) {
+                            acc1[r][t] += lane_dot<UF, EXACT>(l1[k][r], ca[t][k], bad);
+                        }
+                    }
+                }
+            }
+        } else if constexpr (TM <= 8) {
 #pragma unroll
             for (uint32_t t = 0; t < TM; ++t) {
                 if (t >= T) {
@@ -1235,6 +1440,7 @@ __device__ __forceinline__ bool kq_tokens_pass(const uint8_t * __restrict__ act,
             }
         }
     }
+    }
     if constexpr (!EXACT && (!is_signed<F>() || !is_signed<UF>())) {
         if (__builtin_amdgcn_ballot_w32(bad) != 0u) {
             return true;  // nothing stored: the caller runs the EXACT pass
@@ -1312,6 +1518,19 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
                                           const uint8_t * __restrict__ w1, const float * __restrict__ addend,
                                           float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T,
                                           uint32_t has_add) {
+    if constexpr (F == kQ4K && UF == kQ4K && TM == 8u) {
+        // Q4_K/Q4_K: a wave-uniform split so that T <= 4 runs the 4-token batched body (CL)
+        if (T <= 4u) {
+            if (kq_tokens_pass<F, UF, G, RPW, WAVES, U, 4u, false, true>(act, w0, w1, addend, out, K, N, T, has_add)) {
+                // the rare int8-sum pass: the 8-token loop (T <= 4 is in its range), at its own register count
+                kq_tokens_pass<F, UF, G, RPW, WAVES, U, TM, true>(act, w0, w1, addend, out, K, N, T, has_add);
+            }
+            return;
+        }
+        // hide T > 4 from the 8-token loop below, so that it compiles to the loop it had before this split
+        // (known T > 4 lets the compiler hoist five tokens' loads into one block: 146 VGPRs)
+        __asm__ volatile("" : "+s"(T));
+    }
     if (kq_tokens_pass<F, UF, G, RPW, WAVES, U, TM, false>(act, w0, w1, addend, out, K, N, T, has_add)) {
         if constexpr (!is_signed<F>() || !is_signed<UF>()) {
             kq_tokens_pass<F, UF, G, RPW, WAVES, U, TM, true>(act, w0, w1, addend, out, K, N, T, has_add);
