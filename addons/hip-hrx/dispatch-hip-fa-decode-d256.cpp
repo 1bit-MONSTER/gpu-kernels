@@ -67,6 +67,10 @@ int64_t min_kv() {
 }
 
 // One-token decode keeps min_kv(); two or more query rows take GGML_HRX_HIP_FA256_MIN_KV_ROWS (default 128).
+// The two thresholds differ on purpose - do not unify them: with one row the Loom kernel already reads each K/V row once
+// for its query head and the split-K merge is pure overhead below ~1024 cached tokens, while with several rows the
+// Loom kernel keeps one workgroup per query head whatever the row count (16-24 workgroups on 40 CUs), so splitting the
+// cache pays from a short n_kv. Measured at T = 4 (C4-STREAMS) and benched at T = 2 and T = 8 (kMaxQ).
 int64_t min_kv_for(int64_t rows) {
     static const int64_t multi = env_int("GGML_HRX_HIP_FA256_MIN_KV_ROWS", kDefaultMinKvMultiRow);
     return rows > 1 ? multi : min_kv();
