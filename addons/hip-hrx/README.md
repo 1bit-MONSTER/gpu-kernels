@@ -171,8 +171,10 @@ Four things cost a full evening between them (gpu-kernels#76), so they are writt
    difference". `stat` the `.hsaco`; if it did not move, nothing was measured.
 
 3. **`KERNEL=<symbol>` overrides the tile the bench asks for** (`tools/dense-prefill-bench.cpp`), which is the only way to reach
-   the `_sb` variants — the named-tile argument cannot express them, and requesting a tile that does not exist prints the symbol
-   and then **no timing line with `rc=0`**, so an absent measurement looks like a pass to a script that checks exit codes.
+   the `_sb` variants — the named-tile argument cannot express them. Asking for a tile that does not exist prints the symbol and
+   then **no timing line**; since gpu-kernels#94 the bench returns **`rc 4`** in that case (before #94 it exited 0, so an absent
+   measurement looked like a pass to a script that checked exit codes). `rc 3` still means *measured and wrong*, so a caller can
+   separate "nothing ran" from "ran and was wrong".
 
 4. **Compare ranges, not single samples.** Two runs of the same command on this box have differed by 35 % between sessions
    (`python3 tools/ci/medians.py --a … --b …` in the engine is the tool for this). Take at least three rounds per arm, interleaved.
