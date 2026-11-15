@@ -200,6 +200,10 @@ int main(int argc, char ** argv) {
         CHECK(hrx_buffer_allocate(st, std::max(bytes, (size_t) 4), HRX_MEMORY_TYPE_DEVICE_LOCAL, HRX_BUFFER_USAGE_DEFAULT, &b));
         return b;
     };
+    // Timing lines emitted across all shapes. A run that emits none measured nothing; the check
+    // after the loop turns that into a failure instead of an empty but successful report.
+    size_t printed = 0;
+
     const uint32_t Tmax = *std::max_element(Ts.begin(), Ts.end());
     hrx_buffer_t bw = alloc(wbytes), bu = alloc(swiglu ? wbytes : 4);
     hrx_buffer_t bx = alloc((size_t) Tmax * K * 2), bo = alloc((size_t) Tmax * N * 4), bo16 = alloc((size_t) Tmax * N * 2);
@@ -322,8 +326,17 @@ int main(int argc, char ** argv) {
             const double flop = (swiglu ? 4.0 : 2.0) * T * (double) N * K;
             std::printf("%s G%u %s K=%u N=%u T=%u: max_err=%.2e bad=%zu%s | %.3f ms %.2f TFLOPS\n", kname, groups[gi], argv[3], K,
                         N, T, errs[gi], bads[gi], swiglu ? (bad16s[gi] ? " BAD_F16_COPY" : " f16ok") : "", ms, flop / ms / 1e9);
+            ++printed;
             if (bads[gi] || bad16s[gi]) ++fails;
         }
+    }
+    // A run that printed no timing line measured nothing. It used to exit 0, so a script that
+    // checks exit codes read an absent measurement as a pass -- and a requested tile that the
+    // bench could not produce looked exactly like a fast one (addons/hip-hrx/README.md, item 3).
+    if (printed == 0) {
+        std::fprintf(stderr, "%s: no measurement produced (kernel %s): the requested tile/shape ran nothing\n",
+                     argv[0], kname);
+        return 4;
     }
     return fails == 0 ? 0 : 3;
 }
