@@ -257,16 +257,17 @@ Tile mm_tile(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
     if (type == GGML_TYPE_Q6_K && tokens >= 256) {
         return { 128, 4, 1, false };  // Q6_K decode is the expensive part: more row reuse per weight fragment
     }
-    if (K >= 8192) {
-        // The m64_w8_f2_sb tile this branch used to force unconditionally is the slowest of the three available at every
-        // batch measured on IQ4_XS (gpu-kernels#55: 1.55x at 255 tokens, 2.9x at 512, 3.0x at 1024), so IQ4_XS takes the
-        // plain tile the rest of this function falls through to. Every other format keeps the _sb tile this branch was
-        // tuned on - that tuning is unmeasured here and is not being second-guessed.
-        if (type == GGML_TYPE_IQ4_XS) {
-            return { 64, 4, 2, false };
-        }
-        return { 64, 8, 2, true };
-    }
+    // K >= 8192 used to take m64_w8_f2_sb for every format but IQ4_XS. That tile spills to scratch on the clang 24 this
+    // box builds with (see m128_sb), and it is the slowest m64 tile on every format measured: IQ4_XS in gpu-kernels#55
+    // (1.55x at 255 tokens, 2.9x at 512, 3.0x at 1024), and on the Qwen3.8-27B ffn_down tensors (K = 17408, N = 5120),
+    // the two passes of sb, plain, sb, plain at T = 127 / 192 / 308 / 400 (dense-prefill-bench, bad = 0 everywhere):
+    //   q5_k  2.38 / 3.82 / 5.83 / 8.46 ms -> 0.92 / 1.44 / 2.19 / 2.83     q4_k  2.23 / 3.44 / 6.07 / 7.90 -> 0.91 / 1.27 / 2.12 / 2.75
+    //   q6_k  2.69 / 3.86 / 6.47 / 9.01    -> 1.08 / 1.40 / 2.49 / 3.04     iq4_nl 2.17 / 3.41 / 5.82 / 7.90 -> 0.93 / 1.32 / 2.23 / 2.92
+    //   q8_0  2.32 / 3.75 / 6.49 / 8.65    -> 0.86 / 1.23 / 1.89 / 2.70     q4_0  2.17 / 3.31 / 5.78 / 7.79 -> 0.82 / 1.22 / 2.00 / 2.56
+    // (T = 64 is within the pass-to-pass scatter either way). So every format takes the plain tile. Only batches under
+    // 256 tokens reach this branch (m128 takes the rest): a short prompt, or a prompt's last ubatch when it is short.
+    // Qwen3.8-27B UD-Q4_K_XL llama-bench, A B B A A B B A: p64 312.7 -> 368.6, p96 266.6 -> 316.5, p128 350.6 -> 418.5,
+    // p192 368.6 -> 457.4, p240 354.0 -> 453.8 tok/s (+18..+28 %).
     return { 64, 4, 2, false };
 }
 
