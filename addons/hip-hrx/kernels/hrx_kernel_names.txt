@@ -437,6 +437,15 @@ pad_f32 pad_f32
 q36_gdn_decode_f32 q36_gdn_decode
 q36_moe_tail_q8_0_f32 q36_moe_tail
 q36_q8_0_gemv_f32 q36_q8_0_gemv
+q41_gemv_w4r4u1 q41_decode
+q41_gemv_w8r1u2 q41_decode
+q41_gemv_w8r2u1 q41_decode
+q41_gemv_w8r2u2 q41_decode
+q41_gemv_w8r4u1 q41_decode
+q41_swiglu_w16r2u1 q41_decode
+q41_swiglu_w32r1u1 q41_decode
+q41_swiglu_w32r1u3 q41_decode
+q41_swiglu_w8r4u1 q41_decode
 qkv_rope_decode_w16r2 qkv_rope_decode
 qkv_rope_decode_w32r1 qkv_rope_decode
 qkv_rope_decode_w32r4 qkv_rope_decode

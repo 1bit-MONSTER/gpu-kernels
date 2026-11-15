@@ -19,6 +19,8 @@
 // publish_q8 is set (the input of the down projection).
 
 #include "kq_dot.h"
+#include "hrx_build_metadata.h"
+#include "hrx_kernel_ids.h"
 
 namespace {
 
@@ -106,7 +108,8 @@ __device__ __forceinline__ void q41_swiglu(const uint8_t * __restrict__ act, con
 // Parameters: K (multiple of 256), N (>= RPW), flags. Grid: ceil(N / (WAVES RPW)) workgroups of 32 WAVES threads.
 #define Q41_GEMV(NAME, WAVES, RPW, U)                                                                              \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                       \
-    NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w, const float * addend, float * y,      \
+    HRX_SYM(NAME)(const uint8_t * __restrict__ act, const uint8_t * __restrict__ w, const float * addend,            \
+         float * y,                                                                                                   \
          uint32_t K, uint32_t N, uint32_t flags) {                                                                \
         q41_gemv<WAVES, RPW, U>(act, w, addend, y, K, N, flags);                                                  \
     }
@@ -116,7 +119,8 @@ __device__ __forceinline__ void q41_swiglu(const uint8_t * __restrict__ act, con
 // Grid: N / 32 workgroups of 32 WAVES threads.
 #define Q41_SWIGLU(NAME, WAVES, RPW, U)                                                                            \
     extern "C" __global__ void __launch_bounds__(32 * WAVES)                                                       \
-    NAME(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,   \
+    HRX_SYM(NAME)(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate,                            \
+         const uint8_t * __restrict__ up,                                                                            \
          float * __restrict__ out, uint8_t * __restrict__ out_q8, uint32_t K, uint32_t N, uint32_t publish_q8) {   \
         q41_swiglu<WAVES, RPW, U>(act, gate, up, out, out_q8, K, N, publish_q8);                                  \
     }
