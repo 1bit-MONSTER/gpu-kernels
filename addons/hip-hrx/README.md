@@ -139,6 +139,44 @@ by addon.cmake as `ggml-hrx-glm-{mla,moe}-decode-harness` under the same conditi
 kernel the dispatcher picks (GGML_HRX_LOG_DISPATCH=1 names it); random stale K/V in masked and out-of-view cells
 must give the same bits as zeroed cells, repeats identical, NMSE vs CPU reported.
 
+## Measuring a kernel change
+
+Four things cost a full evening between them (gpu-kernels#76), so they are written down here beside the tools:
+
+1. **Build a target that owns the code objects.** The `.hsaco` files belong to `ggml-hrx-hip-code-objects`, which `test-backend-ops`
+   and the HRX library pull in, so build one of those after editing a kernel:
+
+   ```
+   ninja -C build test-backend-ops          # regenerates hip-code-objects  <- do this
+   ninja -C build ggml-hrx-q41-decode-bench # did not, in my tree
+   ```
+
+   **Why the bench target did not, in my tree, is not established**, and that matters: a reader who tests the wrong cause
+   stops trusting the rest of this page. The build graph *should* regenerate it — `ggml-hrx-hip.cmake:104` has the `.hsaco`
+   rule `DEPENDS` on the `.hip` with a `DEPFILE`, the kernel list is `file(GLOB ... CONFIGURE_DEPENDS)` (`:39`, `:49`), and
+   `add_dependencies(<bench> ggml-hrx-hip-code-objects)` (`addon.cmake:17,24,31,38`) is enough on its face. Three mechanisms
+   produce the same symptom without any of that being at fault:
+
+   - the edit was to a **header** reached through the DEPFILE rather than the `.hip`, and the header sat outside the globbed
+     set (`:101` globs same-directory headers only, plus `_ggml_hrx_hip_shared_headers`);
+   - the build's **configure** was stale enough that the new kernel was not in the list — `CONFIGURE_DEPENDS` re-runs the
+     glob, but only for a build that evaluates it;
+   - `KERNEL=<symbol>` (item 3) selected a *different* object than the one rebuilt.
+
+   So the rule is "verify which artifact you measured", not "the bench target does not rebuild" — `stat` the `.hsaco`
+   (item 2) tells the three apart in one command.
+
+2. **Check the artifact's mtime before believing a number.** The failure above is silent and flattering: the old kernel measures
+   plausibly, `5 repeats bit-identical` passes (it *is* the old kernel), and the only symptom is that your change "made no
+   difference". `stat` the `.hsaco`; if it did not move, nothing was measured.
+
+3. **`KERNEL=<symbol>` overrides the tile the bench asks for** (`tools/dense-prefill-bench.cpp`), which is the only way to reach
+   the `_sb` variants — the named-tile argument cannot express them, and requesting a tile that does not exist prints the symbol
+   and then **no timing line with `rc=0`**, so an absent measurement looks like a pass to a script that checks exit codes.
+
+4. **Compare ranges, not single samples.** Two runs of the same command on this box have differed by 35 % between sessions
+   (`python3 tools/ci/medians.py --a … --b …` in the engine is the tool for this). Take at least three rounds per arm, interleaved.
+
 Source history: the hip-all integration branch on strixhalo (`~/wt/hip-all`, 1bit/hip-all 3a4fe8b;
 commits 8fc4895..3a4fe8b on top of the plumbing commit d567c41), never pushed anywhere public. The ZAYA1
 decode kernels: strixhalo `~/wt/loom-zaya-decode`, 1bit/zaya-decode-hip bd9ea7c..143ff56 on hip-all 3a4fe8b. The gpt-oss
