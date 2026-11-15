@@ -41,6 +41,10 @@ python3 "$HERE/gen-kernel-ids.py" --check || exit 1
 # line rather than eight fingerprint failures (gpu-kernels#52). The self-test runs first: the check cannot see two of
 # its three outcomes on a clean tree, so the fixtures are what keep it from quietly passing everything (gpu-kernels#53).
 python3 "$HERE/gen-kernel-ids.py" --self-test || exit 1
+# Same reason, same place: check-kernel-ids.py's verdict logic has fixtures (rc 0 / 1 / 2, and the
+# "no object carries an id" case) that need no build and no llvm-objdump. Without this line the
+# self-test existed and nothing ever ran it - an arm that never runs is not an arm.
+python3 "$HERE/check-kernel-ids.py" --self-test || exit 1
 python3 "$HERE/gen-kernel-ids.py" --check-dispatchers || exit 1
 python3 "$HERE/gen-kernel-ids.py" --map "$OUT/KERNEL-IDS.map" >/dev/null || exit 1
 
