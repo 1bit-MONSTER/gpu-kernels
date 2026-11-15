@@ -15,7 +15,8 @@
 // The plain (ungated) kernels are checked by tools/fa-decode-d256-bench only and are not registered: the fork's
 // test-backend-ops has no one-token FLASH_ATTN_EXT case, and plain head-256 decode stays on the Loom decode split.
 //
-// From n_kv >= GGML_HRX_HIP_FA256_MIN_KV (default kDefaultMinKv) up to n_kv <= kMaxKv.
+// From n_kv >= GGML_HRX_HIP_FA256_MIN_KV (default kDefaultMinKv) up to n_kv <= kMaxKv; with two or more query rows from
+// n_kv >= GGML_HRX_HIP_FA256_MIN_KV_ROWS (default kDefaultMinKvMultiRow).
 // GGML_HRX_DISABLE_DISPATCH=hip.fa_decode_d256 turns it off; GGML_HRX_HIP_FA256_CHUNK=<32..512, multiple of 32>
 // fixes the KV chunk per workgroup.
 //
@@ -46,6 +47,11 @@ namespace {
 
 constexpr int64_t kD           = 256;
 constexpr int64_t kDefaultMinKv = 1024;
+// Several query rows (llama-server -np N -kvu: one row per stream over one shared cache, or a speculative-decoding verify
+// batch): the Loom gate kernel this matcher replaces runs one workgroup per query head regardless of the row count, and
+// n_kv is the shared cache of every stream. Qwen3.8-27B x 4 streams: it measured 132.6 us per call (16-24 workgroups,
+// 0 % overlapped), the split-K kernel engages from 128 (engine C4-STREAMS).
+constexpr int64_t kDefaultMinKvMultiRow = 128;
 constexpr int64_t kMaxKv       = 262144;
 constexpr int64_t kLdsFloats   = 4096;
 constexpr int64_t kMaxQ        = 8;
@@ -58,6 +64,12 @@ int64_t env_int(const char * name, int64_t fallback) {
 int64_t min_kv() {
     static const int64_t v = env_int("GGML_HRX_HIP_FA256_MIN_KV", kDefaultMinKv);
     return v;
+}
+
+// One-token decode keeps min_kv(); two or more query rows take GGML_HRX_HIP_FA256_MIN_KV_ROWS (default 128).
+int64_t min_kv_for(int64_t rows) {
+    static const int64_t multi = env_int("GGML_HRX_HIP_FA256_MIN_KV_ROWS", kDefaultMinKvMultiRow);
+    return rows > 1 ? multi : min_kv();
 }
 
 // Chunk per workgroup: enough workgroups to cover the 40 CUs several times (Hkv * S >= ~256) without making
@@ -163,7 +175,7 @@ bool match_core(const Graph & graph, const GraphNode * node, Core & c) {
     if (c.G != 1 && c.G != 2 && c.G != 4 && c.G != 6 && c.G != 8) {
         return false;
     }
-    if (c.n_kv < 1 || c.n_kv < min_kv() || c.n_kv > kMaxKv) {
+    if (c.n_kv < 1 || c.n_kv < min_kv_for(c.T) || c.n_kv > kMaxKv) {
         return false;
     }
     // q: f32 rows, 16-byte aligned head rows (float4 loads)
