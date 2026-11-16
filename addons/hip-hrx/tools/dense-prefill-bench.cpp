@@ -204,6 +204,14 @@ int main(int argc, char ** argv) {
     // after the loop turns that into a failure instead of an empty but successful report.
     size_t printed = 0;
 
+    // An empty shape list is the plainest "nothing to measure" there is, and it used to SEGFAULT here:
+    // dereferencing max_element of an empty vector is undefined, and it happened before any timing
+    // line could be emitted -- so #94's "a run that prints no timing fails" guard was unreachable for
+    // this input (measured 2026-11-15: `mm "" 64 4 2` -> rc 139). Return the same code the guard uses.
+    if (Ts.empty()) {
+        std::fprintf(stderr, "%s: no shape to measure (empty token list); nothing was run\n", argv[0]);
+        return 4;
+    }
     const uint32_t Tmax = *std::max_element(Ts.begin(), Ts.end());
     hrx_buffer_t bw = alloc(wbytes), bu = alloc(swiglu ? wbytes : 4);
     hrx_buffer_t bx = alloc((size_t) Tmax * K * 2), bo = alloc((size_t) Tmax * N * 4), bo16 = alloc((size_t) Tmax * N * 2);
