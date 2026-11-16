@@ -12,8 +12,8 @@ hip-abi-check then reports "the code object has no kernel of that name" about a 
 object demonstrably contains.
 
 Measured 2026-11-15 against a gfx1151 build tree: 454 distinct ids in 63 objects, 442 in the
-header, and **all 12 orphans in one object** (hrx_dense_prefill) -- which is why the check is
-per object: a fleet-wide total hides which kernel family is wrong, and three separate fixes
+header, and **all 12 object ids with no header entry in one object** (hrx_dense_prefill) -- which
+is why the check is per object: a fleet-wide total hides which kernel family is wrong, and three separate fixes
 were made by hand before anyone compared the sets at all.
 
 The ids are one-way: `strings <object> | grep hrx_dp_` finds nothing (fingerprint-check.py:17),
@@ -22,9 +22,21 @@ so this reports THAT kernels are unreachable and which object holds them, never 
 This is a reader. `gen-kernel-ids.py --objects` is a *writer* that rewrites the generated header;
 using it as a check dropped all 11 q4_1 entries the one time it was run that way.
 
+It also checks the other direction (gpu-kernels#95 review): a header entry that no object carries
+is a kernel the registry promises and the build no longer emits -- an object that silently stopped
+being built leaves every remaining object clean, so the per-object check alone reports green after
+the object is deleted. The baseline is 0 only when the header and the objects come from the SAME
+gpu-kernels revision: a build directory compiled from an older add-on checkout, read against this
+checkout's header, reports every kernel added since as "in no object" (#98 review: a tree 46 commits
+behind main reported 49). For a build directory, pass --header <its GGML_HRX_HIP_ADDON_DIR>/kernels/
+hrx_kernel_ids.h. Measured at 2621f88 with matching header: 59 objects (tools/check.sh output) and
+63 objects (a llama.cpp build's hip-code-objects) both report 0 of 465. Pass --partial when DIR
+deliberately holds only some objects.
+
 Usage:
-  tools/check-kernel-ids.py --objects DIR [--objects DIR ...] [--header PATH] [--quiet]
-Exit 0 when every object's ids are a subset of the header's, 1 otherwise.
+  tools/check-kernel-ids.py --objects DIR [--objects DIR ...] [--header PATH] [--partial] [--quiet]
+Exit 0 when every object's ids are in the header and (without --partial) every header entry is in
+some object, 1 otherwise.
 """
 import argparse
 import glob
@@ -71,7 +83,7 @@ def object_ids(tool, path):
     return ids, None
 
 
-def compare(per_object, known):
+def compare(per_object, known, partial=False):
     """Pure half of the check: which objects hold ids the registry does not define.
 
     Split out so the verdict logic can be self-tested without a build (see --self-test). An
@@ -89,6 +101,12 @@ def compare(per_object, known):
         if missing:
             problems.append((name, "%d of %d kernels have no registry entry" % (len(missing), len(ids)),
                              sorted(missing)))
+    if not partial:
+        emitted = set().union(*(ids for _, ids in per_object)) if per_object else set()
+        unbuilt = known - emitted
+        if unbuilt:
+            problems.append(("registry", "%d of %d entries are in no object" % (len(unbuilt), len(known)),
+                             sorted(unbuilt)))
     return problems
 
 
@@ -98,6 +116,8 @@ SELFTEST_CASES = [
     ({"k_aaaaaaaaaaaa"}, [("a.hsaco", {"k_aaaaaaaaaaaa", "k_bbbbbbbbbbbb"})], 1, "a.hsaco"),
     (set(), [("core.hsaco", set())], 2, None),   # no ids anywhere -> not "clean"
     (set(), [], 2, None),
+    # a registry entry no object carries: an object that stopped being built (the #95 review mutation)
+    ({"k_aaaaaaaaaaaa", "k_bbbbbbbbbbbb"}, [("a.hsaco", {"k_aaaaaaaaaaaa"})], 1, "in no object"),
 ]
 
 
@@ -131,6 +151,8 @@ def main(argv):
     parser.add_argument("--objects", action="append", default=[], metavar="DIR")
     parser.add_argument("--header", default=DEFAULT_HEADER)
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--partial", action="store_true",
+                        help="DIR holds only some objects: skip the header-entry-in-no-object direction")
     parser.add_argument("--self-test", action="store_true",
                         help="exercise the verdict logic on fixtures; needs no build or objdump")
     args = parser.parse_args(argv)
@@ -179,24 +201,28 @@ def main(argv):
               % ", ".join(args.objects), file=sys.stderr)
         return 2
 
-    problems = compare(per_object, known)
+    problems = compare(per_object, known, partial=args.partial)
     for name, why, missing in problems:
         print("check-kernel-ids: %s: %s (%s)" % (name, why, " ".join(missing)), file=sys.stderr)
     failures = len(problems)
 
     if failures:
         print(
-            "check-kernel-ids: %d object(s) contain kernels the registry cannot dispatch.\n"
-            "  Remedy: add the missing kernel names to kernels/hrx_kernel_names.txt and re-run\n"
+            "check-kernel-ids: %d problem(s).\n"
+            "  An object with kernels the registry cannot dispatch:\n"
+            "  add the missing kernel names to kernels/hrx_kernel_names.txt and re-run\n"
             "  tools/gen-kernel-ids.py (do NOT hand-edit hrx_kernel_ids.h: a hand-merged id\n"
             "  compiles and disagrees with the object for exactly one kernel).\n"
-            "  Ids are one-way, so the names must come from the source side." % failures,
+            "  Ids are one-way, so the names must come from the source side.\n"
+            "  'registry: N entries are in no object': the header is newer than the objects (pass the build's\n"
+            "  own --header <addon>/kernels/hrx_kernel_ids.h), an object the header expects was not built\n"
+            "  (compare the code-object list with the build log), or DIR holds a subset (--partial)." % failures,
             file=sys.stderr,
         )
         return 1
     if not args.quiet:
-        print("check-kernel-ids: %d objects, %d kernel ids, %d registry entries, all dispatched"
-              % (len(files), total, len(known)))
+        print("check-kernel-ids: %d objects, %d kernel ids, %d registry entries, all dispatched%s"
+              % (len(files), total, len(known), " (partial: entries in no object not checked)" if args.partial else ", 0 in no object"))
     return 0
 
 
