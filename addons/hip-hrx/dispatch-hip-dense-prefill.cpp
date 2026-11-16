@@ -42,6 +42,9 @@
 // m128_sb) only when this is 1. It was the default until engine #782: those tiles were measured faster on AMD clang
 // 23.0.0git, and on the clang 24.0.0git this box builds with today every _sb instantiation spills to scratch
 // (320-576 B/lane vs 0), which cost 3.1x on a Q4_K M>2048 prefill (18.5 -> 65.5 ms at M 16384 / K 2560 / N 9728).
+// Q4_K is exempt since gpu-kernels#104: its default m128 swiglu / mm exports are the SB body, built spill-free (the
+// accumulator read selects values, not arrays), so for Q4_K this knob picks the same code either way and only changes
+// Q5_K / Q6_K, whose _sb builds still spill.
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "dispatch_registration/common/dispatch-mul-mat-id-common.h"
@@ -233,7 +236,8 @@ bool m128_fits(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
 // hold on clang 24.0.0git (ROCm/llvm-project e095f1b3): every _sb instantiation spills 320-576 B/lane there, in every
 // prefetch slot, for every format, and a Q4_K M>2048 prefill runs 3.1x slower for it (engine #782: 65.5 -> 18.5 ms at
 // M 16384 / K 2560 / N 9728, which is the rc-2026-10-31c number those tiles were tuned to). Off by default; set
-// GGML_HRX_HIP_DENSE_PREFILL_M128_SB=1 on a toolchain whose _sb build is scratch-free again.
+// GGML_HRX_HIP_DENSE_PREFILL_M128_SB=1 on a toolchain whose _sb build is scratch-free again. Q4_K is the exception
+// (gpu-kernels#104): its default m128 tiles already are the scratch-free SB body, so this only switches Q5_K / Q6_K.
 bool sb_format(ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }

@@ -816,7 +816,17 @@ static __device__ __forceinline__ void dense_gemm(const _Float16 * __restrict__ 
         if constexpr (SB) {
             const int  u     = SWIGLU ? f % NF : f / 2;
             const bool is_fa = SWIGLU ? f < NF : (f & 1) == 0;
-            return (is_fa == lower ? accx[i][u][e] : accy[i][u][e]);
+            if constexpr (FMT == DP_Q4_K) {
+                // select the values, not the arrays: a select of the two array addresses kept the
+                // accumulators in a stack object (576 B scratch, every K step loaded and stored).
+                // Q4_K only here because only Q4_K's default m128 exports become the SB body in this
+                // change; the other formats' SB tiles stay behind GGML_HRX_HIP_DENSE_PREFILL_M128_SB.
+                const float ax = accx[i][u][e];
+                const float ay = accy[i][u][e];
+                return is_fa == lower ? ax : ay;
+            } else {
+                return (is_fa == lower ? accx[i][u][e] : accy[i][u][e]);
+            }
         } else {
             return accx[i][f][e];
         }
@@ -923,7 +933,7 @@ static constexpr int dp_rf_m128_sb(int fmt) {
     DP_MM(hrx_dp_mm_##fname##_m128_w8_f1, FMT, 128, 8, 1, false)             \
     DP_MM(hrx_dp_mm_##fname##_m32_w2_f1, FMT, 32, 2, 1, false)               \
     DP_MM(hrx_dp_mm_##fname##_m16_w2_f1, FMT, 16, 2, 1, false)               \
-    DP_SWIGLU(hrx_dp_swiglu_##fname##_m128_w8_f1, FMT, 128, 8, 1, false)     \
+    DP_SWIGLU(hrx_dp_swiglu_##fname##_m128_w8_f1, FMT, 128, 8, 1, FMT == DP_Q4_K) \
     DP_SWIGLU(hrx_dp_swiglu_##fname##_m128_w8_f1_sb, FMT, 128, 8, 1, true)   \
     DP_SWIGLU(hrx_dp_swiglu_##fname##_m64_w8_f1, FMT, 64, 8, 1, false)     \
     DP_SWIGLU(hrx_dp_swiglu_##fname##_m64_w8_f1_sb, FMT, 64, 8, 1, true)
@@ -931,7 +941,9 @@ static constexpr int dp_rf_m128_sb(int fmt) {
 DP_FORMATS(DP_INST)
 
 // m128_w8_f2 (GGML_HRX_HIP_DENSE_PREFILL_M128): every format but IQ3_S, which spills in this tile
-#define DP_INST_M128(fname, FMT) DP_MM_RF(hrx_dp_mm_##fname##_m128_w8_f2, FMT, 128, 8, 2, false, dp_rf_m128(FMT))
+// Q4_K: the m128 swiglu f1 / mm f2 exports decode B in lane-half pairs (SB) as well: half the dequant per WMMA
+#define DP_INST_M128(fname, FMT) DP_MM_RF(hrx_dp_mm_##fname##_m128_w8_f2, FMT, 128, 8, 2, FMT == DP_Q4_K, \
+                                          FMT == DP_Q4_K ? dp_rf_m128_sb(FMT) : dp_rf_m128(FMT))
 DP_INST_M128(q4_k, DP_Q4_K)
 DP_INST_M128(q4_k_r64, DP_Q4_K_R64)
 DP_INST_M128(q5_k, DP_Q5_K)
