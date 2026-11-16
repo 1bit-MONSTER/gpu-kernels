@@ -1,0 +1,63 @@
+# The add-on's own check, on every PR that can change a kernel.
+#
+# Why this exists: gpu-kernels had no CI, and that is exactly how a kernel family reached a PR with no
+# entries in kernels/hrx_kernel_names.txt. Such a kernel compiles, links, passes test-backend-ops for
+# every *other* format, and reports nothing wrong -- the only thing that objects is tools/check.sh,
+# whose last step (tools/fingerprint-check.py) compares the freshly compiled code objects against the
+# generated id table. It caught this once nobody was running it:
+# https://github.com/1bit-MONSTER/gpu-kernels/pull/76
+#
+# Runner requirement: this needs the HIP toolchain for gfx1151 plus a llama.cpp checkout that provides
+# `ggml/src/ggml-hrx` headers (FORK below), i.e. a self-hosted strixhalo runner. The strixhalo runners
+# today are registered to the engine repo; this workflow does nothing until one is made available to
+# this repo (org-level, or a second registration). It is here so that enabling it is a settings change
+# rather than a code change.
+name: addon-check
+
+on:
+  pull_request:
+    paths:
+      - 'addons/hip-hrx/**'
+      - 'tools/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fingerprint:
+    # `bench` is the label used by the engine repo for jobs that need the GPU host's toolchain rather
+    # than an interactive agent; check.sh only compiles (no device access), so either label works.
+    runs-on: [self-hosted, strixhalo, bench]
+    timeout-minutes: 45
+    steps:
+      - name: check out gpu-kernels
+        uses: actions/checkout@v4
+        with:
+          path: gpu-kernels
+
+      - name: check out the llama.cpp fork (for ggml-hrx headers)
+        uses: actions/checkout@v4
+        with:
+          repository: 1bit-MONSTER/llama.cpp
+          path: llama.cpp
+
+      - name: tools/check.sh (code objects vs the generated id table)
+        working-directory: gpu-kernels
+        env:
+          FORK: ${{ github.workspace }}/llama.cpp
+        run: ./tools/check.sh "${TARGET:-gfx1151}"
+
+      # On failure, say WHICH code object lost its ids. The PR that motivated this workflow spent six
+      # turns measuring code objects that demonstrably contained all eleven symbols, against a message
+      # about the id table -- one line of per-code-object counts would have ended that immediately.
+      - name: per-code-object id counts (diagnostic)
+        if: failure()
+        working-directory: gpu-kernels
+        run: |
+          manifest=addons/hip-hrx/kernels/hrx_kernel_names.txt
+          echo "manifest: $(grep -cvE '^#|^$' "$manifest") entries"
+          for f in addons/hip-hrx/kernels/*.hip; do
+            stem=$(basename "$f" .hip)
+            printf '  %-28s %s\n' "$stem" "$(grep -c " $stem\\$" "$manifest" || true)"
+          done
