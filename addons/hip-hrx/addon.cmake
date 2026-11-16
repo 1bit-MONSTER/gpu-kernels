@@ -145,6 +145,14 @@ target_link_libraries(ggml-hrx-qsa-pool-check PRIVATE ggml ggml-base ggml-cpu)
 target_include_directories(ggml-hrx-qsa-pool-check PRIVATE ../../include)
 target_compile_features(ggml-hrx-qsa-pool-check PRIVATE cxx_std_17)
 
+# ggml-hrx-qsa-claim-check: the indexer cache's two qwen4exp gathers (the pool chain and the pooled half) through the
+# scheduler on HRX0 + CPU, against a CPU-only run (engine #2639: a claim broader than hip.qsa_pool_blocks' matcher
+# failed the graph with "unsupported HRX node"). qsa-pool-check runs on one backend and never asks supports_op.
+add_executable(ggml-hrx-qsa-claim-check "${CMAKE_CURRENT_LIST_DIR}/tools/qsa-claim-check.cpp")
+target_link_libraries(ggml-hrx-qsa-claim-check PRIVATE ggml ggml-base ggml-cpu)
+target_include_directories(ggml-hrx-qsa-claim-check PRIVATE ../../include)
+target_compile_features(ggml-hrx-qsa-claim-check PRIVATE cxx_std_17)
+
 # ssm-scan-bounds-check: host-side assertion of hip.ssm_scan_f32's admission (ssm-scan-bounds.h, the same
 # functions dispatch-hip-ssm-scan.cpp calls). No device, no HRX, no code objects: it only checks the arithmetic
 # that decides whether the kernel can write inside the flat output ggml_ssm_scan allocates.

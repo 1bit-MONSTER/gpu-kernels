@@ -183,7 +183,7 @@ bool match_chain_forward(const Graph & graph, const GraphNode * root, Pool & c, 
     if ((int64_t) reshape_consumers.size() != r) {
         return pool_reject(__LINE__);
     }
-    std::vector<const GraphNode *> conts((size_t) r, nullptr);
+    std::vector<const GraphNode *> conts((size_t) r, nullptr);   // member i's term in the fold: its CONT, or its VIEW
     for (const GraphNode * view : reshape_consumers) {
         if (view == nullptr || view->op != GGML_OP_VIEW || view->inputs.size() != 1 ||
             view->inputs[0] != reshape->output) {
@@ -203,18 +203,31 @@ bool match_chain_forward(const Graph & graph, const GraphNode * root, Pool & c, 
         if (member < 0 || member >= r || conts[(size_t) member] != nullptr) {
             return pool_reject(__LINE__);
         }
-        const GraphNode * cont = single_consumer(graph, view->output, GGML_OP_CONT, 0);
-        if (cont == nullptr || cont->inputs.size() != 1) {
+        // A member reaches the fold through a CONT of its view, or - for members 1..r-1 - as the raw view itself, the
+        // ADD's second operand: src/models/qwen4exp.cpp now builds cont(v0) + v1 + v2 + ... (engine #2639), where
+        // qsa-pool-check's chain has a CONT on every member. Both fold the same values in the same order (a CONT is
+        // a copy, and the ADD reads the view's elements), so the kernel's sum is bit-identical to either. The raw
+        // form is admitted only where the fold below then finds that ADD taking this view at slot 1.
+        const GraphNode * term = single_consumer(graph, view->output, GGML_OP_CONT, 0);
+        if (term == nullptr && member > 0) {
+            term = single_consumer(graph, view->output, GGML_OP_ADD, 1);
+            if (term != nullptr) {
+                conts[(size_t) member] = view;
+                chain.push_back(view);
+                continue;
+            }
+        }
+        if (term == nullptr || term->inputs.size() != 1) {
             return pool_reject(__LINE__);
         }
-        const Value * cv = graph.values().find(cont->output);
+        const Value * cv = graph.values().find(term->output);
         if (cv == nullptr || cv->type != GGML_TYPE_F32 || cv->ne[0] != dim || cv->ne[1] != n_blocks ||
             cv->ne[2] != n_stream || cv->ne[3] != 1) {
             return pool_reject(__LINE__);
         }
-        conts[(size_t) member] = cont;
+        conts[(size_t) member] = term;
         chain.push_back(view);
-        chain.push_back(cont);
+        chain.push_back(term);
     }
     for (const GraphNode * cont : conts) {
         if (cont == nullptr) {
@@ -381,7 +394,9 @@ bool match_qsa_pool_blocks(const DispatchMatchContext & context, DispatchMatch &
 // fused arm reported MATCHED in the check and 0 times in Flash-Next decode). The claim is the matcher's own root
 // conditions, plus the one thing that makes the node the QSA indexer's gather: its source is a view of the indexer
 // cache, which llama_kv_cache names "cache_idx_k_l<layer>" (llama_memory_hybrid_idx, prefix "idx_"). Nothing else in a
-// graph reads that cache, so a claim cannot reach a GET_ROWS this matcher would refuse for not being the chain.
+// graph reads that cache, so a claim cannot reach a GET_ROWS this matcher would refuse for not being the chain. That
+// stopped being true (engine #2639): qwen4exp also gathers the pooled half of the same rows, so the claim now takes only
+// a view at offset 0, and tools/qsa-claim-check.cpp runs both gathers through the scheduler.
 bool qsa_pool_gather_claim(const ggml_tensor * op) {
     if (!enabled() || op == nullptr || op->op != GGML_OP_GET_ROWS || op->type != GGML_TYPE_F32) {
         return false;
@@ -402,7 +417,14 @@ bool qsa_pool_gather_claim(const ggml_tensor * op) {
         return false;
     }
     const ggml_tensor * root = cache->view_src != nullptr ? cache->view_src : cache;
-    return std::strncmp(root->name, "cache_idx_k_l", 13) == 0;
+    if (std::strncmp(root->name, "cache_idx_k_l", 13) != 0) {
+        return false;
+    }
+    // engine #2639: the cache is read by a second GET_ROWS, kpool_access::gather_pooled - the pooled half of each row,
+    // a view at n_tok elements in, gathered for the lightning indexer (r = 1, not a pool chain). The matcher refuses it,
+    // so a claim would leave that node with no dispatch and fail the graph. The pool chain's gather reads the key half,
+    // which starts each row (kpool_access::key_gate, offset 0); claim only that.
+    return cache->view_src == nullptr || cache->view_offs == 0;
 }
 
 bool launch_qsa_pool_blocks(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
