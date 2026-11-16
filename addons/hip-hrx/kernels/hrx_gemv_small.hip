@@ -198,3 +198,97 @@ GEMV_SMALL_ENTRIES(f32, 0)
 GEMV_SMALL_ENTRIES(f16, 1)
 GEMV_SMALL_ENTRIES(bf16, 2)
 GEMV_SMALL_ENTRIES(q8_0, 3)
+
+// Prefill GEMV for few output rows (GGML_OP_MUL_MAT, tokens > 8) with F32 weights: the GDN alpha / beta
+// projections (Qwen3.8-27B: K 5120, N 48, one each per GDN layer), routers, gates. The generic f32 WMMA tile
+// spends ~0.67 ms on a 5120 x 48 x 512 product (~0.4 TFLOP/s): 48 rows fill a fraction of its tile.
+//
+// A 256-thread workgroup owns a tile of kTok tokens (blockIdx.y). K is walked in kChunk-float chunks: the
+// tile's activations for the chunk are staged in LDS once, then each of the 8 waves walks rows wave,
+// wave + 8, ... and each lane strides the chunk in float4 units, keeping kTok accumulators per row; a wave
+// reduce writes the row. The weight (<= 2.5 MB at N 128) streams from L2; the activations are read once.
+namespace gemv_small_prefill {
+
+using gemv_small::f32x4;
+
+constexpr uint32_t kThreads = gemv_small::kThreads;
+constexpr uint32_t kWaves   = kThreads / 32;
+constexpr uint32_t kTok     = 8;     // tokens per workgroup
+constexpr uint32_t kChunk   = 1024;  // floats of K per LDS stage (kTok * kChunk * 4 = 32 KB)
+
+template <uint32_t kRows>
+__device__ __forceinline__ void run(const float * __restrict__ w, const float * __restrict__ x,
+                                   float * __restrict__ out, uint32_t k, uint32_t n, uint32_t t_count,
+                                   uint32_t w_s1f, uint32_t x_s1) {
+    __shared__ f32x4 s_x[kTok][kChunk / 4];
+
+    const uint32_t t0   = blockIdx.y * kTok;
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t tn   = t_count - t0 < kTok ? t_count - t0 : kTok;
+
+    // kRows rows per wave (row = wave + r * 8): a compile-time count with predicated rows, so the
+    // accumulators stay in registers (a runtime `break` here made the compiler keep acc[][] in a 528 B
+    // stack object)
+    float acc[kRows][kTok];
+#pragma unroll
+    for (uint32_t r = 0; r < kRows; ++r) {
+#pragma unroll
+        for (uint32_t t = 0; t < kTok; ++t) acc[r][t] = 0.0f;
+    }
+
+    for (uint32_t c0 = 0; c0 < k; c0 += kChunk) {
+        const uint32_t cl = k - c0 < kChunk ? k - c0 : kChunk;  // multiple of 4
+        __syncthreads();
+        for (uint32_t i = threadIdx.x; i < kTok * (kChunk / 4); i += kThreads) {
+            const uint32_t t = i / (kChunk / 4), u = i % (kChunk / 4);
+            f32x4 v = { 0.0f, 0.0f, 0.0f, 0.0f };
+            if (t < tn && 4 * u < cl) v = *reinterpret_cast<const f32x4 *>(x + (size_t) (t0 + t) * x_s1 + c0 + 4 * u);
+            s_x[t][u] = v;
+        }
+        __syncthreads();
+#pragma unroll
+        for (uint32_t r = 0; r < kRows; ++r) {
+            const uint32_t row = wave + r * kWaves;
+            if (row >= n) continue;
+            const float * wr = w + (size_t) row * w_s1f + c0;
+            for (uint32_t u = lane; 4 * u < cl; u += 32) {
+                const f32x4 wv = *reinterpret_cast<const f32x4 *>(wr + 4 * u);
+#pragma unroll
+                for (uint32_t t = 0; t < kTok; ++t) {
+                    const f32x4 xv = s_x[t][u];
+                    acc[r][t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint32_t r = 0; r < kRows; ++r) {
+        const uint32_t row = wave + r * kWaves;
+        if (row >= n) continue;
+#pragma unroll
+        for (uint32_t t = 0; t < kTok; ++t) {
+            float v = acc[r][t];
+            for (uint32_t o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+            if (lane == 0 && t < tn) out[(size_t) (t0 + t) * n + row] = v;
+        }
+    }
+}
+
+}  // namespace gemv_small_prefill
+
+// grid (1, ceil(T / 8)), block 256; weight row stride in floats. _r<R>: R rows per wave, N <= 8 * R (the host
+// picks the smallest R that covers N).
+#define GEMV_SMALL_PREFILL_ENTRY(R)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(gemv_small_prefill::kThreads)                                     \
+        HRX_SYM(hrx_gemv_small_prefill_f32_r##R)(const float * w, const float * x, float * out, uint32_t k,         \
+                                                 uint32_t n, uint32_t t_count, uint32_t w_s1f, uint32_t x_s1) {     \
+        gemv_small_prefill::run<R>(w, x, out, k, n, t_count, w_s1f, x_s1);                                         \
+    }
+GEMV_SMALL_PREFILL_ENTRY(1)
+GEMV_SMALL_PREFILL_ENTRY(2)
+GEMV_SMALL_PREFILL_ENTRY(4)
+GEMV_SMALL_PREFILL_ENTRY(6)
+GEMV_SMALL_PREFILL_ENTRY(8)
+GEMV_SMALL_PREFILL_ENTRY(16)

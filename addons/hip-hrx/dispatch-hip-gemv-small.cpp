@@ -13,6 +13,14 @@
 // unary/postops fusions (290/180) that took verify batches (Flash-Next MTP: 409 dispatches, 16 ms
 // per step).
 // GGML_HRX_HIP_GEMV_SMALL=0 turns it off.
+//
+// hip.gemv_small_prefill: the same shape family at prefill token counts (9+): F32 weights with at
+// most kPrefillMaxRows output rows, e.g. the GDN alpha / beta projections (Qwen3.8-27B: K 5120,
+// N 48, one each per GDN layer, 96 dispatches per 512-token ubatch). The generic f32 WMMA tile
+// spends ~0.67 ms on one of those (~0.4 TFLOP/s) because 48 rows fill a fraction of its tile;
+// the prefill body stages the token tile's activations in LDS once and walks every row from it.
+// Registered as SingleOp just above common.mul_mat.f32_f32_wmma (80), so the post-op fusions
+// (180) keep their batches.
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "fn-graph.h"
@@ -29,9 +37,32 @@
 namespace ggml::hrx {
 namespace {
 
-constexpr int64_t kMaxTokens     = 8;
-constexpr int64_t kMaxRowsFloat  = 4096;
-constexpr int64_t kThreads       = 256;
+constexpr int64_t kMaxTokens        = 8;
+constexpr int64_t kMaxRowsFloat     = 4096;
+constexpr int64_t kPrefillMinTokens = kMaxTokens + 1;
+constexpr int64_t kPrefillMaxRows   = 128;  // 8 waves x 16 rows (hrx_gemv_small_prefill_f32_r16)
+constexpr int64_t kPrefillTile      = 8;    // tokens per workgroup (kTok in the prefill body)
+constexpr int64_t kThreads          = 256;
+
+// smallest rows-per-wave variant that covers n (the body's _r<R> is R x 8 waves)
+const char * prefill_symbol(int64_t n) {
+    if (n <= 8) {
+        return "hrx_gemv_small_prefill_f32_r1";
+    }
+    if (n <= 16) {
+        return "hrx_gemv_small_prefill_f32_r2";
+    }
+    if (n <= 32) {
+        return "hrx_gemv_small_prefill_f32_r4";
+    }
+    if (n <= 48) {
+        return "hrx_gemv_small_prefill_f32_r6";
+    }
+    if (n <= 64) {
+        return "hrx_gemv_small_prefill_f32_r8";
+    }
+    return "hrx_gemv_small_prefill_f32_r16";
+}
 
 struct Format {
     ggml_type    type;
@@ -104,7 +135,8 @@ struct Admitted {
     int64_t        k = 0, n = 0, t = 0;
 };
 
-Admitted admit(const Graph & graph, const GraphNode * node) {
+Admitted admit(const Graph & graph, const GraphNode * node, int64_t max_tokens = kMaxTokens,
+               int64_t max_rows = kMaxRowsFloat) {
     Admitted a;
     if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2) {
         return a;
@@ -121,12 +153,12 @@ Admitted admit(const Graph & graph, const GraphNode * node) {
     }
     const int64_t k = w->ne[0], n = w->ne[1], t = x->ne[1];
     if (k <= 0 || k % f->unit != 0 || x->ne[0] != k || w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 ||
-        x->ne[3] != 1 || out->ne[0] != n || out->ne[1] != t || t < 1 || t > kMaxTokens || n > (1 << 24) ||
+        x->ne[3] != 1 || out->ne[0] != n || out->ne[1] != t || t < 1 || t > max_tokens || n > (1 << 24) ||
         k > (1 << 20)) {
         return a;
     }
     // where the kernel pays: few rows for the float formats, K % 256 != 0 for Q8_0
-    if (f->type == GGML_TYPE_Q8_0 ? (k % 256 == 0) : (n > kMaxRowsFloat)) {
+    if (f->type == GGML_TYPE_Q8_0 ? (k % 256 == 0) : (n > max_rows)) {
         return a;
     }
     const size_t row_bytes = ggml_row_size(w->type, k);
@@ -228,6 +260,49 @@ bool match_hip_gemv_small_tokens(const DispatchMatchContext & context, DispatchM
     return match_hip_gemv_small_impl(context, match, true);
 }
 
+bool launch_gemv_small_prefill(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    const auto t = parameters.find("t_count");
+    if (t == parameters.end() || t->second <= 0) {
+        return false;
+    }
+    geometry.workgroup_count = { 1, static_cast<uint32_t>((t->second + kPrefillTile - 1) / kPrefillTile), 1 };
+    geometry.workgroup_size  = { static_cast<uint32_t>(kThreads), 1, 1 };
+    return true;
+}
+
+// F32 few-row weights at prefill token counts (no fusion, no hyper-connection gate: this is the GDN
+// alpha / beta shape in every hybrid model, not a Flash-Next speciality)
+bool match_hip_gemv_small_prefill(const DispatchMatchContext & context, DispatchMatch & match) {
+    if (!enabled()) {
+        return false;
+    }
+    const Admitted a = admit(context.graph, context.root_node, std::numeric_limits<int64_t>::max(), kPrefillMaxRows);
+    if (a.format == nullptr || a.format->type != GGML_TYPE_F32 || a.t < kPrefillMinTokens) {
+        return false;
+    }
+
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(hip_kernel_ref(prefill_symbol(a.n)));
+    auto & p = dispatch.kernel.integer_parameters;
+    p.emplace("k_size", a.k);
+    p.emplace("n_size", a.n);
+    p.emplace("t_count", a.t);
+    // the prefill body indexes the weight and the activations as float4 through float pointers, so both strides are in
+    // floats (the decode matchers above pass w_s1 in bytes because their kernels walk uint8_t rows)
+    p.emplace("w_s1", static_cast<int64_t>(a.w->nb[1] / sizeof(float)));
+    p.emplace("x_s1", static_cast<int64_t>(a.x->nb[1] / sizeof(float)));
+    dispatch.bindings.push_back({ a.w->id, 0, a.w->byte_count });
+    dispatch.bindings.push_back({ a.x->id, 0, a.x->byte_count });
+    dispatch.bindings.push_back({ a.out->id, 0, a.out->byte_count });
+
+    if (!append_covered_node_index_once(context.graph, context.covered_nodes, context.root_node,
+                                        match.covered_nodes)) {
+        return false;
+    }
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 }  // namespace
 
 void register_hip_gemv_small_dispatch(DispatchRegistryBuilder & registry) {
@@ -261,6 +336,26 @@ void register_hip_gemv_small_dispatch(DispatchRegistryBuilder & registry) {
                    match_hip_gemv_small_one });
     registry.add({ "hip.gemv_small_tokens", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 300, DispatchSource::Common,
                    match_hip_gemv_small_tokens });
+    // prefill: FUSED, 85. The kind decides the pass, not the number: DispatchRegistryBuilder::build() orders a root
+    // op's registrations as `group.ordered = group.fused` then appends `group.single_op`
+    // (dispatch-registration/dispatch-registry.cpp), and common.mul_mat.f32_f32_wmma is Fused/80 - a SingleOp
+    // registration at any priority is only reached after every fused matcher has declined. Below the post-op
+    // fusions (180) and above common.mul_mat.f32_f32_wmma_batched (82) / f32_f32_wmma (80); the batched shapes
+    // this would otherwise take are declined by admit() anyway (ne[2] != 1).
+    for (const char * symbol : { "hrx_gemv_small_prefill_f32_r1", "hrx_gemv_small_prefill_f32_r2",
+                                 "hrx_gemv_small_prefill_f32_r4", "hrx_gemv_small_prefill_f32_r6",
+                                 "hrx_gemv_small_prefill_f32_r8", "hrx_gemv_small_prefill_f32_r16" }) {
+        register_checked_hip_kernel({ symbol,
+                              "hrx_gemv_small",
+                              { { "weight", ResourceAccess::Read },
+                                { "input", ResourceAccess::Read },
+                                { "output", ResourceAccess::Write } },
+                              { "k_size", "n_size", "t_count", "w_s1", "x_s1" },
+                              { "n_size", "t_count" },
+                              launch_gemv_small_prefill });
+    }
+    registry.add({ "hip.gemv_small_prefill", GGML_OP_MUL_MAT, DispatchMatchKind::Fused, 85, DispatchSource::Common,
+                   match_hip_gemv_small_prefill });
 }
 
 }  // namespace ggml::hrx
