@@ -163,8 +163,16 @@ Four things cost a full evening between them (gpu-kernels#76), so they are writt
      glob, but only for a build that evaluates it;
    - `KERNEL=<symbol>` (item 3) selected a *different* object than the one rebuilt.
 
-   So the rule is "verify which artifact you measured", not "the bench target does not rebuild" — `stat` the `.hsaco`
-   (item 2) tells the three apart in one command.
+   A fourth, found 2026-11-16 by deleting the object and watching it not come back: **the object may not be wired into the
+   build you are running at all.** In a llama.cpp build tree configured with `-DGGML_HRX_HIP_ADDON_DIR`, the add-on's
+   `hip-code-objects/*.hsaco` can be **hand-placed artefacts** that no rule produces — `grep '<object>' build.ninja` finds
+   nothing, so no `DEPENDS`, no `CONFIGURE_DEPENDS` and no mtime comparison will ever rebuild them. That case reproduces the
+   symptom exactly (edited `.hip`, stale measurements) with **no CMake defect to find**, which is why it was worth three
+   failed explanations.
+
+   So the rule is "verify which artifact you measured", not "the bench target does not rebuild". Four checks, cheapest first:
+   `grep '<object>' build.ninja` (is it wired at all?), `stat` the `.hsaco` (did it move?), `strings` it for a symbol your
+   change renamed, and `KERNEL=` (item 3) for whether the bench asked for the object you rebuilt.
 
 2. **Check the artifact's mtime before believing a number.** The failure above is silent and flattering: the old kernel measures
    plausibly, `5 repeats bit-identical` passes (it *is* the old kernel), and the only symptom is that your change "made no
