@@ -19,13 +19,46 @@ on:
     paths:
       - 'addons/hip-hrx/**'
       - 'tools/**'
+      # A change to the gate itself was the one change the gate could not see: this branch added the
+      # `manifest` job and the workflow did not start, because neither path below matched. The gate has
+      # to run on its own edits, or the first broken version of it is indistinguishable from an idle one.
+      - '.github/workflows/addon-check.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  # Runs on GitHub's own runner, so it works TODAY: no self-hosted runner is registered to this repo yet,
+  # which is why the `fingerprint` job below cannot start. These four checks need no device and no build --
+  # they read the manifest, the generated header and the dispatcher source. Their failure class is the one
+  # that got away in #100: a hand-edited header, or a kernel name in the manifest that no dispatcher names.
+  manifest:
+    name: kernel ids (no device)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # The generated header must match the manifest. This is the check that catches a HAND-MERGED header:
+      # ids are k_<12 hex sha256(salt:name)>, so a hand-merge compiles and disagrees for exactly one kernel.
+      - name: the generated id header matches the manifest
+        run: python3 tools/gen-kernel-ids.py --check
+      - name: the id generator's own arms
+        run: python3 tools/gen-kernel-ids.py --self-test
+      - name: the per-object id set checker's own arms
+        run: python3 tools/check-kernel-ids.py --self-test
+      # Every kernel the manifest names must be named by some dispatcher, and vice versa.
+      - name: dispatchers name only manifest kernels
+        run: python3 tools/gen-kernel-ids.py --check-dispatchers --addon addons/hip-hrx
+
   fingerprint:
+    # Skipped, not queued, until a self-hosted runner exists. A job that can never start is worse than an
+    # absent one: it sits pending forever and the PR it belongs to can never be merged, which is how a gate
+    # gets "temporarily" disabled. Set the repo variable ADDON_SELF_HOSTED=true once the runner is registered.
+    if: vars.ADDON_SELF_HOSTED == 'true'
     # `bench` is the label used by the engine repo for jobs that need the GPU host's toolchain rather
     # than an interactive agent; check.sh only compiles (no device access), so either label works.
     runs-on: [self-hosted, strixhalo, bench]
