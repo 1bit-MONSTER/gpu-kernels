@@ -22,3 +22,19 @@ backend. The public engine builds without it; see `addons/gpu` (branch
 - `main`, `addons/hip-hrx/`: our HIP kernels + ggml-hrx matchers for HRX, built into
   the llama.cpp fork with `-DGGML_HRX_HIP_ADDON_DIR=<checkout>/addons/hip-hrx` (engine:
   `-DONEBIT_GPU_PRIVATE=<checkout>`). See `addons/hip-hrx/README.md`.
+
+## Before you push a kernel change: run the check
+
+**This repo has no CI.** `tools/check.sh` is the only thing that catches the failure modes that a
+build cannot: a kernel with no entry in `kernels/hrx_kernel_names.txt` (it compiles, links and is
+then unreachable by name), a kernel exported under a **readable** symbol instead of its
+`k_<hash>` build id (the "internals private" rule), and a code object missing its build-metadata
+stamp. It costs one CPU-only run and needs no device:
+
+```sh
+FORK=<llama.cpp checkout with ggml/src/ggml-hrx> [CATALOG_DIR=<its build dir>] tools/check.sh
+```
+
+Exit 0 means every object's ids match the manifest and no readable kernel name is present.
+gpu-kernels#100 is what the absence of a scheduled run costs: `q41_decode` carried readable kernel
+names through **four merges** because nothing ran this.
