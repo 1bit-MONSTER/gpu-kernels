@@ -1518,8 +1518,13 @@ __device__ __forceinline__ void kq_tokens(const uint8_t * __restrict__ act, cons
                                           const uint8_t * __restrict__ w1, const float * __restrict__ addend,
                                           float * __restrict__ out, uint32_t K, uint32_t N, uint32_t T,
                                           uint32_t has_add) {
-    if constexpr (F == kQ4K && UF == kQ4K && TM == 8u) {
-        // Q4_K/Q4_K: a wave-uniform split so that T <= 4 runs the 4-token batched body (CL)
+    if constexpr ((F == kQ4K || (F == kQ6K && G == 1)) && UF == F && TM == 8u) {
+        // Q4_K/Q4_K and the Q6_K/Q6_K mm shape: a wave-uniform split so that T <= 4 runs the 4-token batched
+        // body (CL). The body is format-generic (load_raw/unpack/lane_dot); the gk#97 scheduling rule (prefetch
+        // b + 4, unroll x2 over swapped buffers, no loop-top copy) applies to the Q6_K body unchanged, and Q6_K's
+        // unpack has no sb < 4 scale/min branch for the branchless select to replace.
+        // G == 1 keeps Q6_K/Q6_K swiglu (G == 2, no format of this model) on the 8-token loop: it is not one of
+        // the shapes this change was measured on.
         if (T <= 4u) {
             if (kq_tokens_pass<F, UF, G, RPW, WAVES, U, 4u, false, true>(act, w0, w1, addend, out, K, N, T, has_add)) {
                 // the rare int8-sum pass: the 8-token loop (T <= 4 is in its range), at its own register count
