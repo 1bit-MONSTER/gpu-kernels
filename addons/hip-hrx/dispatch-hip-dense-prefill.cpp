@@ -38,13 +38,14 @@
 // Q5_K_M +0.6..2.3%, outputs identical (KLD and greedy). =0 turns it off, =2 takes it for every such batch
 // (the unconditional rule, for A/B).
 // GGML_HRX_HIP_DENSE_PREFILL_GROUP: workgroup raster groups for large batches (see group_tokens).
-// GGML_HRX_HIP_DENSE_PREFILL_M128_SB (default 0): Q4_K / Q5_K / Q6_K take the m128_w8_f2_sb variant of that tile (see
-// m128_sb) only when this is 1. It was the default until engine #782: those tiles were measured faster on AMD clang
+// GGML_HRX_HIP_DENSE_PREFILL_M128_SB (default 1, =0 turns it off): Q4_K / Q5_K / Q6_K take the m128_w8_f2_sb variant of
+// that tile (see m128_sb). It was the default until engine #782: those tiles were measured faster on AMD clang
 // 23.0.0git, and on the clang 24.0.0git this box builds with today every _sb instantiation spills to scratch
 // (320-576 B/lane vs 0), which cost 3.1x on a Q4_K M>2048 prefill (18.5 -> 65.5 ms at M 16384 / K 2560 / N 9728).
-// Q4_K is exempt since gpu-kernels#104: its default m128 swiglu / mm exports are the SB body, built spill-free (the
-// accumulator read selects values, not arrays), so for Q4_K this knob picks the same code either way and only changes
-// Q5_K / Q6_K, whose _sb builds still spill.
+// It is the default again: every format's SB accumulator read now selects values, not the two arrays, so no m128 / m64
+// _sb build spills (gpu-kernels#104 did Q4_K, whose default m128 exports are the SB body; this does the rest). Measured
+// on gfx1151, Qwen3.8-27B UD-Q4_K_XL, llama-server, decode first, then 3 x 1,754-token prompts, -ub 512, A B A B:
+// 515.0 -> 533.1 tok/s steady prefill (+3.5 %), greedy text and every top-5 logprob identical.
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "dispatch_registration/common/dispatch-mul-mat-id-common.h"
@@ -235,9 +236,9 @@ bool m128_fits(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
 // (kernels/hrx_dense_prefill.hip, dp_rf_m128_sb), but that tile's precondition - "compiles without scratch" - does not
 // hold on clang 24.0.0git (ROCm/llvm-project e095f1b3): every _sb instantiation spills 320-576 B/lane there, in every
 // prefetch slot, for every format, and a Q4_K M>2048 prefill runs 3.1x slower for it (engine #782: 65.5 -> 18.5 ms at
-// M 16384 / K 2560 / N 9728, which is the rc-2026-10-31c number those tiles were tuned to). Off by default; set
-// GGML_HRX_HIP_DENSE_PREFILL_M128_SB=1 on a toolchain whose _sb build is scratch-free again. Q4_K is the exception
-// (gpu-kernels#104): its default m128 tiles already are the scratch-free SB body, so this only switches Q5_K / Q6_K.
+// M 16384 / K 2560 / N 9728, which is the rc-2026-10-31c number those tiles were tuned to). That is why it was off by
+// default. It no longer holds: the SB accumulator read selects values for every format, so these builds carry no
+// scratch, and the tile is on again (=0 turns it off).
 bool sb_format(ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
@@ -245,7 +246,7 @@ bool sb_format(ggml_type type) {
 bool sb_enabled() {
     static const bool enabled = [] {
         const char * env = std::getenv("GGML_HRX_HIP_DENSE_PREFILL_M128_SB");
-        return env != nullptr && *env != '\0' && std::atoi(env) != 0;
+        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
     }();
     return enabled;
 }

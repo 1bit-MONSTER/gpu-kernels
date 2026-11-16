@@ -816,17 +816,11 @@ static __device__ __forceinline__ void dense_gemm(const _Float16 * __restrict__ 
         if constexpr (SB) {
             const int  u     = SWIGLU ? f % NF : f / 2;
             const bool is_fa = SWIGLU ? f < NF : (f & 1) == 0;
-            if constexpr (FMT == DP_Q4_K) {
-                // select the values, not the arrays: a select of the two array addresses kept the
-                // accumulators in a stack object (576 B scratch, every K step loaded and stored).
-                // Q4_K only here because only Q4_K's default m128 exports become the SB body in this
-                // change; the other formats' SB tiles stay behind GGML_HRX_HIP_DENSE_PREFILL_M128_SB.
-                const float ax = accx[i][u][e];
-                const float ay = accy[i][u][e];
-                return is_fa == lower ? ax : ay;
-            } else {
-                return (is_fa == lower ? accx[i][u][e] : accy[i][u][e]);
-            }
+            // select the values, not the arrays: a select of the two array addresses kept the
+            // accumulators in a stack object (576 B scratch in m128, 320 B in m64, every K step loaded and stored)
+            const float ax = accx[i][u][e];
+            const float ay = accy[i][u][e];
+            return is_fa == lower ? ax : ay;
         } else {
             return accx[i][f][e];
         }
