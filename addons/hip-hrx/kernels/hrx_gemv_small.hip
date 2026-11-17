@@ -247,18 +247,59 @@ __device__ __forceinline__ void run(const float * __restrict__ w, const float * 
             s_x[t][u] = v;
         }
         __syncthreads();
+        // u outer (kChunk/4/32 compile-time float4 steps per lane per chunk), rows inner: x for a step is read from LDS
+        // once into registers and reused by every row; the kG weight float4s of a step are issued together and the next
+        // step's are prefetched before this step's FMAs. Rows past n are clamped to row n - 1 (loads stay uniform and in
+        // bounds; those accumulators are never written), and a partial chunk clamps the float4 index to the chunk's last
+        // one, where s_x is zero, so the finite weight adds 0. Measured on the 27B GDN alpha/beta shapes: 1759 vs 2993
+        // weighted_us against the row-outer body this replaces (1.70x), 14/14 correctness cases bad 0.
+        constexpr uint32_t kSteps = kChunk / 4 / 32;
+        constexpr uint32_t kG     = kRows <= 6 ? kRows : (kRows <= 8 ? 4 : 2);  // rows per register group (VGPR cap)
+        const uint32_t ulast = cl / 4 - 1;
 #pragma unroll
-        for (uint32_t r = 0; r < kRows; ++r) {
-            const uint32_t row = wave + r * kWaves;
-            if (row >= n) continue;
-            const float * wr = w + (size_t) row * w_s1f + c0;
-            for (uint32_t u = lane; 4 * u < cl; u += 32) {
-                const f32x4 wv = *reinterpret_cast<const f32x4 *>(wr + 4 * u);
+        for (uint32_t g = 0; g < kRows; g += kG) {
+            const float * wr[kG];
 #pragma unroll
-                for (uint32_t t = 0; t < kTok; ++t) {
-                    const f32x4 xv = s_x[t][u];
-                    acc[r][t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+            for (uint32_t r = 0; r < kG; ++r) {
+                const uint32_t row = wave + (g + r) * kWaves;
+                wr[r] = w + (size_t) (row < n ? row : n - 1) * w_s1f + c0;
+            }
+            f32x4 wv[kG];
+            {
+                const uint32_t u = lane < ulast ? lane : ulast;
+#pragma unroll
+                for (uint32_t r = 0; r < kG; ++r) wv[r] = *reinterpret_cast<const f32x4 *>(wr[r] + 4 * u);
+            }
+#pragma unroll
+            for (uint32_t s = 0; s < kSteps; ++s) {
+                f32x4 wn[kG];
+                if (s + 1 < kSteps) {
+                    const uint32_t un = lane + 32 * (s + 1);
+                    const uint32_t u  = un < ulast ? un : ulast;
+#pragma unroll
+                    for (uint32_t r = 0; r < kG; ++r) wn[r] = *reinterpret_cast<const f32x4 *>(wr[r] + 4 * u);
                 }
+                f32x4 xv[kTok];
+#pragma unroll
+                for (uint32_t t = 0; t < kTok; ++t) xv[t] = s_x[t][lane + 32 * s];
+#pragma unroll
+                for (uint32_t r = 0; r < kG; ++r) {
+#pragma unroll
+                    for (uint32_t t = 0; t < kTok; ++t) {
+                        float a = acc[g + r][t];
+                        a = fmaf(wv[r].x, xv[t].x, a);
+                        a = fmaf(wv[r].y, xv[t].y, a);
+                        a = fmaf(wv[r].z, xv[t].z, a);
+                        a = fmaf(wv[r].w, xv[t].w, a);
+                        acc[g + r][t] = a;
+                    }
+                }
+                if (s + 1 < kSteps) {
+#pragma unroll
+                    for (uint32_t r = 0; r < kG; ++r) wv[r] = wn[r];
+                }
+                // keep the scheduler from hoisting later steps' loads into this one (VGPR blow-up at r8/r16)
+                if (kRows > 6) __builtin_amdgcn_sched_barrier(0);
             }
         }
     }
