@@ -265,7 +265,12 @@ def check_dispatchers(addon_dir: str, manifest_path: str) -> int:
     known = {n for n, _ in read_manifest(manifest_path)}
     missing = [(n, f, line) for n, f, line in dispatcher_kernel_names(addon_dir) if n not in known]
     if not missing:
-        print(f"dispatchers name only manifest kernels ({len(known)} in the manifest)")
+        # The sibling --check reports kernel-OBJECT entries, so a kernel that lives in two objects (fa_decode_d128_v2u8
+        # in fa_decode and fa_decode_q8) makes the two totals differ by one. That has cost two investigations, both
+        # mine, so the difference is named here instead of left to be counted again.
+        rows = len(read_manifest(manifest_path))
+        extra = f"; {rows - len(known)} row(s) are a second object for a kernel already named" if rows != len(known) else ""
+        print(f"dispatchers name only manifest kernels ({len(known)} distinct names{extra})")
         return 0
     sources = kernel_source_text(addon_dir)
     nowhere = {n for n, _, _ in missing if n not in sources}
@@ -401,7 +406,11 @@ def main(argv):
             if current != text:
                 print(f"FAIL: {path} is stale - run tools/gen-kernel-ids.py")
                 return 1
-        print(f"headers match the manifest ({len(rows)} kernels)")
+        # engine#112-review / gpu-kernels#111: two tools report a manifest size and they differ by one, which has now
+        # cost two separate investigations (both mine). The manifest holds one line per (kernel, object) pair, so a
+        # kernel that lives in two objects -- fa_decode_d128_v2u8 in fa_decode and fa_decode_q8 -- is two entries and
+        # one name. Say that here rather than making the next reader count it.
+        print(f"headers match the manifest ({len(rows)} kernel-object entries)")
     else:
         for path, text in outputs.items():
             with open(path, "w") as f:
