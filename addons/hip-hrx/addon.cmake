@@ -78,6 +78,13 @@ target_link_libraries(ggml-hrx-dense-prefill-bench PRIVATE hrx::hrx ggml-base)
 target_include_directories(ggml-hrx-dense-prefill-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(ggml-hrx-dense-prefill-bench PRIVATE cxx_std_17)
 
+# ggml-hrx-gemv-small-prefill-bench: the prefill GEMV (hip.gemv_small_prefill) on real GGUF tensors, with the
+# Cauchy-Schwarz error bar that gpu-kernels#109/#113 established.
+add_executable(ggml-hrx-gemv-small-prefill-bench "${CMAKE_CURRENT_LIST_DIR}/tools/gemv-small-prefill-bench.cpp")
+target_link_libraries(ggml-hrx-gemv-small-prefill-bench PRIVATE hrx::hrx ggml-base)
+target_include_directories(ggml-hrx-gemv-small-prefill-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(ggml-hrx-gemv-small-prefill-bench PRIVATE cxx_std_17)
+
 # gpt-oss decode harnesses and gemv-harness (hrx_gemv_small.hip) (HIP module API on the raw code objects; test tools only). Built when the
 # HIP CMake package is found, e.g. -Dhip_DIR=$(rocm-sdk path --cmake)/hip; skipped otherwise.
 # GPU_TARGETS (hip::device's --offload-arch list) follows GGML_HRX_HIP_TARGETS unless set by the caller.
