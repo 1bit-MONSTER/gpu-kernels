@@ -134,6 +134,7 @@ const char * fmt_name(ggml_type t) {
         case GGML_TYPE_Q8_0: return "q80";
         case GGML_TYPE_PQ2_0: return "pq2";
         case GGML_TYPE_Q4_0: return "t2";
+        case GGML_TYPE_IQ1_S: return "iq1s";   // engine#2832
         default: return nullptr;
     }
 }

@@ -89,6 +89,7 @@ const char * format_name(ggml_type type) {
         case GGML_TYPE_Q5_K: return "q5k";
         case GGML_TYPE_Q6_K: return "q6k";
         case GGML_TYPE_IQ4_XS: return "iq4xs";
+        case GGML_TYPE_IQ1_S: return "iq1s";   // engine#2832: 1-bit 27B prefill (was declining -> Q4_K dequant fallback)
         case GGML_TYPE_IQ4_NL: return "iq4nl";
         case GGML_TYPE_Q3_K: return "q3k";
         case GGML_TYPE_Q8_0: return "q80";
@@ -101,9 +102,9 @@ const char * format_name(ggml_type type) {
     }
 }
 
-constexpr const char * kFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k", "nvfp4", "q2_0", "t2", "pq2" };
+constexpr const char * kFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k", "nvfp4", "q2_0", "t2", "pq2", "iq1s" };
 // Plain projections also take Q8_0 (no Q8_0 gate/up kernels: swiglu_symbol finds none and declines).
-constexpr const char * kMmFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k", "q80", "nvfp4", "q2_0", "t2", "pq2" };
+constexpr const char * kMmFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q3k", "q80", "nvfp4", "q2_0", "t2", "pq2", "iq1s" };
 
 // Formats built only as a gate/up pair with themselves (kernels/kquant_tokens_q8.hip has no mixed kernel).
 bool self_paired_only(const std::string & f) {

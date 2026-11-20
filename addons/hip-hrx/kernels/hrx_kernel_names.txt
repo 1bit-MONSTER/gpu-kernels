@@ -296,6 +296,7 @@ kqt1h_swiglu_pq2_pq2 kquant_tokens_q8
 kqt1h_swiglu_pq2_pq2_k20 kquant_tokens_q8
 kqt1h_swiglu_t2_t2 kquant_tokens_q8
 kqt1h_swiglu_t2_t2_k20 kquant_tokens_q8
+kqt_mm_iq1s kquant_tokens_q8
 kqt_mm_iq4nl kquant_tokens_q8
 kqt_mm_iq4nl_t16 kquant_tokens_q8
 kqt_mm_iq4xs kquant_tokens_q8
@@ -319,6 +320,7 @@ kqt_mm_q80 kquant_tokens_q8
 kqt_mm_q80_t16 kquant_tokens_q8
 kqt_mm_t2 kquant_tokens_q8
 kqt_mm_t2_t16 kquant_tokens_q8
+kqt_swiglu_iq1s_iq1s kquant_tokens_q8
 kqt_swiglu_iq4nl_iq4nl kquant_tokens_q8
 kqt_swiglu_iq4nl_iq4nl_t16 kquant_tokens_q8
 kqt_swiglu_iq4nl_iq4xs kquant_tokens_q8

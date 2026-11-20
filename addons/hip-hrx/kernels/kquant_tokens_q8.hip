@@ -89,19 +89,23 @@ constexpr int      kNVFP4     = 7;
 constexpr int      kQ2_0      = 8;
 constexpr int      kT2        = 9;   // format 90: packed exact-ternary Q4_0 (ggml-hrx dispatch/ternary-q4-0.h)
 constexpr int      kPQ2       = 10;  // PrismML PQ2_0 (ggml type 142), two 34-byte blocks per 256 values
+constexpr int      kIQ1S      = 11;  // IQ1_S (engine#2832): 50-byte block, grid + 1-bit delta per 32 values
 
 template <int F> constexpr uint32_t block_bytes() {
     return F == kQ4K ? 144u : F == kQ5K ? 176u : F == kQ6K ? 210u : F == kIQ4XS ? 136u : F == kQ3K ? 110u :
-           F == kQ80 ? 272u : F == kQ2_0 ? 72u : F == kT2 || F == kPQ2 ? 68u : 144u;  // NVFP4: four 36-byte super blocks
+           F == kQ80 ? 272u : F == kQ2_0 ? 72u : F == kT2 || F == kPQ2 ? 68u : F == kIQ1S ? 50u :
+           144u;  // NVFP4: four 36-byte super blocks
 }
 
 template <int F> constexpr bool is_ternary() {
     return F == kT2 || F == kPQ2;
 }
 
+#include "iq1s_grid.inc"   // ggml's iq1s_grid, 2048 x 8 signed bytes (generated, see tools/gen-iq1s-grid.py)
+
 template <int F> constexpr bool is_signed() {
     return F == kQ6K || F == kIQ4XS || F == kIQ4NL || F == kQ3K || F == kQ80 || F == kNVFP4 || F == kQ2_0 || F == kT2 ||
-           F == kPQ2;
+           F == kPQ2 || F == kIQ1S;
 }
 
 __device__ __forceinline__ float half_lo(uint32_t w) {
@@ -395,6 +399,13 @@ template <int F> __device__ __forceinline__ Raw load_raw(const uint8_t * blk, ui
         const uint2 q     = load8(b + 2u + 8u * (s & 1u));
         r.b.x             = q.x;
         r.b.y             = q.y;
+    } else if constexpr (F == kIQ1S) {
+        // 50-byte block (f16 d, qs[32], qh[16]) holds 256 values in eight 32-value groups; group s is d, the four
+        // qs bytes of that group and its little-endian qh halfword. 50 is even, so every group load is 2-byte aligned.
+        const uint8_t * b = blk + 50u * (s >> 3);
+        r.a.x             = *(const uint16_t *) b;
+        r.b.x             = *(const uint32_t *) (b + 2u + 4u * (s & 7u));
+        r.b.y             = *(const uint16_t *) (b + 34u + 2u * (s & 7u));
     } else if constexpr (F == kIQ4XS) {
         const uint2 hdr = *(const uint2 *) blk;
         r.a.x           = hdr.x;
@@ -411,7 +422,28 @@ template <int F> __device__ __forceinline__ Raw load_raw(const uint8_t * blk, ui
 template <int F, bool SEL = false> __device__ __forceinline__ Lane unpack(const Raw & r, uint32_t s) {
     Lane           l;
     const uint32_t q[4] = { r.b.x, r.b.y, r.b.z, r.b.w };
-    if constexpr (F == kQ4K || F == kQ5K) {
+    if constexpr (F == kIQ1S) {
+        // One 32-value group: four grid lookups of eight values. dl and the +-0.125 delta are the group's, so both
+        // segments share the scale and the lane carries the delta for lane_dot's second (integer-sum) term.
+        const uint32_t h     = r.b.y;
+        const float    dl    = half_lo(r.a.x) * (float) (2u * ((h >> 12) & 7u) + 1u);
+        const float    delta = (h & 0x8000u) ? -0.125f : 0.125f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t index = ((r.b.x >> (8u * g)) & 0xFFu) | (((h >> (3u * g)) & 7u) << 8);
+            const uint64_t grid  = kIQ1SGrid[index];          // eight signed bytes: values 8g .. 8g + 7
+            const uint32_t w0    = (uint32_t) grid, w1 = (uint32_t) (grid >> 32);
+            if (g < 2) {
+                l.lo[2 * g + 0] = w0;
+                l.lo[2 * g + 1] = w1;
+            } else {
+                l.hi[2 * (g - 2) + 0] = w0;
+                l.hi[2 * (g - 2) + 1] = w1;
+            }
+        }
+        l.slo = l.shi = dl;
+        l.mlo = l.mhi = delta;
+    } else if constexpr (F == kQ4K || F == kQ5K) {
         const uint32_t j     = s >> 1;
         const uint32_t qh[4] = { r.c.x, r.c.y, r.c.z, r.c.w };
 #pragma unroll
@@ -658,6 +690,30 @@ template <int F, bool EXACT = false> __device__ __forceinline__ float lane_dot(c
             i = __builtin_amdgcn_sudot4(true, (int) ahi[w], true, (int) l.hi[w], i, false);
         }
         return l.slo * half_lo(a.ds_lo) * (float) i;
+    }
+    if constexpr (F == kIQ1S) {
+        // w = dl*(grid + delta): the grid part is the integer dot, the delta part is dl*delta*sum(q) and q8_1 already
+        // stores d*sum(q) as the block's `s` half, so both terms are one fma each (no extra reduction).
+        static_assert(!EXACT, "IQ1_S has no exact-activation path: the t16 variant is not instantiated for it");
+        int i_lo = 0, i_hi = 0;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            i_lo = __builtin_amdgcn_sudot4(true, (int) alo[w], true, (int) l.lo[w], i_lo, false);
+            i_hi = __builtin_amdgcn_sudot4(true, (int) ahi[w], true, (int) l.hi[w], i_hi, false);
+        }
+        // The delta term needs the activation sum of THIS SEGMENT, not of the 32-value q8_1 block: `half_hi(a.ds_*)`
+        // is d*sum over the whole block, so using it added the same delta contribution to both halves (measured on the
+        // 27B: NMSE 0.0531 against the bench's own dequant reference). Sum the 16 values per segment instead, with the
+        // dot instruction against a vector of ones - four more dots, no extra reduction.
+        int s_lo = 0, s_hi = 0;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            s_lo = __builtin_amdgcn_sudot4(true, (int) alo[w], false, 0x01010101, s_lo, false);
+            s_hi = __builtin_amdgcn_sudot4(true, (int) ahi[w], false, 0x01010101, s_hi, false);
+        }
+        const float dl_lo = l.slo * half_lo(a.ds_lo);
+        const float dl_hi = l.shi * half_lo(a.ds_hi);
+        return dl_lo * ((float) i_lo + l.mlo * (float) s_lo) + dl_hi * ((float) i_hi + l.mhi * (float) s_hi);
     }
     int i_lo = 0, i_hi = 0;
 #pragma unroll
@@ -2231,6 +2287,10 @@ KQT_SWIGLU_(kqt_swiglu_q2_0_q2_0, kQ2_0, kQ2_0, KQT_SW_GEOMETRY)
 // Ternary 2-bit rows (Ternary-Bonsai-2-27B: the exact-ternary Q4_0 file's format-90 copy, PrismML PQ2_0)
 KQT_MM_(kqt_mm_t2, kT2, KQT_MM_GEOMETRY)
 KQT_MM_(kqt_mm_pq2, kPQ2, KQT_MM_GEOMETRY)
+// IQ1_S (engine#2832): plain projections and the gate/up pair, both 1-bit 27B shapes. No t16 variant: the
+// exact-activation path is a different (q8_1 `s` as d*sum) contract and IQ1_S has only been proven on the main one.
+KQT_MM_(kqt_mm_iq1s, kIQ1S, KQT_MM_GEOMETRY)
+KQT_SWIGLU_(kqt_swiglu_iq1s_iq1s, kIQ1S, kIQ1S, KQT_SW_GEOMETRY)
 KQT_SWIGLU_(kqt_swiglu_t2_t2, kT2, kT2, KQT_SW_GEOMETRY)
 KQT_SWIGLU_(kqt_swiglu_pq2_pq2, kPQ2, kPQ2, KQT_SW_GEOMETRY)
 
