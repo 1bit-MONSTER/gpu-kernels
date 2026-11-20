@@ -128,6 +128,18 @@ bool launch_dense_kquant_swiglu(const std::map<std::string, int64_t> & parameter
     return true;
 }
 
+// dense_q4k_swiglu_q8_decode has its own workgroup size: 32 * Q44_WAVES threads (Q44_WAVES in
+// kernels/dense_decode_kquant.hip; the two must agree). Still 32 output rows per workgroup.
+constexpr uint32_t kQ4Q4ThreadsPerWorkgroup = 32 * 16;
+
+bool launch_dense_q4k_swiglu(const std::map<std::string, int64_t> & parameters, HipLaunchGeometry & geometry) {
+    if (!launch_dense_kquant_swiglu(parameters, geometry)) {
+        return false;
+    }
+    geometry.workgroup_size = { kQ4Q4ThreadsPerWorkgroup, 1, 1 };
+    return true;
+}
+
 bool distinct(const Value & a, const Value & b) {
     return a.id != b.id && a.storage != b.storage;
 }
@@ -293,7 +305,7 @@ void register_hip_dense_kquant_swiglu_dispatch(DispatchRegistryBuilder & registr
               { "q8_output", ResourceAccess::Write } },
             { "input_size", "output_size", "publish_q8" },
             { "output_size" },
-            launch_dense_kquant_swiglu,
+            symbol == kQ4Q4 ? launch_dense_q4k_swiglu : launch_dense_kquant_swiglu,
         });
     }
     if (hip_code_object_embedded(kQ41CodeObject)) {

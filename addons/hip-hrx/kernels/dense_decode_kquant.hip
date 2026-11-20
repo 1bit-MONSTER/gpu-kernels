@@ -253,6 +253,107 @@ __device__ __forceinline__ void kq_swiglu_q8_decode(const uint8_t * __restrict__
     kq_swiglu_store<RPW>(result, acc_g, acc_u, out, out_q8, publish_q8);
 }
 
+// SEQ: the wave walks its RPW rows one after the other (one row's loads in flight at a time), so the
+// register cost is that of RPW = 1 while the workgroup is RPW times smaller. Each row's accumulation
+// order is the same either way.
+template <int GF, int UF, int RPW, int WAVES, int W, int U, bool SEQ>
+__device__ __forceinline__ void kq_swiglu_q8_decode_rows(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate,
+                                                          const uint8_t * __restrict__ up, float * __restrict__ out,
+                                                          uint8_t * __restrict__ out_q8, uint32_t K, uint32_t N,
+                                                          uint32_t publish_q8) {
+    static_assert(RPW * WAVES == 32, "a workgroup owns one q8_1 block of outputs");
+    constexpr uint32_t LPB  = 32u / W;        // lanes per Q4_K block
+    constexpr uint32_t BPW  = 32u / LPB;      // blocks per wave per step
+    constexpr uint32_t BPL  = 4u * W;         // code bytes per lane
+    constexpr uint32_t LPP  = LPB / 4u;       // lanes per sub-block pair
+    __shared__ float   result[32];
+
+    const uint32_t lane     = threadIdx.x & 31u;
+    const uint32_t wave     = threadIdx.x >> 5;
+    const uint32_t sub      = lane % LPB;
+    const uint32_t j        = sub / LPP;
+    const uint32_t part     = sub % LPP;
+    const uint32_t nb       = K >> 8;
+    const uint32_t row0     = blockIdx.x * 32u + wave * RPW;
+    const size_t   g_row_size = (size_t) nb * block_bytes<GF>();
+    const size_t   u_row_size = (size_t) nb * block_bytes<UF>();
+
+    const uint8_t * g_rows = gate + (size_t) row0 * g_row_size;
+    const uint8_t * u_rows = up + (size_t) row0 * u_row_size;
+    // codes of this lane: bytes BPL*sub of qs; Q5_K high bits: the qh bytes of the same positions.
+    const uint32_t  g_qs   = codes_offset<GF>() + BPL * sub;
+    const uint32_t  u_qs   = codes_offset<UF>() + BPL * sub;
+    const uint32_t  w_qh   = 16u + BPL * part;
+    const uint32_t  a_qs   = 16u + 64u * (j & 1u) + BPL * part;
+    const uint32_t  a_ds   = 8u * (j & 1u);
+
+    float acc_g[RPW] = {};
+    float acc_u[RPW] = {};
+    constexpr int RI = SEQ ? 1 : RPW;   // rows in flight per pass
+    constexpr int NS = SEQ ? RPW : 1;   // passes
+#pragma unroll 1
+    for (int s = 0; s < NS; ++s) {
+        const uint8_t * g_rows_s = g_rows + (size_t) s * g_row_size;
+        const uint8_t * u_rows_s = u_rows + (size_t) s * u_row_size;
+        float pg[RI] = {};
+        float pu[RI] = {};
+
+        for (uint32_t b0 = lane / LPB; b0 < nb; b0 += BPW * U) {
+            uint4    gh[U][RI], uh[U][RI];
+            Words<W> gq[U][RI], uq[U][RI], gqh[U][RI], uqh[U][RI], alo[U], ahi[U];
+            uint2    ds[U];
+            bool     valid[U];
+#pragma unroll
+            for (int k = 0; k < U; ++k) {
+                const uint32_t b = b0 + k * BPW;
+                valid[k]         = k == 0 || b < nb;
+                const uint32_t bs = valid[k] ? b : b0;
+                const uint8_t * ag = act + (size_t) (2u * bs + (j >> 1)) * 144u;
+                ds[k]              = *(const uint2 *) (ag + a_ds);
+                alo[k]             = load_words<W>(ag + a_qs);
+                ahi[k]             = load_words<W>(ag + a_qs + 32u);
+#pragma unroll
+                for (int r = 0; r < RI; ++r) {
+                    const uint8_t * gb = g_rows_s + r * g_row_size + (size_t) bs * block_bytes<GF>();
+                    const uint8_t * ub = u_rows_s + r * u_row_size + (size_t) bs * block_bytes<UF>();
+                    gh[k][r]           = *(const uint4 *) gb;
+                    gq[k][r]           = load_words<W>(gb + g_qs);
+                    uh[k][r]           = *(const uint4 *) ub;
+                    uq[k][r]           = load_words<W>(ub + u_qs);
+                    if constexpr (GF == kQ5K) {
+                        gqh[k][r] = load_words<W>(gb + w_qh);
+                    }
+                    if constexpr (UF == kQ5K) {
+                        uqh[k][r] = load_words<W>(ub + w_qh);
+                    }
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < U; ++k) {
+                if (!valid[k]) {
+                    continue;
+                }
+                const float dlo = half_lo(ds[k].x), slo = half_hi(ds[k].x);
+                const float dhi = half_lo(ds[k].y), shi = half_hi(ds[k].y);
+#pragma unroll
+                for (int r = 0; r < RI; ++r) {
+                    pg[r] += kq_lane_dot<GF, W>(gh[k][r], gq[k][r], gqh[k][r], alo[k], ahi[k], dlo, slo, dhi, shi, j);
+                    pu[r] += kq_lane_dot<UF, W>(uh[k][r], uq[k][r], uqh[k][r], alo[k], ahi[k], dlo, slo, dhi, shi, j);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            if (SEQ ? r == s : true) {
+                acc_g[r] = pg[SEQ ? 0 : r];
+                acc_u[r] = pu[SEQ ? 0 : r];
+            }
+        }
+    }
+
+    kq_swiglu_store<RPW>(result, acc_g, acc_u, out, out_q8, publish_q8);
+}
+
 // The lane's two 16-value groups against its 16 + 16 activations: the 16 codes of a group are int8 (the
 // e2m1 table x2), it has its own UE4M3 group scale, and both groups sit in one 32-value q8_1 block whose
 // d scales the whole lane. u = sub & 1 picks the pair of scale bytes out of the super block's dword.
@@ -474,7 +575,41 @@ DENSE_Q2_SWIGLU(dense_q2_0_swiglu_q8_decode, 1, 32, 3)
 // block, 1..3 blocks per lane per step): one row of gate and up per wave, 32 waves, 3 blocks per
 // step was fastest on all three (gfx1151).
 DENSE_NV_SWIGLU(dense_nvfp4_swiglu_q8_decode, 1, 32, 3)
-DENSE_KQ_SWIGLU(dense_q4k_swiglu_q8_decode, kQ4K, kQ4K, 1, 32, 4, 3)
+// Q4_K/Q4_K has its own geometry (launch_dense_q4k_swiglu in dispatch-hip-dense-swiglu.cpp must match
+// Q44_WAVES): Q44_RPW rows per wave, Q44_WAVES waves, so several workgroups are resident per WGP and one
+// workgroup's reduction/epilogue overlaps the next one's loads. When the row's block count is a multiple
+// of BPW * Q44_U_WIDE (Qwen3.8 27B: K = 5120, nb = 20, U = 5) a lane issues all its blocks in one step
+// with no idle slot. U, RPW and WAVES do not change the per-lane block order or the reduction order.
+#ifndef Q44_RPW
+#define Q44_RPW 2
+#endif
+#ifndef Q44_WAVES
+#define Q44_WAVES 16
+#endif
+#ifndef Q44_U_WIDE
+#define Q44_U_WIDE 5
+#endif
+#ifndef Q44_SEQ
+#define Q44_SEQ 1
+#endif
+#ifndef Q44_U
+#define Q44_U 3
+#endif
+#ifdef Q44_WPE
+#define Q44_ATTR __attribute__((amdgpu_waves_per_eu(Q44_WPE)))
+#else
+#define Q44_ATTR
+#endif
+extern "C" __global__ void __launch_bounds__(32 * Q44_WAVES) Q44_ATTR
+HRX_SYM(dense_q4k_swiglu_q8_decode)(const uint8_t * __restrict__ act, const uint8_t * __restrict__ gate,
+                                    const uint8_t * __restrict__ up, float * __restrict__ out,
+                                    uint8_t * __restrict__ out_q8, uint32_t K, uint32_t N, uint32_t publish_q8) {
+    if ((K >> 8) % (4u * Q44_U_WIDE) == 0u) {
+        kq_swiglu_q8_decode_rows<kQ4K, kQ4K, Q44_RPW, Q44_WAVES, 4, Q44_U_WIDE, Q44_SEQ != 0>(act, gate, up, out, out_q8, K, N, publish_q8);
+    } else {
+        kq_swiglu_q8_decode_rows<kQ4K, kQ4K, Q44_RPW, Q44_WAVES, 4, Q44_U, Q44_SEQ != 0>(act, gate, up, out, out_q8, K, N, publish_q8);
+    }
+}
 DENSE_KQ_SWIGLU(dense_q5k_swiglu_q8_decode, kQ5K, kQ5K, 1, 32, 4, 3)
 DENSE_KQ_SWIGLU(dense_q4k_q5k_swiglu_q8_decode, kQ4K, kQ5K, 1, 32, 4, 3)
 DENSE_KQ_SWIGLU(dense_q5k_q4k_swiglu_q8_decode, kQ5K, kQ4K, 1, 32, 4, 3)
