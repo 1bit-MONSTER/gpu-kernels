@@ -217,7 +217,8 @@ int m128_mode() {
 //
 // Every one of those twelve rows has the _sb tile slowest, and m128 is best or within 4.5 % of best in eleven of them,
 // so the exclusion is removed rather than re-tuned. Its own shape caveat stays true and is why the guard below is
-// unchanged: m128 still needs tokens >= 256, N >= 1024 and >= 16 workgroups.
+// unchanged except for the workgroup bound: m128 still needs tokens >= 256 and N >= 1024, but >= 32 workgroups
+// rather than 16 (gpu-kernels#112: 16 admitted it in the only band where it measured slower).
 // Below 256 tokens the m64 tile wins on its own terms, not just on availability: at T=192 an m128 tile
 // carries 256 rows of which 64 are padding, while three m64 tiles carry exactly 192 -- measured 0.679 ms
 // (m64 plain) against 0.773 ms (m128), and 2.9x against the _sb tile that used to be the only m64 built.
@@ -228,8 +229,18 @@ bool m128_fits(ggml_type type, int64_t K, int64_t N, int64_t tokens) {
     if (m128_mode() == 2) {
         return true;
     }
+    // engine gpu-kernels#112: 16 admitted m128 in the one band where it loses. Measured on Qwen3-0.6B Q4_K
+    // (K=1024), five repeats per point in a single ticket, medians, ranges non-overlapping on every non-tie row:
+    //
+    //   workgroups  16      24      32      36      40
+    //   winner      tie     m64     m128    m128    m128        (max m128 deficit in the band: 30 % at wg 24)
+    //
+    // so 32 separates every measured point and 16 selects m128 for its only losing case. The twelve rows behind the
+    // old bound are `blk.0.ffn_down` at N=5120 -> ceil(5120/256) = 20 columns, i.e. 40/80/160/640 workgroups at the
+    // tokens measured there (255/256, 512, 1024, 4096), and the "few workgroups" case quoted above is N=1024 at 256
+    // tokens = 8, excluded by the bound on both sides of this change. So no recorded row moves.
     const int64_t workgroups = ((tokens + 127) / 128) * ((N + 255) / 256);
-    return m128_mode() == 1 && N >= 1024 && workgroups >= 16;
+    return m128_mode() == 1 && N >= 1024 && workgroups >= 32;
 }
 
 // Formats with an m128_w8_f2_sb build (B lane-half pairs). Measured faster than m128_w8_f2 on AMD clang 23.0.0git
