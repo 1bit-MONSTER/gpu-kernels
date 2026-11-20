@@ -108,7 +108,14 @@ constexpr const char * kMmFormats[] = { "q4k", "q5k", "q6k", "iq4xs", "iq4nl", "
 
 // Formats built only as a gate/up pair with themselves (kernels/kquant_tokens_q8.hip has no mixed kernel).
 bool self_paired_only(const std::string & f) {
-    return f == "nvfp4" || f == "q2_0" || f == "t2" || f == "pq2";
+    return f == "nvfp4" || f == "q2_0" || f == "t2" || f == "pq2" || f == "iq1s";
+}
+
+// Formats with no 9..16-token kernel: the t16 list is otherwise exhaustive, and every name in it is looked up in the
+// code object by check_hip_kernel_abis(), so a name with no kernel aborts the backend at load for every model
+// (engine#2832: kqt_mm_iq1s_t16 did exactly that after IQ1_S was added to kMmFormats).
+bool no_t16(const std::string & f) {
+    return f == "iq1s";
 }
 
 // Largest batch taken: 16, or GGML_HRX_KQT_MAX_TOKENS (2..16).
@@ -215,6 +222,9 @@ const std::vector<std::string> & mm_names() {
         std::vector<std::string> v;
         for (const bool t16 : { false, true }) {
             for (const char * f : kMmFormats) {
+                if (t16 && no_t16(f)) {
+                    continue;
+                }
                 v.push_back(std::string("kqt_mm_") + f + suffix(t16));
             }
         }
@@ -229,6 +239,9 @@ const std::vector<std::string> & swiglu_names() {
         for (const bool t16 : { false, true }) {
             for (const char * g : kFormats) {
                 for (const char * u : kFormats) {
+                    if (t16 && (no_t16(g) || no_t16(u))) {
+                        continue;
+                    }
                     if (std::string(g) != u && (self_paired_only(g) || self_paired_only(u))) {
                         continue;
                     }
