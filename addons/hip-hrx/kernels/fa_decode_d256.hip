@@ -3,7 +3,7 @@
 // 1bit Binary License (LICENSE-BINARY).
 
 // Decode flash attention (1..8 query tokens) for head size 256 with long f16 KV caches, grouped-query
-// attention with G = Hq / Hkv query heads per KV head (template: 1, 2, 4, 6, 8), optionally followed
+// attention with G = Hq / Hkv query heads per KV head (template: 1, 2, 4, 6, 8, 12), optionally followed
 // by the output gate of Qwen3.5 / Qwen3.8 gated attention:
 //
 //   out[h] = softmax(scale * q[h] . K[kvh]^T + mask) V[kvh]          kvh = h / G
@@ -33,7 +33,8 @@
 //    q: (T-1) * q_tok_stride + (Hq-1) * q_head_stride + 256 floats; gate: (T-1) * gate_tok_stride +
 //    (Hq-1) * gate_head_stride + 256 floats; out: T * Hq * 256 floats;
 //  - partial_ml: T * Hq * S * 2 floats, partial_o: T * Hq * S * 256 floats, counters: T * Hkv words;
-//  - LDS: scores C * GP <= 4096 floats (C <= 512), merge weights G * S <= 4096 floats.
+//  - LDS: scores C * GP <= 4096 floats (C <= 512; C <= 320 at G = 12, GP = 12), merge weights G * S <= 4096 floats.
+//  - G <= 16: the score loop gives query head g to lane g of each 16-lane token group.
 
 #include "kq_dot.h"
 #include "hrx_build_metadata.h"
@@ -84,11 +85,14 @@ __device__ __forceinline__ void fa_d256(const float * __restrict__ q, const uint
                                         float * partial_o, uint32_t * counters, uint32_t n_kv, uint32_t Hkv,
                                         uint32_t scale_bits, uint32_t q_head_stride, uint32_t k_row_stride,
                                         uint32_t k_head_stride, uint32_t v_row_stride, uint32_t v_head_stride,
-                                        uint32_t gate_head_stride, uint32_t C, uint32_t S, uint32_t block) {
-    constexpr uint32_t GP = G <= 4 ? 4 : 8;  // score row stride: float4 reads in the value loop
+                                        uint32_t gate_head_stride, uint32_t C, uint32_t S, uint32_t block,
+                                        uint32_t skip) {
+    static_assert(G >= 1 && G <= 16, "one score lane per query head of the group");
+    constexpr uint32_t GP = (G + 3u) / 4u * 4u;  // score row stride: float4 reads in the value loop (4, 8, 12)
     __shared__ __attribute__((aligned(16))) float buf[kBufF];
-    __shared__ float    stat_m[8], stat_l[8];
+    __shared__ float    stat_m[16], stat_l[16];
     __shared__ uint32_t last;
+    __shared__ uint8_t  live[512];  // live[tt]: the token's mask is not -inf (C <= 512)
 
     const uint32_t tid   = threadIdx.x;
     const uint32_t lane  = tid & 31u;
@@ -125,10 +129,22 @@ __device__ __forceinline__ void fa_d256(const float * __restrict__ q, const uint
         for (uint32_t u = 0; u < U; ++u) {
             const uint32_t tt = tb + u * STEP + wave * 2u + to;
             const uint32_t t  = t0 + min(tt, tn - 1u);
-            const uint4 *  p  = (const uint4 *) (kbase + (size_t) t * k_row_stride);
-            kr[u][0]          = p[0];
-            kr[u][1]          = p[1];
             mk[u]             = half_lo(mask[t]);
+        }
+#pragma unroll
+        for (uint32_t u = 0; u < U; ++u) {
+            // a -inf mask cell scores -inf whatever K holds: with skip set its K row is not read (zeros instead), so
+            // the cost follows the live cells of a sparse (QSA) mask; the scores are the same either way
+            const uint32_t tt = tb + u * STEP + wave * 2u + to;
+            const uint32_t t  = t0 + min(tt, tn - 1u);
+            if (skip == 0u || mk[u] != -INFINITY) {
+                const uint4 * p = (const uint4 *) (kbase + (size_t) t * k_row_stride);
+                kr[u][0]        = p[0];
+                kr[u][1]        = p[1];
+            } else {
+                kr[u][0] = make_uint4(0u, 0u, 0u, 0u);
+                kr[u][1] = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
 #pragma unroll
         for (uint32_t u = 0; u < U; ++u) {
@@ -156,6 +172,9 @@ __device__ __forceinline__ void fa_d256(const float * __restrict__ q, const uint
                     x = j == g ? d[g] : x;
                 }
                 sc[tt * GP + j] = x * scale + mk[u];
+            }
+            if (tt < tn && j == 0u) {
+                live[tt] = mk[u] != -INFINITY ? 1u : 0u;
             }
         }
     }
@@ -204,7 +223,15 @@ __device__ __forceinline__ void fa_d256(const float * __restrict__ q, const uint
 #pragma unroll
         for (uint32_t u = 0; u < UV; ++u) {
             const uint32_t tt = tb + 4u * u + ts;
-            vr[u] = *(const uint4 *) (vbase + (size_t) (t0 + min(tt, tn - 1u)) * v_row_stride);
+            // a -inf cell has p = exp(-inf - m) = 0 for every head, so its V row adds exactly 0: with skip set it is
+            // not read (zeros), and neither is the clamped row past the chunk end, whose p is 0 too
+            if (tt < tn && (skip == 0u || live[tt] != 0u)) {
+                vr[u] = *(const uint4 *) (vbase + (size_t) (t0 + tt) * v_row_stride);
+            } else if (skip == 0u) {
+                vr[u] = *(const uint4 *) (vbase + (size_t) (t0 + tn - 1u) * v_row_stride);
+            } else {
+                vr[u] = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
 #pragma unroll
         for (uint32_t u = 0; u < UV; ++u) {
@@ -373,13 +400,13 @@ __device__ __forceinline__ void fa_d256(const float * __restrict__ q, const uint
          float * partial_o, uint32_t * counters, uint32_t n_kv, uint32_t Hq, uint32_t Hkv, uint32_t scale_bits,     \
          uint32_t q_head_stride, uint32_t k_row_stride, uint32_t k_head_stride, uint32_t v_row_stride,              \
          uint32_t v_head_stride, uint32_t gate_head_stride, uint32_t C, uint32_t S, uint32_t T,                     \
-         uint32_t q_tok_stride, uint32_t mask_row_stride, uint32_t gate_tok_stride) {                               \
+         uint32_t q_tok_stride, uint32_t mask_row_stride, uint32_t gate_tok_stride, uint32_t skip) {                \
         const uint32_t t = blockIdx.x % T;                                                                          \
         fa_d256<G, GATE>(q + (size_t) t * q_tok_stride, k, v, mask + (size_t) t * mask_row_stride,                  \
                          gate + (size_t) t * gate_tok_stride, out + (size_t) t * Hq * kD,                           \
                          partial_ml + (size_t) t * Hq * S * 2u, partial_o + (size_t) t * Hq * S * kD,               \
                          counters + (size_t) t * Hkv, n_kv, Hkv, scale_bits, q_head_stride, k_row_stride,           \
-                         k_head_stride, v_row_stride, v_head_stride, gate_head_stride, C, S, blockIdx.x / T);       \
+                         k_head_stride, v_row_stride, v_head_stride, gate_head_stride, C, S, blockIdx.x / T, skip); \
     }
 
 FA_D256(fa_decode_d256_g1, 1, false)
@@ -387,8 +414,10 @@ FA_D256(fa_decode_d256_g2, 2, false)
 FA_D256(fa_decode_d256_g4, 4, false)
 FA_D256(fa_decode_d256_g6, 6, false)
 FA_D256(fa_decode_d256_g8, 8, false)
+FA_D256(fa_decode_d256_g12, 12, false)
 FA_D256(fa_decode_d256_g1_gate, 1, true)
 FA_D256(fa_decode_d256_g2_gate, 2, true)
 FA_D256(fa_decode_d256_g4_gate, 4, true)
 FA_D256(fa_decode_d256_g6_gate, 6, true)
 FA_D256(fa_decode_d256_g8_gate, 8, true)
+FA_D256(fa_decode_d256_g12_gate, 12, true)

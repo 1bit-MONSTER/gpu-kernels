@@ -12,8 +12,11 @@
 // 32-wide head loop, ReLU and a pre-scaled weight per head, plus the block mask. For this model n_embd = 128,
 // n_head = 32, n_kv = the layer's compressed rows.
 //
-// One workgroup per (stream, token); the threads stride over the cache rows. q for one token is
-// n_embd * n_head floats and is staged in LDS once (16 KiB at 128 x 32); each thread then walks its rows.
+// Grid (row chunks, stream, token): workgroup x covers cache rows [x row_chunk, x row_chunk + row_chunk), its
+// threads stride over them. q for one token is n_embd * n_head floats and is staged in LDS by every workgroup
+// (16 KiB at 128 x 32). The dispatcher uses one chunk (row_chunk >= n_kv) when there are enough (stream, token)
+// workgroups already (prefill) and splits the rows for decode, where one workgroup would walk the whole cache.
+// Each row is computed by one thread in the same order whatever the split, so the output does not depend on it.
 // K is read straight from the cache: f32 and f16 are served here (the default DSV4 cache is f16); a quantized
 // cache is declined by the matcher so this kernel never has to reimplement the type traits.
 //
@@ -45,7 +48,7 @@ HRX_SYM(hrx_lightning_indexer)(const float * __restrict__ q, const void * __rest
                       uint32_t k_sk, uint32_t k_ss,
                       uint32_t w_st, uint32_t w_ss,
                       uint32_t m_st, uint32_t m_ss, uint32_t mask_ne3,
-                      uint32_t d_st, uint32_t d_ss) {
+                      uint32_t d_st, uint32_t d_ss, uint32_t row_chunk) {
     __shared__ float qs[lid::kMaxEmbd * lid::kMaxHeads];
     __shared__ float ws[lid::kMaxHeads];
 
@@ -68,7 +71,9 @@ HRX_SYM(hrx_lightning_indexer)(const float * __restrict__ q, const void * __rest
 
     const uint32_t m_off = (s % mask_ne3)*m_ss;
 
-    for (uint32_t ik = threadIdx.x; ik < n_kv; ik += lid::kThreads) {
+    const uint32_t row0   = blockIdx.x * row_chunk;
+    const uint32_t row_end = row0 + row_chunk < n_kv ? row0 + row_chunk : n_kv;
+    for (uint32_t ik = row0 + threadIdx.x; ik < row_end; ik += lid::kThreads) {
         float score = 0.0f;
         if (k_is_f16 != 0) {
             const __half * krow = (const __half *) k + (size_t) ik*k_sk + (size_t) s*k_ss;

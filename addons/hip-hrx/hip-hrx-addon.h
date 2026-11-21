@@ -22,6 +22,7 @@ void register_hip_dense_kquant_swiglu_dispatch(DispatchRegistryBuilder & registr
 void register_hip_gemv_small_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_hyperconn_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_lightning_indexer_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_top_k_mask_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_moe_combine_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_conv_window_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_q36_moe_tail_dispatch(DispatchRegistryBuilder & registry);

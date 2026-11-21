@@ -53,7 +53,7 @@ hrx_buffer_t device_buffer(hrx_device_t device, size_t size) {
 
 int main(int argc, char ** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: %s Hq Hkv n_kv [chunk=128] [iters=500] [masked_tail=7] [seed=1] [gate=1] [T=1]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s Hq Hkv n_kv [chunk=128] [iters=500] [masked_tail=7] [seed=1] [gate=1] [T=1] [skip=1] [sparse=0: keep every 4-cell block; N: keep 1 block in N]\n", argv[0]);
         return 2;
     }
     const uint32_t Hq = std::atoi(argv[1]), Hkv = std::atoi(argv[2]), n_kv = std::atoi(argv[3]);
@@ -63,6 +63,8 @@ int main(int argc, char ** argv) {
     const unsigned seed  = argc > 7 ? std::atoi(argv[7]) : 1;
     const bool     gate  = argc > 8 ? std::atoi(argv[8]) != 0 : true;
     const uint32_t T     = argc > 9 ? std::atoi(argv[9]) : 1;
+    const uint32_t skip   = argc > 10 ? std::atoi(argv[10]) != 0 : 1;
+    const uint32_t sparse = argc > 11 ? std::atoi(argv[11]) : 0;
     const uint32_t D = 256, S = (n_kv + C - 1) / C, G = Hq / Hkv, GS = 2 * D;
     const std::string sym = "fa_decode_d256_g" + std::to_string(G) + (gate ? "_gate" : "");
     const float    scale = 1.0f / std::sqrt((float) D);
@@ -76,7 +78,8 @@ int main(int argc, char ** argv) {
     for (auto & x : kc) x = ggml_fp32_to_fp16(nd(rng));
     for (auto & x : vc) x = ggml_fp32_to_fp16(nd(rng));
     for (uint32_t r = 0; r < T; ++r)
-        for (uint32_t t = 0; t < n_kv; ++t) mask[r * n_kv + t] = ggml_fp32_to_fp16(t + tail + (T - 1 - r) < n_kv ? 0.0f : -INFINITY);
+        for (uint32_t t = 0; t < n_kv; ++t) mask[r * n_kv + t] = ggml_fp32_to_fp16(t + tail + (T - 1 - r) < n_kv &&
+                                                                       (sparse == 0 || (t / 4) % sparse == 0 || t + 64 >= n_kv) ? 0.0f : -INFINITY);
     std::vector<double> ref(T * Hq * D);
     for (uint32_t r = 0; r < T; ++r)
     for (uint32_t h = 0; h < Hq; ++h) {
@@ -132,8 +135,8 @@ int main(int argc, char ** argv) {
     CHECK(hrx_synchronous_h2d(device, q.data(), qb, 0, q.size() * 4));
     CHECK(hrx_synchronous_h2d(device, gt.data(), gb, 0, gt.size() * 4));
     CHECK(hrx_synchronous_h2d(device, mask.data(), mb, 0, mask.size() * 2));
-    struct { uint32_t n_kv, Hq, Hkv, scale_bits, qhs, krs, khs, vrs, vhs, ghs, C, S, T, qts, mrs, gts; } c =
-        { n_kv, Hq, Hkv, 0, D, (uint32_t) row, D, (uint32_t) row, D, GS, C, S, T, Hq * D, n_kv, Hq * GS };
+    struct { uint32_t n_kv, Hq, Hkv, scale_bits, qhs, krs, khs, vrs, vhs, ghs, C, S, T, qts, mrs, gts, skip; } c =
+        { n_kv, Hq, Hkv, 0, D, (uint32_t) row, D, (uint32_t) row, D, GS, C, S, T, Hq * D, n_kv, Hq * GS, skip };
     std::memcpy(&c.scale_bits, &scale, 4);
     const hrx_dispatch_config_t config = { { T * Hkv * S, 1, 1 }, { 128, 1, 1 }, 32 };
     auto dispatch = [&](int j, int slot) {
@@ -159,8 +162,11 @@ int main(int argc, char ** argv) {
         const double e = o[i] - ref[i];
         e2 += e * e; r2 += ref[i] * ref[i]; emax = std::max(emax, std::fabs(e)); rmax = std::max(rmax, std::fabs(ref[i]));
     }
-    std::printf("%s T=%u Hq=%u Hkv=%u n_kv=%u C=%u S=%u: NMSE %.3g max|err|/max|ref| %.3g, 5 repeats bit-identical: %s\n",
-                sym.c_str(), T, Hq, Hkv, n_kv, C, S, e2 / r2, emax / rmax, identical ? "yes" : "NO");
+    std::printf("%s T=%u Hq=%u Hkv=%u n_kv=%u C=%u S=%u skip=%u sparse=%u: NMSE %.3g max|err|/max|ref| %.3g, 5 repeats bit-identical: %s\n",
+                sym.c_str(), T, Hq, Hkv, n_kv, C, S, skip, sparse, e2 / r2, emax / rmax, identical ? "yes" : "NO");
+    uint64_t h = 1469598103934665603ull;  // FNV-1a of the output bits: compare runs (e.g. skip=0 vs skip=1)
+    for (float x : o) { uint32_t u; std::memcpy(&u, &x, 4); for (int i = 0; i < 4; ++i) { h ^= (u >> (8 * i)) & 0xffu; h *= 1099511628211ull; } }
+    std::printf("output hash %016llx\n", (unsigned long long) h);
     const bool pass = e2 / r2 < 1e-9 && emax / rmax < 1e-4 && identical;
     for (int i = 0; i < 20; ++i) dispatch(i % copies, iters + (i % 64));
     CHECK(hrx_stream_synchronize(stream));

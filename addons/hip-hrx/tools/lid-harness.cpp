@@ -12,7 +12,8 @@
 // mask indexing, every stride - which is where a kernel bug would be. The end-to-end proof (KLD on 12 chunks,
 // dispatch on vs off) is the CPU-oracle gate and needs the model to run on HRX, which engine #669 currently blocks.
 //
-// usage: lid-harness <code object> [tokens] [kv] [streams] [mask_ne3] [iters]
+// usage: lid-harness <code object> [tokens] [kv] [streams] [mask_ne3] [iters] [k_f16] [row_chunk=kv]
+// row_chunk < kv splits the rows over grid.x workgroups, as the dispatcher does for decode.
 
 #include <hip/hip_runtime.h>
 #include "../kernels/hrx_kernel_ids.h"   // the code object exports the opaque id, not the readable name
@@ -37,7 +38,7 @@ int64_t iE = 128, iH = 32;   // the model's indexer width and head count
 }  // namespace
 
 int main(int argc, char ** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: lid-harness <code object> [tokens] [kv] [streams] [mask_ne3] [iters]\n"); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: lid-harness <code object> [tokens] [kv] [streams] [mask_ne3] [iters] [k_f16] [row_chunk]\n"); return 2; }
     const std::string co = argv[1];
     const int64_t T = argc > 2 ? std::atoll(argv[2]) : 4;
     const int64_t K = argc > 3 ? std::atoll(argv[3]) : 512;
@@ -104,11 +105,14 @@ int main(int argc, char ** argv) {
     uint32_t w_st = H, w_ss = H*T;
     uint32_t m_st = K, m_ss = K*T, mask_ne3 = M;
     uint32_t d_st = K, d_ss = K*T;
+    uint32_t row_chunk = argc > 8 ? (uint32_t) std::atoi(argv[8]) : (uint32_t) K;
+    if (row_chunk == 0 || row_chunk > (uint32_t) K) row_chunk = (uint32_t) K;
+    const unsigned chunks = (unsigned) ((K + row_chunk - 1) / row_chunk);
 
     void * kargs[] = { &d_q, &d_k, &d_w, &d_m, &d_o, &uE, &uH, &uK, &uS, &k_is_f16,
-                       &q_sh, &q_st, &q_ss, &k_sk, &k_ss, &w_st, &w_ss, &m_st, &m_ss, &mask_ne3, &d_st, &d_ss };
+                       &q_sh, &q_st, &q_ss, &k_sk, &k_ss, &w_st, &w_ss, &m_st, &m_ss, &mask_ne3, &d_st, &d_ss, &row_chunk };
     const unsigned threads = 128;
-    CHECK(hipModuleLaunchKernel(fn, 1, (unsigned) S, (unsigned) T, threads, 1, 1, 0, nullptr, kargs, nullptr));
+    CHECK(hipModuleLaunchKernel(fn, chunks, (unsigned) S, (unsigned) T, threads, 1, 1, 0, nullptr, kargs, nullptr));
     CHECK(hipDeviceSynchronize());
     CHECK(hipMemcpy(dst.data(), d_o, dst.size()*sizeof(float), hipMemcpyDeviceToHost));
 
@@ -130,8 +134,8 @@ int main(int argc, char ** argv) {
         max_abs = std::max(max_abs, d); sum_abs += d;
         if (d != 0.0) ++ndiff;
     }
-    std::printf("lid: E=%ld H=%ld T=%ld K=%ld S=%ld M=%ld K_type=%s\n", (long)E, (long)H, (long)T, (long)K, (long)S, (long)M,
-                k_f16 ? "f16" : "f32");
+    std::printf("lid: E=%ld H=%ld T=%ld K=%ld S=%ld M=%ld K_type=%s row_chunk=%u (%u workgroups per token)\n", (long)E, (long)H,
+                (long)T, (long)K, (long)S, (long)M, k_f16 ? "f16" : "f32", row_chunk, chunks);
     std::printf("  bit-exact: %zu / %zu (%.3f%%), nan=%zu\n", dst.size() - ndiff - nnan, dst.size(),
                 100.0*double(dst.size() - ndiff - nnan)/double(dst.size()), nnan);
     std::printf("  max |diff| = %.3e   mean |diff| = %.3e\n", max_abs, sum_abs/double(dst.size()));
@@ -139,7 +143,7 @@ int main(int argc, char ** argv) {
 
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) {
-        CHECK(hipModuleLaunchKernel(fn, 1, (unsigned) S, (unsigned) T, threads, 1, 1, 0, nullptr, kargs, nullptr));
+        CHECK(hipModuleLaunchKernel(fn, chunks, (unsigned) S, (unsigned) T, threads, 1, 1, 0, nullptr, kargs, nullptr));
     }
     CHECK(hipDeviceSynchronize());
     auto t1 = std::chrono::steady_clock::now();

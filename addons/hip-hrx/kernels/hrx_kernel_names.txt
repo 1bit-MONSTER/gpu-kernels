@@ -16,6 +16,8 @@ fa_decode_d128_v2u4 fa_decode
 fa_decode_d128_v2u8 fa_decode
 fa_decode_d128_v2u8 fa_decode_q8
 fa_decode_d256_g1 fa_decode_d256
+fa_decode_d256_g12 fa_decode_d256
+fa_decode_d256_g12_gate fa_decode_d256
 fa_decode_d256_g1_gate fa_decode_d256
 fa_decode_d256_g2 fa_decode_d256
 fa_decode_d256_g2_gate fa_decode_d256
@@ -287,6 +289,8 @@ hrx_prefill_w4a4_mm_q4_0_m64_w4 hrx_prefill_w4a4
 hrx_prefill_w4a4_mmid_q4_0_m64_w4 hrx_prefill_w4a4
 hrx_prefill_w4a4_mmid_swiglu_q4_0_m64_w4 hrx_prefill_w4a4
 hrx_shexp_gate_add hrx_moe_combine
+hrx_top_k_mask_f16 hrx_top_k_mask
+hrx_top_k_mask_f32 hrx_top_k_mask
 hrx_w4a4_quantize_qs hrx_prefill_w4a4
 kqt1h_mm_pq2 kquant_tokens_q8
 kqt1h_mm_pq2_k20 kquant_tokens_q8

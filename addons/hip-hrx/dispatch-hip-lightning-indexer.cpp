@@ -8,7 +8,8 @@
 // The CPU reference is ggml_compute_forward_lightning_indexer; this matcher admits only what the kernel serves:
 // f32 q/w/dst, f32 or f16 k (the default DSV4 cache type), f16 mask, n_embd <= 256, n_head <= 64, contiguous
 // element 0, and the exact 4-D shapes the constructor asserts. A quantized cache declines (the type traits stay
-// in ggml, the kernel does not reimplement them). GGML_HRX_HIP_LID=0 turns it off.
+// in ggml, the kernel does not reimplement them). GGML_HRX_HIP_LID=0 turns it off; GGML_HRX_HIP_LID_SPLIT=0 keeps
+// the one-workgroup-per-token launch.
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
 #include "hip-hrx-addon.h"
@@ -17,6 +18,7 @@
 
 #include "ggml.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +30,32 @@ namespace {
 constexpr int64_t kThreads  = 128;
 constexpr int64_t kMaxEmbd  = 256;
 constexpr int64_t kMaxHeads = 32;   // keeps the q staging inside 64 KiB of LDS
+// Row split: aim for about this many workgroups in all (4 per CU on a 40-CU gfx1151), never fewer than kThreads
+// rows per workgroup. Decode (one token) at 19,031 cached rows: 149 workgroups of 128 rows instead of one
+// workgroup walking all of them; a prefill ubatch already has n_tokens workgroups and keeps one chunk.
+constexpr int64_t kTargetWorkgroups = 160;
+
+// GGML_HRX_HIP_LID_SPLIT=0 keeps one workgroup per (stream, token), the launch before the split (A/B and fallback).
+bool split_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("GGML_HRX_HIP_LID_SPLIT");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+int64_t row_chunk_for(int64_t n_kv, int64_t n_tokens, int64_t n_stream) {
+    if (!split_enabled()) {
+        return n_kv;
+    }
+    const int64_t per_row_group = n_tokens * n_stream;
+    int64_t       chunks        = per_row_group >= kTargetWorkgroups ? 1 : (kTargetWorkgroups + per_row_group - 1) / per_row_group;
+    chunks                      = std::min(chunks, (n_kv + kThreads - 1) / kThreads);
+    chunks                      = std::max<int64_t>(chunks, 1);
+    int64_t chunk               = (n_kv + chunks - 1) / chunks;
+    chunk                       = (chunk + kThreads - 1) / kThreads * kThreads;
+    return chunk;
+}
 
 bool enabled() {
     static const bool on = [] {
@@ -61,11 +89,13 @@ bool launch_lid(const std::map<std::string, int64_t> & parameters, HipLaunchGeom
     const auto n = parameters.find("n_kv");
     const auto t = parameters.find("n_tokens");
     const auto st = parameters.find("n_stream");
-    if (n == parameters.end() || t == parameters.end() || st == parameters.end() || n->second <= 0 ||
-            t->second <= 0 || st->second <= 0) {
+    const auto rc = parameters.find("row_chunk");
+    if (n == parameters.end() || t == parameters.end() || st == parameters.end() || rc == parameters.end() ||
+            n->second <= 0 || t->second <= 0 || st->second <= 0 || rc->second <= 0) {
         return false;
     }
-    geometry.workgroup_count = { 1, static_cast<uint32_t>(st->second), static_cast<uint32_t>(t->second) };
+    geometry.workgroup_count = { static_cast<uint32_t>((n->second + rc->second - 1) / rc->second),
+                                 static_cast<uint32_t>(st->second), static_cast<uint32_t>(t->second) };
     geometry.workgroup_size  = { static_cast<uint32_t>(kThreads), 1, 1 };
     return true;
 }
@@ -139,6 +169,7 @@ bool match_lightning_indexer(const DispatchMatchContext & context, DispatchMatch
     p.emplace("mask_ne3", mask_ne3);
     p.emplace("d_st", static_cast<uint32_t>(out->nb[1] / sizeof(float)));
     p.emplace("d_ss", static_cast<uint32_t>(out->nb[3] / sizeof(float)));
+    p.emplace("row_chunk", row_chunk_for(n_kv, n_tokens, n_stream));
     for (const Value * b : { q, k, w, m, out }) {
         dispatch.bindings.push_back({ b->id, 0, b->byte_count });
     }
@@ -163,11 +194,11 @@ void register_hip_lightning_indexer_dispatch(DispatchRegistryBuilder & registry)
                             { "output", ResourceAccess::Write } },
                           { "n_embd", "n_head", "n_kv", "n_stream", "k_is_f16",
                             "q_sh", "q_st", "q_ss", "k_sk", "k_ss", "w_st", "w_ss",
-                            "m_st", "m_ss", "mask_ne3", "d_st", "d_ss" },
+                            "m_st", "m_ss", "mask_ne3", "d_st", "d_ss", "row_chunk" },
                           // every integer launch_lid reads: they are the executable cache key, and a missing one
                           // reuses the first case's grid (n_stream left out made 4-stream cases run a 1-stream grid:
                           // only stream 0 written, the rest of dst left as it was)
-                          { "n_kv", "n_tokens", "n_stream" },
+                          { "n_kv", "n_tokens", "n_stream", "row_chunk" },
                           launch_lid });
     registry.add({ "hip.lid", GGML_OP_LIGHTNING_INDEXER, DispatchMatchKind::SingleOp, 100, DispatchSource::Common,
                    match_lightning_indexer });

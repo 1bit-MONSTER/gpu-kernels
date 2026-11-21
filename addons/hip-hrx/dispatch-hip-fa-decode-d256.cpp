@@ -4,7 +4,7 @@
 
 // Decode FLASH_ATTN_EXT (1..8 query tokens: one-token decode and speculative-decoding verify batches), head size 256, f16 K/V cache -> fa_decode_d256_g<G>[_gate] (kernels/fa_decode_d256.hip):
 // split-K over the KV cache with Hkv x S workgroups, each K/V row read once for the G = Hq / Hkv query heads of its
-// KV head (G in {1, 2, 4, 6, 8}). q f32 [256, T, Hq], K/V f16 cache views [256, n_kv, Hkv] (either token/head
+// KV head (G in {1, 2, 4, 6, 8, 12}; 12 = Qwen3.8-Flash-Next, 24 query / 2 KV heads). q f32 [256, T, Hq], K/V f16 cache views [256, n_kv, Hkv] (either token/head
 // stride order), mask f16 [n_kv, >= T], no ALiBi / softcap / sinks.
 //
 // hip.fa_decode_d256.gate (Fused FLASH_ATTN_EXT, priority 105, above common.flash_attention_f32_f16_gate 100): the
@@ -18,7 +18,9 @@
 // From n_kv >= GGML_HRX_HIP_FA256_MIN_KV (default kDefaultMinKv) up to n_kv <= kMaxKv; with two or more query rows from
 // n_kv >= GGML_HRX_HIP_FA256_MIN_KV_ROWS (default kDefaultMinKvMultiRow).
 // GGML_HRX_DISABLE_DISPATCH=hip.fa_decode_d256 turns it off; GGML_HRX_HIP_FA256_CHUNK=<32..512, multiple of 32>
-// fixes the KV chunk per workgroup.
+// fixes the KV chunk per workgroup. GGML_HRX_HIP_FA256_SKIP=0 makes the kernel read the K/V rows of -inf mask cells too
+// (default 1: they are skipped, which leaves every output bit the same for finite K/V and makes a sparse mask such as
+// Qwen3.8-Flash-Next's QSA selection, ~2k live cells of 19k, read only its live rows).
 //
 // Bounds checked here before every dispatch (the kernel indexes nothing else):
 //   q:    (T-1)*q_tok + (Hq-1)*q_head + 256 floats <= q view    k: (n_kv-1)*k_tok + (Hkv-1)*k_head + 256 halves <= k view
@@ -61,6 +63,11 @@ int64_t env_int(const char * name, int64_t fallback) {
     return env != nullptr && *env != '\0' ? static_cast<int64_t>(std::atoll(env)) : fallback;
 }
 
+int64_t skip_masked() {
+    static const int64_t v = env_int("GGML_HRX_HIP_FA256_SKIP", 1) != 0 ? 1 : 0;
+    return v;
+}
+
 int64_t min_kv() {
     static const int64_t v = env_int("GGML_HRX_HIP_FA256_MIN_KV", kDefaultMinKv);
     return v;
@@ -78,6 +85,11 @@ int64_t min_kv_for(int64_t rows) {
 
 // Chunk per workgroup: enough workgroups to cover the 40 CUs several times (Hkv * S >= ~256) without making
 // the merge (one workgroup per KV head reading S partials) long. Tuned with tools/fa-decode-d256-bench.cpp.
+// Score tile row stride of the kernel (GP in kernels/fa_decode_d256.hip): G rounded up to a multiple of 4.
+int64_t score_stride(int64_t g) {
+    return (g + 3) / 4 * 4;
+}
+
 int64_t chunk_for(int64_t n_kv, int64_t hkv, int64_t g) {
     const int64_t env = env_int("GGML_HRX_HIP_FA256_CHUNK", 0);
     int64_t       c   = env;
@@ -87,12 +99,12 @@ int64_t chunk_for(int64_t n_kv, int64_t hkv, int64_t g) {
         c = n_kv <= 2048 ? 64 : n_kv <= 8192 ? 256 : 512;
         (void) hkv;
     }
-    const int64_t gp = g <= 4 ? 4 : 8;
+    const int64_t gp = score_stride(g);
     while (c < 512 && ((n_kv + c - 1) / c) * g > kLdsFloats) {
         c *= 2;
     }
     if (c * gp > kLdsFloats) {
-        c = kLdsFloats / gp;
+        c = kLdsFloats / gp / 32 * 32;  // the kernel steps 32 tokens: 320 at G = 12
     }
     return c;
 }
@@ -176,7 +188,7 @@ bool match_core(const Graph & graph, const GraphNode * node, Core & c) {
         return false;
     }
     c.G = c.Hq / c.Hkv;
-    if (c.G != 1 && c.G != 2 && c.G != 4 && c.G != 6 && c.G != 8) {
+    if (c.G != 1 && c.G != 2 && c.G != 4 && c.G != 6 && c.G != 8 && c.G != 12) {
         return false;
     }
     if (c.n_kv < 1 || c.n_kv < min_kv_for(c.T) || c.n_kv > kMaxKv) {
@@ -224,6 +236,7 @@ const char * kernel_name(int64_t g, bool gate) {
         case 4: return gate ? "fa_decode_d256_g4_gate" : "fa_decode_d256_g4";
         case 6: return gate ? "fa_decode_d256_g6_gate" : "fa_decode_d256_g6";
         case 8: return gate ? "fa_decode_d256_g8_gate" : "fa_decode_d256_g8";
+        case 12: return gate ? "fa_decode_d256_g12_gate" : "fa_decode_d256_g12";
         default: return nullptr;
     }
 }
@@ -233,7 +246,7 @@ bool emit(const DispatchMatchContext & context, DispatchMatch & match, const Cor
           int64_t gate_head, int64_t gate_tok, const Value * final_out) {
     const int64_t C = chunk_for(c.n_kv, c.Hkv, c.G);
     const int64_t S = (c.n_kv + C - 1) / C;
-    const int64_t gp = c.G <= 4 ? 4 : 8;
+    const int64_t gp = score_stride(c.G);
     if (C % 32 != 0 || C * gp > kLdsFloats || S * c.G > kLdsFloats || S < 1) {
         return false;
     }
@@ -275,6 +288,7 @@ bool emit(const DispatchMatchContext & context, DispatchMatch & match, const Cor
     ip.emplace("q_tok_stride", static_cast<int64_t>(c.q->nb[1] / sizeof(float)));
     ip.emplace("mask_row_stride", static_cast<int64_t>(c.mask->nb[1] / 2));
     ip.emplace("gate_tok_stride", gate_tok);
+    ip.emplace("skip", skip_masked());
     dispatch.bindings.push_back(view(c.q));
     dispatch.bindings.push_back(view(c.k));
     dispatch.bindings.push_back(view(c.v));
@@ -364,7 +378,7 @@ void register_hip_fa_decode_d256_dispatch(DispatchRegistryBuilder & registry) {
     if (!hip_code_object_embedded("fa_decode_d256")) {
         return;
     }
-    for (int g : { 1, 2, 4, 6, 8 }) {
+    for (int g : { 1, 2, 4, 6, 8, 12 }) {
         {
             const bool gate = true;  // the plain kernels are only run by tools/fa-decode-d256-bench (gate=0)
             register_checked_hip_kernel({
@@ -381,7 +395,7 @@ void register_hip_fa_decode_d256_dispatch(DispatchRegistryBuilder & registry) {
                   { "counters", ResourceAccess::ReadWrite } },
                 { "n_kv", "Hq", "Hkv", "scale_bits", "q_head_stride", "k_row_stride", "k_head_stride", "v_row_stride",
                   "v_head_stride", "gate_head_stride", "C", "S", "T", "q_tok_stride", "mask_row_stride",
-                  "gate_tok_stride" },
+                  "gate_tok_stride", "skip" },
                 { "Hkv", "S", "T" },
                 launch_fa_d256,
             });
