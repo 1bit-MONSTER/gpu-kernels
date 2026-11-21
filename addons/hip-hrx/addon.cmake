@@ -181,3 +181,9 @@ target_link_libraries(ggml-hrx-q41-decode-bench PRIVATE hrx::hrx ggml-base ggml-
 target_include_directories(ggml-hrx-q41-decode-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(ggml-hrx-q41-decode-bench PRIVATE cxx_std_17)
 add_dependencies(ggml-hrx-q41-decode-bench ggml-hrx-hip-code-objects)
+
+# ggml-hrx-bf16-prefill-check: BF16-weight prompt matmuls (hip.bf16_prefill) through HRX0 against the CPU backend.
+add_executable(ggml-hrx-bf16-prefill-check "${CMAKE_CURRENT_LIST_DIR}/tools/bf16-prefill-check.cpp")
+target_link_libraries(ggml-hrx-bf16-prefill-check PRIVATE ggml ggml-base ggml-cpu)
+target_include_directories(ggml-hrx-bf16-prefill-check PRIVATE ../../include)
+target_compile_features(ggml-hrx-bf16-prefill-check PRIVATE cxx_std_17)

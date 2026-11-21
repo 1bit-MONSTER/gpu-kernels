@@ -32,6 +32,7 @@ void register_hip_q36_q8_gemv_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_prefill_gemm_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_w4a4_prefill_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_dense_prefill_dispatch(DispatchRegistryBuilder & registry);
+void register_hip_bf16_prefill_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_attention_sink_kernels(DispatchRegistryBuilder & registry);
 void register_hip_set_rows_q8_dispatch(DispatchRegistryBuilder & registry);
 void register_hip_generic_dispatches(DispatchRegistryBuilder & registry);
