@@ -32,6 +32,7 @@ void ggml_hrx_hip_addon_register(DispatchRegistryBuilder & registry) {
     register_hip_hyperconn_dispatch(registry);
     register_hip_lightning_indexer_dispatch(registry);
     register_hip_top_k_mask_dispatch(registry);
+    register_hip_get_rows_f16_dispatch(registry);
     register_hip_moe_combine_dispatch(registry);
     register_hip_conv_window_dispatch(registry);
     register_hip_q36_moe_tail_dispatch(registry);
