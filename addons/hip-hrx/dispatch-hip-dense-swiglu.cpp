@@ -8,9 +8,13 @@
 // Pattern: gate = MUL_MAT(Wg, x), up = MUL_MAT(Wu, x), out = SWIGLU(gate, up) (split GLU), with
 // Wg and Wu unmodified GGUF Q4_K, Q5_K or NVFP4 / Q2_0, or both Q4_1, one token. The activation is
 // the shared block_q8_1_x4
-// (the one rmsnorm_binary_q8_1_x4 publishes, or a standalone quantize). The kernel also publishes
-// its output as a block_q8_1_x4 alternate when a Q4_K/Q6_K projection reads it, so the down
-// projection skips its own quantize, as the Loom kernel it replaces does.
+// (the one rmsnorm_binary_q8_1_x4 publishes, or a standalone quantize). The kernel can also publish
+// its output as a block_q8_1_x4 alternate for a Q4_K/Q6_K/Q4_1 down projection, but by default it
+// does NOT (gpu-kernels#125, engine#3411): the block's scaled sum s = d * sum(q) is an f16, so once a
+// 32-row block of SwiGLU outputs sums past 65504 (gated values ~3e5 give |s| ~1e7) the copy holds inf
+// and every reader of it returns inf. The f32 output is always finite; without the copy the down
+// projection reads it (measured: 1024/1024 non-finite -> 0, nmse 8.3e-5; decode on MiniCPM4-8B Q4_K_M
+// 41.0 -> 41.0 tok/s). GGML_HRX_HIP_DENSE_SWIGLU_Q8=1 turns the copy back on for an A/B.
 // Registered as hip.dense_kquant_swiglu; GGML_HRX_DISABLE_DISPATCH=hip.dense_kquant_swiglu turns it off.
 
 #include "dispatch_registration/common/dispatch-mul-mat-common.h"
@@ -240,7 +244,12 @@ bool match_dense_kquant_swiglu(const DispatchMatchContext & context, DispatchMat
                                       CommonQ8ActivationPolicy::AllowStandaloneQuantize)) {
         return false;
     }
-    const bool publish_q8 = has_q8_projection_consumer(context.graph, *pair.output);
+    // gpu-kernels#125: the q8 copy's f16 block sum overflows on large activations; off unless asked for.
+    static const bool q8_opt_in = [] {
+        const char * env = std::getenv("GGML_HRX_HIP_DENSE_SWIGLU_Q8");
+        return env != nullptr && env[0] == '1';
+    }();
+    const bool publish_q8 = q8_opt_in && has_q8_projection_consumer(context.graph, *pair.output);
     const size_t q8_bytes = ggml_row_size(GGML_TYPE_Q8_1, pair.output_size);
 
     Dispatch dispatch;

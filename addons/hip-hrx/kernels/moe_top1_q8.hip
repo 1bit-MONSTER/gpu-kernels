@@ -85,10 +85,13 @@ struct Q4K {
         const uint32_t  al[4] = { alo.x, alo.y, alo.z, alo.w };
         const uint32_t  ah[4] = { ahi.x, ahi.y, ahi.z, ahi.w };
         int             i_lo = 0, i_hi = 0;
+        int             a_lo = 0, a_hi = 0;  // this lane's 16 activation codes per sub-block, summed (gpu-kernels#125)
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
             i_lo = dot_su(al[w], qw[w] & 0x0F0F0F0Fu, i_lo);
             i_hi = dot_su(ah[w], (qw[w] >> 4) & 0x0F0F0F0Fu, i_hi);
+            a_lo = dot_ss(al[w], 0x01010101u, a_lo);
+            a_hi = dot_ss(ah[w], 0x01010101u, a_hi);
         }
         // 6-bit scales / mins of sub-blocks 2c, 2c + 1
         const uint32_t s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
@@ -108,9 +111,11 @@ struct Q4K {
         const float d    = half_lo(hdr.x);
         const float dmin = half_hi(hdr.x);
         const float dot  = (float) sc_lo * half_lo(ds.x) * (float) i_lo + (float) sc_hi * half_lo(ds.y) * (float) i_hi;
-        // two lanes share each 32-value sub-block: each takes half of its min term (s = d * sum q)
-        const float mins = (float) m_lo * half_hi(ds.x) + (float) m_hi * half_hi(ds.y);
-        return d * dot - 0.5f * dmin * mins;
+        // the min term needs d_act * sum(q) of the sub-block. The block_q8_1 header carries it as an f16 s, which is inf
+        // once a block sums past 65504 (gpu-kernels#125: SwiGLU outputs ~3e5); each lane instead sums its own 16 codes
+        // exactly and scales them by the f16 d, which holds up to amax 8.3e6. Two lanes still cover each sub-block.
+        const float mins = (float) m_lo * half_lo(ds.x) * (float) a_lo + (float) m_hi * half_lo(ds.y) * (float) a_hi;
+        return d * dot - dmin * mins;
     }
 };
 
