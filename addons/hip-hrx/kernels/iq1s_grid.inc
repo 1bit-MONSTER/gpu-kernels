@@ -14,6 +14,7 @@
 // limitations under the License.
 //
 // IQ1_S code grid (engine#2832), generated - do not edit by hand.
+// The table is ggml's iq1s_grid: Copyright (c) 2023-2026 The ggml authors. MIT License (see ../NOTICE).
 //
 // ggml's reference stores `iq1s_grid` as 2048 x uint64 (eight signed bytes each) in ggml-common.h behind its
 // GGML_TABLE_BEGIN macro; this is that table verbatim, with the same index arithmetic dequantize_row_iq1_s uses:

@@ -1,6 +1,17 @@
-// Copyright 2026 bong-water-water-bong. All rights reserved.
-// Proprietary and confidential. Distributed only as compiled binaries under the
-// 1bit Binary License (LICENSE-BINARY).
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 // Weight formats for the ZAYA1 one-token kernels besides Q4_K / Q6_K (zaya_qkv_decode.hip,
 // zaya_decode_dense.hip, zaya_router_decode.hip, moe_top1_q8.hip): Q8_0, Q4_0 and IQ4_XS rows, unmodified

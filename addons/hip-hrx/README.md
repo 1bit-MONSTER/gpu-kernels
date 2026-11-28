@@ -1,13 +1,24 @@
 <!--
-Copyright 2026 bong-water-water-bong. All rights reserved.
-Proprietary and confidential. Distributed only as compiled binaries under the
-1bit Binary License (LICENSE-BINARY).
+Copyright 2026 bong-water-water-bong
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
 -->
-# addons/hip-hrx (private)
+# addons/hip-hrx
 
 Our custom HIP kernels for the HRX backend of our llama.cpp fork (1bit-MONSTER/llama.cpp), and the
-ggml-hrx matchers that dispatch them. Closed source (owner decision 2026-10-04: "plumbing public,
-kernels private"). The public fork carries only the HIP-through-HRX plumbing (code-object build
+ggml-hrx matchers that dispatch them. Apache-2.0 since 2026-11-28 (owner: the GPU kernels go
+public; until then "plumbing public, kernels private", 2026-10-04). The public fork carries only the HIP-through-HRX plumbing (code-object build
 and embedding, kernel registry, loader, the `hip_scale_f32` example, `ggml-hrx-hip-smoke`) in
 `ggml/src/ggml-hrx/hip/`; this directory plugs into it at configure time.
 

@@ -1,9 +1,9 @@
-gpu-kernels (private)
-Copyright 2026 bong-water-water-bong. All rights reserved.
+gpu-kernels
+Copyright 2026 bong-water-water-bong
 
-This repository, its kernels and the libraries built from them are proprietary and
-confidential. They are distributed only as compiled binaries, under the 1bit Binary License
-(LICENSE-BINARY), which covers those binaries and grants no right to the source code here.
+Licensed under the Apache License, Version 2.0 (LICENSE). Every file of ours carries the full notice in its
+own header. The third-party entries below keep their own license, and the derived files keep the upstream
+copyright line next to the copied table.
 
 Third-party-derived code
 ------------------------
@@ -14,7 +14,18 @@ Third-party-derived code
   MIT License, Copyright (c) 2023-2026 The ggml authors. The table is part of the GGUF IQ3_S
   format definition; the kernel code around it is our own.
 
+- addons/hip-hrx/kernels/iq1s_grid.inc (used by kernels/kquant_tokens_q8.hip): the 2048-entry IQ1_S grid (iq1s_grid), verbatim,
+  generated from ggml/src/ggml-common.h of ggml as vendored in llama.cpp by tools/gen-iq1s-grid.py.
+  MIT License, Copyright (c) 2023-2026 The ggml authors. The table is part of the GGUF IQ1_S format definition; the
+  kernel code around it is our own.
+
 Every other kernel, matcher and tool here is our own work.
+
+Built and dispatched with (not included)
+----------------------------------------
+
+The kernels are built with ROCm's HIP toolchain and dispatched through AMD's HRX (ROCm/hrx-system, Apache-2.0,
+https://github.com/ROCm/hrx-system); no ROCm, HRX or IREE code is included in this repository.
 
 When code derived from a third-party project is added (for example MIT-licensed GSQHalo
 kernels), list it here: the file(s), the upstream project and commit, the license, and the

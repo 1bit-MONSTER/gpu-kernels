@@ -1,8 +1,9 @@
 addons/hip-hrx
-Copyright 2026 bong-water-water-bong. All rights reserved.
+Copyright 2026 bong-water-water-bong
 
-Proprietary and confidential. Distributed only as compiled binaries under the 1bit Binary
-License (see ../../LICENSE-BINARY). The third-party entry below keeps its own license.
+Licensed under the Apache License, Version 2.0 (../../LICENSE). Every file of ours carries the full notice in its
+own header. The third-party entries below keep their own license, and the derived files keep the upstream
+copyright line next to the copied table.
 
 Third-party-derived code in this directory
 ------------------------------------------
@@ -26,6 +27,11 @@ Third-party-derived code in this directory
 
 - kernels/moe_decode_mmid.hip, table md_iq2s_grid: the same IQ2_S grid (iq2s_grid), from the same source;
   MIT License, Copyright (c) 2023-2026 The ggml authors.
+
+- kernels/iq1s_grid.inc (used by kernels/kquant_tokens_q8.hip): the 2048-entry IQ1_S grid (iq1s_grid), verbatim,
+  generated from ggml/src/ggml-common.h of ggml as vendored in llama.cpp by tools/gen-iq1s-grid.py.
+  MIT License, Copyright (c) 2023-2026 The ggml authors. The table is part of the GGUF IQ1_S format definition; the
+  kernel code around it is our own.
 
 Every other kernel, matcher and tool here is our own work.
 

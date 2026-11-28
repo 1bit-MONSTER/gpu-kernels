@@ -1,7 +1,18 @@
 #!/usr/bin/env python3
-# Copyright 2026 bong-water-water-bong. All rights reserved.
-# Proprietary and confidential. Distributed only as compiled binaries under the
-# 1bit Binary License (LICENSE-BINARY).
+# Copyright 2026 bong-water-water-bong
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """gen-kernel-ids: opaque ids for the add-on's code-object kernel symbols.
 
@@ -52,9 +63,20 @@ ALIASES = os.path.join(KERNELS, "hrx_kernel_aliases.h")
 # themselves are in the manifest-derived header, so this only has to be stable for the tree it was generated in.
 SALT = "hrx-2026-10-24"
 
-NOTICE = """// Copyright 2026 bong-water-water-bong. All rights reserved.
-// Proprietary and confidential. Distributed only as compiled binaries under the
-// 1bit Binary License (LICENSE-BINARY).
+NOTICE = """// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 """
 
 
@@ -353,7 +375,20 @@ def main(argv):
             return 1
         out = args.write_manifest or args.manifest
         with open(out, "w") as f:
-            f.write("# Copyright 2026 bong-water-water-bong. All rights reserved.\n")
+            f.write('# Copyright 2026 bong-water-water-bong' + "\n")
+            f.write('# SPDX-License-Identifier: Apache-2.0' + "\n")
+            f.write('#' + "\n")
+            f.write('# Licensed under the Apache License, Version 2.0 (the "License");' + "\n")
+            f.write('# you may not use this file except in compliance with the License.' + "\n")
+            f.write('# You may obtain a copy of the License at' + "\n")
+            f.write('#' + "\n")
+            f.write('#     http://www.apache.org/licenses/LICENSE-2.0' + "\n")
+            f.write('#' + "\n")
+            f.write('# Unless required by applicable law or agreed to in writing, software' + "\n")
+            f.write('# distributed under the License is distributed on an "AS IS" BASIS,' + "\n")
+            f.write('# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.' + "\n")
+            f.write('# See the License for the specific language governing permissions and' + "\n")
+            f.write('# limitations under the License.' + "\n")
             f.write("# Kernel entry points of addons/hip-hrx/kernels/*.hip: '<kernel name> <code object stem>', sorted.\n")
             f.write("# Source of truth for kernels/hrx_kernel_ids.h (tools/gen-kernel-ids.py); tools/check.sh fails\n")
             f.write("# when the built code objects and this list disagree, so a new kernel must be added here.\n")

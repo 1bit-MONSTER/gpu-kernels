@@ -1,6 +1,17 @@
-// Copyright 2026 bong-water-water-bong. All rights reserved.
-// Proprietary and confidential. Distributed only as compiled binaries under the
-// 1bit Binary License (LICENSE-BINARY).
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 // One-token FLASH_ATTN_EXT with n_kv >= 1024 -> fa_decode_d128_v2u4 (kernels/fa_decode.hip): q f32 [128, 1, Hq], K/V f16
 // cache views [128, n_kv, Hkv] (token stride Hkv*128), mask f16 [n_kv, 1], no ALiBi / softcap / sinks,

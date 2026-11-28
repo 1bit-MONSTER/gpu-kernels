@@ -1,6 +1,17 @@
-// Copyright 2026 bong-water-water-bong. All rights reserved.
-// Proprietary and confidential. Distributed only as compiled binaries under the
-// 1bit Binary License (LICENSE-BINARY).
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 // Sparse (index-list) decode flash attention for head size 256, f16 K/V cache: instead of attending over the whole
 // cache with a mask, it attends over exactly the `n_sel` cells named by an index list, which for the QSA layers of
