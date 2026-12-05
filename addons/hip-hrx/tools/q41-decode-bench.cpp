@@ -31,7 +31,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "hip/hip-code-objects.h"
-#include "hrx_runtime.h"
+#include "hrx-tool-device.h"  // hrx_runtime.h + the owned-group SDK mapping
 
 #include <algorithm>
 #include <chrono>
@@ -118,7 +118,7 @@ void quantize(const std::vector<float> & x, std::vector<uint8_t> & x4, std::vect
 }
 
 hrx_buffer_t device_buffer(hrx_device_t device, size_t size) {
-    hrx_buffer_params_t params = { HRX_MEMORY_TYPE_DEVICE_LOCAL, HRX_MEMORY_ACCESS_ALL, HRX_BUFFER_USAGE_DEFAULT, 0 };
+    hrx_buffer_params_t params = { HRX_MEMORY_TYPE_DEVICE_LOCAL, HRX_MEMORY_ACCESS_ALL, HRX_BUFFER_USAGE_DEFAULT };
     hrx_buffer_t        b      = nullptr;
     CHECK(hrx_allocator_allocate_buffer(hrx_device_allocator(device), params, size, &b));
     return b;

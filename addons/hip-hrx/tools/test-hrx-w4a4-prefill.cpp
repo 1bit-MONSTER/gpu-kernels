@@ -48,7 +48,7 @@
 
 #include "ggml.h"
 #include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
-#include "hrx_runtime.h"
+#include "hrx-tool-device.h"  // hrx_runtime.h + the owned-group SDK mapping
 
 #include <algorithm>
 #include <cmath>
