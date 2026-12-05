@@ -175,7 +175,8 @@ target_compile_features(ggml-hrx-qsa-claim-check PRIVATE cxx_std_17)
 # functions dispatch-hip-ssm-scan.cpp calls). No device, no HRX, no code objects: it only checks the arithmetic
 # that decides whether the kernel can write inside the flat output ggml_ssm_scan allocates.
 add_executable(ssm-scan-bounds-check "${CMAKE_CURRENT_LIST_DIR}/tools/ssm-scan-bounds-check.cpp")
-target_include_directories(ssm-scan-bounds-check PRIVATE .)
+# "." is the including directory (ggml/src/ggml-hrx), not this add-on: name the add-on too, where ssm-scan-bounds.h lives.
+target_include_directories(ssm-scan-bounds-check PRIVATE . "${CMAKE_CURRENT_LIST_DIR}")
 target_compile_features(ssm-scan-bounds-check PRIVATE cxx_std_17)
 
 # ggml-hrx-qsa-attn-select-bench: standalone check + timing of kernels/qsa_attn_select.hip (sparse / index-list

@@ -24,7 +24,7 @@
 
 #include "hip/hip-code-objects.h"
 #include "../kernels/hrx_kernel_ids.h"  // code objects ship opaque kernel ids
-#include "hrx_runtime.h"
+#include "hrx-tool-device.h"  // hrx_runtime.h + the owned-group SDK mapping
 
 #include "ggml.h"
 #include "gguf.h"
@@ -57,7 +57,7 @@ hrx_device_t device = nullptr;
 hrx_stream_t stream = nullptr;
 
 hrx_buffer_t upload(const void * data, size_t size) {
-    hrx_buffer_params_t params = { HRX_MEMORY_TYPE_DEVICE_LOCAL, HRX_MEMORY_ACCESS_ALL, HRX_BUFFER_USAGE_DEFAULT, 0 };
+    hrx_buffer_params_t params = { HRX_MEMORY_TYPE_DEVICE_LOCAL, HRX_MEMORY_ACCESS_ALL, HRX_BUFFER_USAGE_DEFAULT };
     hrx_buffer_t        buffer = nullptr;
     CHECK(hrx_allocator_allocate_buffer(hrx_device_allocator(device), params, size, &buffer));
     if (data != nullptr) {
