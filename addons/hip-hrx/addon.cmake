@@ -149,6 +149,21 @@ target_include_directories(ggml-hrx-fa-prompt-bench PRIVATE . "${CMAKE_CURRENT_B
 target_compile_features(ggml-hrx-fa-prompt-bench PRIVATE cxx_std_17)
 add_dependencies(ggml-hrx-fa-prompt-bench ggml-hrx-hip-code-objects)
 
+# ggml-cpu is a MODULE_LIBRARY in the dynamic-backend build (GGML_BACKEND_DL=ON, which the engine's ONEBIT_LLAMA_HRX_DL
+# selects since engine#3848), and CMake refuses to link a module into an executable: "may not be linked into another
+# target". The CPU-comparison tools below need a linkable ggml-cpu, so they are registered only when there is one --
+# measured on a release-shaped tree (private add-on + the DL default): the configure died at :155/:162/:170/:192/:199 and
+# the whole tree could not be configured. Same idiom as the hip_FOUND guard above: the tool is skipped, the build goes on.
+set(_hrx_cpu_backend_linkable ON)
+if (TARGET ggml-cpu)
+    get_target_property(_hrx_cpu_backend_type ggml-cpu TYPE)
+    if (_hrx_cpu_backend_type STREQUAL "MODULE_LIBRARY")
+        set(_hrx_cpu_backend_linkable OFF)
+        message(STATUS "hrx add-on: ggml-cpu is a MODULE_LIBRARY (dynamic backend build); the CPU-comparison check tools are not registered")
+    endif()
+endif()
+
+if (_hrx_cpu_backend_linkable)
 # ggml-hrx-dflash-select-check: known-answer + CPU-equality checks of the DFlash2 selector ops on HRX0
 # (TOP_K, FILL, I32 CONT/CPY, one-wide GET_ROWS; dispatch-hip-dflash-select.cpp).
 add_executable(ggml-hrx-dflash-select-check "${CMAKE_CURRENT_LIST_DIR}/tools/dflash-select-check.cpp")
@@ -170,6 +185,7 @@ add_executable(ggml-hrx-qsa-claim-check "${CMAKE_CURRENT_LIST_DIR}/tools/qsa-cla
 target_link_libraries(ggml-hrx-qsa-claim-check PRIVATE ggml ggml-base ggml-cpu)
 target_include_directories(ggml-hrx-qsa-claim-check PRIVATE ../../include)
 target_compile_features(ggml-hrx-qsa-claim-check PRIVATE cxx_std_17)
+endif()  # _hrx_cpu_backend_linkable (dflash-select-check, qsa-pool-check, qsa-claim-check)
 
 # ssm-scan-bounds-check: host-side assertion of hip.ssm_scan_f32's admission (ssm-scan-bounds.h, the same
 # functions dispatch-hip-ssm-scan.cpp calls). No device, no HRX, no code objects: it only checks the arithmetic
@@ -188,14 +204,18 @@ target_compile_features(ggml-hrx-qsa-attn-select-bench PRIVATE cxx_std_17)
 add_dependencies(ggml-hrx-qsa-attn-select-bench ggml-hrx-hip-code-objects)
 # ggml-hrx-q41-decode-bench: standalone check + timing of kernels/q41_decode.hip on real GGUF Q4_1 tensors, against
 # ggml-cpu's own Q4_1 x Q8_1 vec_dot.
+if (_hrx_cpu_backend_linkable)
 add_executable(ggml-hrx-q41-decode-bench "${CMAKE_CURRENT_LIST_DIR}/tools/q41-decode-bench.cpp" hip/hip-code-objects.cpp)
 target_link_libraries(ggml-hrx-q41-decode-bench PRIVATE hrx::hrx ggml-base ggml-cpu)
 target_include_directories(ggml-hrx-q41-decode-bench PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(ggml-hrx-q41-decode-bench PRIVATE cxx_std_17)
 add_dependencies(ggml-hrx-q41-decode-bench ggml-hrx-hip-code-objects)
+endif()  # _hrx_cpu_backend_linkable (q41-decode-bench)
 
 # ggml-hrx-bf16-prefill-check: BF16-weight prompt matmuls (hip.bf16_prefill) through HRX0 against the CPU backend.
+if (_hrx_cpu_backend_linkable)
 add_executable(ggml-hrx-bf16-prefill-check "${CMAKE_CURRENT_LIST_DIR}/tools/bf16-prefill-check.cpp")
 target_link_libraries(ggml-hrx-bf16-prefill-check PRIVATE ggml ggml-base ggml-cpu)
 target_include_directories(ggml-hrx-bf16-prefill-check PRIVATE ../../include)
 target_compile_features(ggml-hrx-bf16-prefill-check PRIVATE cxx_std_17)
+endif()  # _hrx_cpu_backend_linkable (bf16-prefill-check)
