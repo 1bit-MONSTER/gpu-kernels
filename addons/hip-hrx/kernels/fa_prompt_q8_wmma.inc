@@ -116,6 +116,9 @@ __device__ __forceinline__ void fa_prompt_q8_wmma_body(
     __shared__ __attribute__((aligned(16))) _Float16 vt[D][VPAD];
     __shared__ __attribute__((aligned(16))) _Float16 ps[NW][16][VPAD];
     __shared__ __attribute__((aligned(16))) uint16_t ms[QT][MPAD];
+    // per-KV-column liveness for this block (same reason as fa_prompt_f16.hip): dead columns go into
+    // ks/vt as zeros so the f16 WMMA never multiplies a zero P by stale V.
+    __shared__ uint32_t live_cols;
 
     const uint32_t tid    = threadIdx.x;
     const uint32_t lane   = tid & 31;
@@ -169,6 +172,11 @@ __device__ __forceinline__ void fa_prompt_q8_wmma_body(
 
         // mask block -> LDS (rows past n_q and columns past n_kv read as -inf); live = any finite entry
         int live = 0;
+        if (tid == 0) {
+            live_cols = 0;
+        }
+        __syncthreads();
+        uint32_t my_live_cols = 0;
 #pragma unroll
         for (uint32_t p = 0; p < (QT * KB) / (8 * THREADS); ++p) {
             const uint32_t piece = tid + p * THREADS;
@@ -191,8 +199,14 @@ __device__ __forceinline__ void fa_prompt_q8_wmma_body(
 #pragma unroll
             for (uint32_t i = 0; i < 8; ++i) {
                 ms[r][c + i] = mv[i];
-                live |= mv[i] != q8w_neg_inf;
+                if (mv[i] != q8w_neg_inf) {
+                    live          = 1;
+                    my_live_cols |= 1u << (c + i);
+                }
             }
+        }
+        if (my_live_cols != 0) {
+            atomicOr(&live_cols, my_live_cols);
         }
         if (!__syncthreads_or(live)) {
             continue;  // every row of this tile has -inf over the whole block
@@ -205,7 +219,7 @@ __device__ __forceinline__ void fa_prompt_q8_wmma_body(
             {
                 const uint32_t j = piece / (D / 8), c = (piece % (D / 8)) * 8;
                 q8w_half8      kv8 = q8w_half8{ 0, 0, 0, 0, 0, 0, 0, 0 };
-                if (j < jn) {
+                if (j < jn && ((live_cols >> j) & 1u) != 0) {
                     kv8 = q8w_load8_q8(k, k_row_blocks, k_head_blocks, j0 + j, kvh, c);
                 }
                 *(q8w_half8 *) &ks[j][c] = kv8;
@@ -213,7 +227,7 @@ __device__ __forceinline__ void fa_prompt_q8_wmma_body(
             {
                 const uint32_t j = piece % KB, c = (piece / KB) * 8;
                 q8w_half8      vv8 = q8w_half8{ 0, 0, 0, 0, 0, 0, 0, 0 };
-                if (j < jn) {
+                if (j < jn && ((live_cols >> j) & 1u) != 0) {
                     vv8 = v_f16 != 0u ? q8w_load8_f16(v, v_row_blocks, v_head_blocks, j0 + j, kvh, c)
                                       : q8w_load8_q8(v, v_row_blocks, v_head_blocks, j0 + j, kvh, c);
                 }
