@@ -100,6 +100,11 @@ __device__ __forceinline__ void fa_prompt_f16_body(const float * __restrict__ q,
     __shared__ __attribute__((aligned(16))) _Float16 vt[D][VPAD];
     __shared__ __attribute__((aligned(16))) _Float16 ps[NW][16][VPAD];
     __shared__ __attribute__((aligned(16))) uint16_t ms[QT][MPAD];
+    // per-KV-column liveness for this block: a column whose mask is -inf for every valid query row
+    // is stored as zeros in ks/vt. Its P is 0, but the gfx11 f16 WMMA result still depends on the B
+    // values that a zero A weight multiplies (measured; see attn-masked-kv-check), so stale V in
+    // masked KV cells changed the rounding from request to request.
+    __shared__ uint32_t live_cols;
 
     const uint32_t tid    = threadIdx.x;
     const uint32_t lane   = tid & 31;
@@ -149,6 +154,11 @@ __device__ __forceinline__ void fa_prompt_f16_body(const float * __restrict__ q,
 
         // mask block -> LDS (rows past n_q and columns past n_kv read as -inf); live = any finite entry
         int live = 0;
+        if (tid == 0) {
+            live_cols = 0;
+        }
+        __syncthreads();
+        uint32_t my_live_cols = 0;
 #pragma unroll
         for (uint32_t p = 0; p < (QT * KB) / (8 * THREADS); ++p) {
             const uint32_t piece = tid + p * THREADS;
@@ -171,8 +181,14 @@ __device__ __forceinline__ void fa_prompt_f16_body(const float * __restrict__ q,
 #pragma unroll
             for (uint32_t i = 0; i < 8; ++i) {
                 ms[r][c + i] = mv[i];
-                live |= mv[i] != kNegInfF16;
+                if (mv[i] != kNegInfF16) {
+                    live            = 1;
+                    my_live_cols   |= 1u << (c + i);
+                }
             }
+        }
+        if (my_live_cols != 0) {
+            atomicOr(&live_cols, my_live_cols);
         }
         if (!__syncthreads_or(live)) {
             continue;  // every row of this tile has -inf over the whole block
@@ -185,7 +201,7 @@ __device__ __forceinline__ void fa_prompt_f16_body(const float * __restrict__ q,
             {
                 const uint32_t j = piece / (D / 8), c = (piece % (D / 8)) * 8;
                 fp_half8 kv8 = fp_half8{ 0, 0, 0, 0, 0, 0, 0, 0 };
-                if (j < jn) {
+                if (j < jn && ((live_cols >> j) & 1u) != 0) {
                     kv8 = *(const fp_half8 *) (kh + (size_t) (j0 + j) * k_row_stride + c);
                 }
                 *(fp_half8 *) &ks[j][c] = kv8;
@@ -193,7 +209,7 @@ __device__ __forceinline__ void fa_prompt_f16_body(const float * __restrict__ q,
             {
                 const uint32_t j = piece % KB, c = (piece / KB) * 8;
                 fp_half8 vv8 = fp_half8{ 0, 0, 0, 0, 0, 0, 0, 0 };
-                if (j < jn) {
+                if (j < jn && ((live_cols >> j) & 1u) != 0) {
                     vv8 = *(const fp_half8 *) (vh + (size_t) (j0 + j) * v_row_stride + c);
                 }
 #pragma unroll
