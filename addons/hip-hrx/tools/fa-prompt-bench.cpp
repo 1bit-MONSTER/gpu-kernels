@@ -98,6 +98,7 @@ int main(int argc, char ** argv) {
     const char *      sym    = std::getenv("FA_BENCH_SYM") ? std::getenv("FA_BENCH_SYM") : "fa_prompt_f16_d128";
     const std::string name   = sym;
     const bool        q8     = name.rfind("fa_prompt_q8", 0) == 0;
+    const bool        q8w    = name.rfind("fa_prompt_q8w", 0) == 0;
     const bool        v_f16  = q8 && std::getenv("FA_BENCH_VF16") && std::atoi(std::getenv("FA_BENCH_VF16")) != 0;
     // head size from the _d<N> suffix; the f16 kernel is head 128 only
     uint32_t D = 128;
@@ -113,9 +114,10 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "%s: head size %u is not benchable here (f16: 128; q8: 64, 128, 256)\n", sym, D);
         return 2;
     }
-    // the registered tiling (dispatch-hip-fa-decode.cpp, dispatch-hip-fa-prompt-f16.cpp): the f16 and the WMMA q8 d128
-    // bodies take 128 query rows on 256 threads, the scalar q8 bodies 32/256 (d64) and 8/128 (d256)
-    const uint32_t tq_def = !q8 || D == 128 ? 128 : D == 64 ? 32 : 8;
+    // the registered tiling (dispatch-hip-fa-decode.cpp, dispatch-hip-fa-prompt-f16.cpp): the f16 kernel and the
+    // WMMA q8w d128 body take 128 query rows on 256 threads; the scalar q8 bodies take 32/256 for d64 and d128
+    // (engine#2502 moved d128 back to the scalar body) and 8/128 for d256
+    const uint32_t tq_def = !q8 || q8w ? 128 : D == 64 || D == 128 ? 32 : 8;
     const uint32_t wg_def = !q8 || D != 256 ? 256 : 128;
     const uint32_t TQ     = std::getenv("FA_BENCH_TQ") ? std::atoi(std::getenv("FA_BENCH_TQ")) : tq_def;
     const uint32_t WG     = std::getenv("FA_BENCH_WG") ? std::atoi(std::getenv("FA_BENCH_WG")) : wg_def;
