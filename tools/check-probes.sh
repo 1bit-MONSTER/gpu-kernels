@@ -80,6 +80,14 @@ done
 echo "== running probes"
 status=0
 
+# gptoss-rope-probe: hip.gptoss.rope_kv's matcher declines ROPE(truncate=false) and same_rope() compares the flag.
+if [ -x "$OUT/gptoss-rope-probe" ]; then
+    "$OUT/gptoss-rope-probe" > "$OUT/gptoss-rope-probe.log" 2>&1
+    rc=$?
+    printf '   gptoss-rope-probe  %s\n' "$([ $rc = 0 ] && echo PASS || echo "FAIL (see $OUT/gptoss-rope-probe.log)")"
+    [ $rc = 0 ] || status=1
+fi
+
 # swiglu-tile-probe: engine#1064. The knob is read once per process, so the two settings are two runs; each run asserts
 # the whole decision table for its setting (the three governed formats, the eight ungoverned ones, decode, and mm).
 if [ -x "$OUT/swiglu-tile-probe" ]; then

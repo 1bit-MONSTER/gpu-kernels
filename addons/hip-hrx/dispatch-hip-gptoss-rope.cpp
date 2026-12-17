@@ -17,7 +17,8 @@
 // in one dispatch (kernels/gptoss_rope_kv_decode.hip). NEOX RoPE, head size = n_dims = 64,
 // f32 Q/K/V rows, f16 caches. Rooted at the Q ROPE; the K ROPE is the other ROPE of the same
 // positions, the V SET_ROWS is the next SET_ROWS after the K one. GGML_HRX_DISABLE_DISPATCH=hip.gptoss
-// turns it off.
+// turns it off. The kernel takes always-truncated YaRN correction dims (the six-argument helper at the bottom
+// of this file), so a ROPE asking for truncate=false is declined rather than fused with wrong corr dims.
 
 #include "hip-hrx-addon.h"
 #include "hip/hip-kernel-registry.h"
@@ -80,10 +81,16 @@ uint32_t float_bits(float v) {
     return bits;
 }
 
+bool rope_truncate_supported(const RopeParams & params) {
+    // The kernel's corr0/corr1 come from ggml_rope_yarn_corr_dims_truncated (the six-argument compatibility
+    // helper); one day the kernel can carry the flag, but until then a non-truncating ROPE has no fused path.
+    return params.truncate;
+}
+
 bool same_rope(const RopeParams & a, const RopeParams & b) {
     return a.n_dims == b.n_dims && a.mode == b.mode && a.n_ctx_orig == b.n_ctx_orig && a.freq_base == b.freq_base &&
            a.freq_scale == b.freq_scale && a.ext_factor == b.ext_factor && a.attn_factor == b.attn_factor &&
-           a.beta_fast == b.beta_fast && a.beta_slow == b.beta_slow;
+           a.beta_fast == b.beta_fast && a.beta_slow == b.beta_slow && a.truncate == b.truncate;
 }
 
 // f32 rows [64 * heads] of one token, contiguous
@@ -100,7 +107,8 @@ bool rope_node(const Graph & graph, const GraphNode * n, int64_t * heads) {
     const RopeParams * p   = op_params_as<RopeParams>(n->params);
     const Value *      in  = common_graph_value(graph, n->inputs[0]);
     const Value *      out = common_graph_value(graph, n->output);
-    if (p == nullptr || p->mode != GGML_ROPE_TYPE_NEOX || p->n_dims != 64 || in == nullptr || out == nullptr ||
+    if (p == nullptr || !rope_truncate_supported(*p) || p->mode != GGML_ROPE_TYPE_NEOX || p->n_dims != 64 ||
+        in == nullptr || out == nullptr ||
         in->ne[0] != 64 || in->ne[2] != 1 || in->ne[3] != 1 || !head_rows(in, in->ne[1]) ||
         !head_rows(out, in->ne[1]) || out->ne[0] != 64 || out->ne[1] != in->ne[1] ||
         !std::isfinite(p->freq_base) || p->freq_base <= 0.0f || !std::isfinite(p->freq_scale) || p->freq_scale <= 0.0f) {
