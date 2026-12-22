@@ -28,6 +28,8 @@
 // prompt-shaped f16 WMMA tiles. Qwen3-Coder-30B-A3B --parallel 4 (HRX dispatch profile 2026-10-22):
 // the two WMMA MUL_MAT_ID kernels were 18.5 of 26.8 ms per step. One-token decode keeps the
 // qwen3_moe decode kernels (1200 / 1150); prompts (> 8 tokens) keep the WMMA path.
+// Both registration names resolve the same kernels; token_count only enters the grid z / per-token
+// row, so T=1 and T=2..8 are bit-identical per token (test-hrx-addon-batch-invariance).
 // GGML_HRX_DISABLE_DISPATCH=hip.moe_tokens turns the batched pair off.
 
 #include "dispatch_registration/common/dispatch-mul-mat-id-common.h"

@@ -26,8 +26,9 @@
 // The plain (ungated) kernels are checked by tools/fa-decode-d256-bench only and are not registered: the fork's
 // test-backend-ops has no one-token FLASH_ATTN_EXT case, and plain head-256 decode stays on the Loom decode split.
 //
-// From n_kv >= GGML_HRX_HIP_FA256_MIN_KV (default kDefaultMinKv) up to n_kv <= kMaxKv; with two or more query rows from
-// n_kv >= GGML_HRX_HIP_FA256_MIN_KV_ROWS (default kDefaultMinKvMultiRow).
+// From n_kv >= GGML_HRX_HIP_FA256_MIN_KV (default kDefaultMinKv) up to n_kv <= kMaxKv, for every token
+// count T = 1..8. The threshold is intentionally independent of T so T=1 and multi-row verify/stream
+// batches select the same kernel path and produce the same bits per token (batch invariance).
 // GGML_HRX_DISABLE_DISPATCH=hip.fa_decode_d256 turns it off; GGML_HRX_HIP_FA256_CHUNK=<32..512, multiple of 32>
 // fixes the KV chunk per workgroup. GGML_HRX_HIP_FA256_SKIP=0 makes the kernel read the K/V rows of -inf mask cells too
 // (default 1: they are skipped, which leaves every output bit the same for finite K/V and makes a sparse mask such as
@@ -60,11 +61,6 @@ namespace {
 
 constexpr int64_t kD           = 256;
 constexpr int64_t kDefaultMinKv = 1024;
-// Several query rows (llama-server -np N -kvu: one row per stream over one shared cache, or a speculative-decoding verify
-// batch): the Loom gate kernel this matcher replaces runs one workgroup per query head regardless of the row count, and
-// n_kv is the shared cache of every stream. Qwen3.8-27B x 4 streams: it measured 132.6 us per call (16-24 workgroups,
-// 0 % overlapped), the split-K kernel engages from 128 (engine C4-STREAMS).
-constexpr int64_t kDefaultMinKvMultiRow = 128;
 constexpr int64_t kMaxKv       = 262144;
 constexpr int64_t kLdsFloats   = 4096;
 constexpr int64_t kMaxQ        = 8;
@@ -84,15 +80,10 @@ int64_t min_kv() {
     return v;
 }
 
-// One-token decode keeps min_kv(); two or more query rows take GGML_HRX_HIP_FA256_MIN_KV_ROWS (default 128).
-// The two thresholds differ on purpose - do not unify them: with one row the Loom kernel already reads each K/V row once
-// for its query head and the split-K merge is pure overhead below ~1024 cached tokens, while with several rows the
-// Loom kernel keeps one workgroup per query head whatever the row count (16-24 workgroups on 40 CUs), so splitting the
-// cache pays from a short n_kv. Measured at T = 4 (C4-STREAMS) and benched at T = 2 and T = 8 (kMaxQ).
-int64_t min_kv_for(int64_t rows) {
-    static const int64_t multi = env_int("GGML_HRX_HIP_FA256_MIN_KV_ROWS", kDefaultMinKvMultiRow);
-    return rows > 1 ? multi : min_kv();
-}
+// One threshold for every token count: below it the Loom gate kernel runs for T=1..8, at or above it this
+// add-on kernel runs for T=1..8. A T-dependent threshold made T=1 and T=2..8 take different kernels in the
+// 128..1023 n_kv range and was the add-on batch-invariance blocker; multi-row short-context throughput is
+// traded for bit-equality (raise the limit with GGML_HRX_HIP_FA256_MIN_KV if needed).
 
 // Chunk per workgroup: enough workgroups to cover the 40 CUs several times (Hkv * S >= ~256) without making
 // the merge (one workgroup per KV head reading S partials) long. Tuned with tools/fa-decode-d256-bench.cpp.
@@ -202,7 +193,7 @@ bool match_core(const Graph & graph, const GraphNode * node, Core & c) {
     if (c.G != 1 && c.G != 2 && c.G != 4 && c.G != 6 && c.G != 8 && c.G != 12) {
         return false;
     }
-    if (c.n_kv < 1 || c.n_kv < min_kv_for(c.T) || c.n_kv > kMaxKv) {
+    if (c.n_kv < 1 || c.n_kv < min_kv() || c.n_kv > kMaxKv) {
         return false;
     }
     // q: f32 rows, 16-byte aligned head rows (float4 loads)
