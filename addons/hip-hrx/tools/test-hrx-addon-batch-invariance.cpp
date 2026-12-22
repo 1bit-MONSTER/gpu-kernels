@@ -44,6 +44,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -565,14 +566,32 @@ int test_fa_gate(ggml_backend_t backend) {
 
 int main(int argc, char ** argv) {
     const char * backend_name = argc > 1 ? argv[1] : "HRX0";
+    // Capture GGML_HRX_LOG_DISPATCH=1 for the run and assert every expected add-on registration
+    // actually matched at least once, so a fallback that silently replaces the add-on route cannot
+    // make the table pass vacuously.
+    setenv("GGML_HRX_LOG_DISPATCH", "1", 1);
+    std::fflush(stderr);
+    const int saved_stderr = dup(STDERR_FILENO);
+    FILE * dispatch_log = saved_stderr >= 0 ? std::tmpfile() : nullptr;
+    if (dispatch_log != nullptr) {
+        dup2(fileno(dispatch_log), STDERR_FILENO);
+    }
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_name(backend_name);
     if (!dev) {
+        if (dispatch_log != nullptr) {
+            std::fflush(stderr); dup2(saved_stderr, STDERR_FILENO); close(saved_stderr);
+            std::fclose(dispatch_log);
+        }
         std::printf("test-hrx-addon-batch-invariance: skip: no backend device named \"%s\"\n", backend_name);
         return 77;
     }
     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
     if (!backend) {
+        if (dispatch_log != nullptr) {
+            std::fflush(stderr); dup2(saved_stderr, STDERR_FILENO); close(saved_stderr);
+            std::fclose(dispatch_log);
+        }
         std::printf("test-hrx-addon-batch-invariance: cannot initialise backend \"%s\"\n", backend_name);
         return 1;
     }
@@ -584,6 +603,45 @@ int main(int argc, char ** argv) {
     failures += test_combine(backend);
     failures += test_fa_gate(backend);
     ggml_backend_free(backend);
+    std::fflush(stderr);
+    if (dispatch_log != nullptr) {
+        dup2(saved_stderr, STDERR_FILENO);
+        close(saved_stderr);
+    }
+    std::string log_text;
+    if (dispatch_log != nullptr) {
+        std::rewind(dispatch_log);
+        char buf[4096];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), dispatch_log)) > 0) {
+            log_text.append(buf, n);
+        }
+        std::fclose(dispatch_log);
+    }
+    const char * required_dispatch[] = {
+        "ggml_hrx dispatch: hip.gemv_small ",
+        "ggml_hrx dispatch: hip.gemv_small_tokens ",
+        "ggml_hrx dispatch: hip.moe_decode.mmid ",
+        "ggml_hrx dispatch: hip.moe_decode.swiglu ",
+        "ggml_hrx dispatch: hip.moe_tokens.mmid ",
+        "ggml_hrx dispatch: hip.moe_tokens.swiglu ",
+        "ggml_hrx dispatch: hip.fa_decode_d256.gate ",
+        "ggml_hrx dispatch: hip.moe_weighted_sum ",
+    };
+    int missing_dispatch = 0;
+    if (dispatch_log == nullptr) {
+        std::printf("ROUTE_ASSERT                         FAIL  dispatch log capture unavailable\n");
+        ++missing_dispatch;
+    } else {
+        for (const char * name : required_dispatch) {
+            if (log_text.find(name) == std::string::npos) {
+                std::printf("ROUTE_ASSERT %-24s FAIL  expected registration did not match\n",
+                            std::strchr(name, ' ') + 1);
+                ++missing_dispatch;
+            }
+        }
+    }
+    failures += missing_dispatch;
     std::printf("test-hrx-addon-batch-invariance: %s (%d row(s) failed; backend=%s, exact required)\n",
                 failures == 0 ? "PASS" : "FAIL", failures, backend_name);
     return failures == 0 ? 0 : 1;
