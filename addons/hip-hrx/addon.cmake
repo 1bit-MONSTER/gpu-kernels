@@ -142,6 +142,13 @@ add_executable(ggml-hrx-attn-masked-kv-check "${CMAKE_CURRENT_LIST_DIR}/tools/at
 target_link_libraries(ggml-hrx-attn-masked-kv-check PRIVATE ggml ggml-base)
 target_compile_features(ggml-hrx-attn-masked-kv-check PRIVATE cxx_std_17)
 
+# ggml-hrx-addon-batch-invariance: T=1 vs T=2..8 bit-exact check of the add-on token-count pairs
+# (hip.gemv_small/_tokens, hip.moe_decode/moe_tokens, hip.fa_decode_d256.gate) plus the MoE
+# weighted combine (hip.moe_weighted_sum). Run with GGML_HRX_LOG_DISPATCH=1 to see the names fired.
+add_executable(ggml-hrx-addon-batch-invariance "${CMAKE_CURRENT_LIST_DIR}/tools/test-hrx-addon-batch-invariance.cpp")
+target_link_libraries(ggml-hrx-addon-batch-invariance PRIVATE ggml ggml-base)
+target_compile_features(ggml-hrx-addon-batch-invariance PRIVATE cxx_std_17)
+
 # ggml-hrx-fa-prompt-bench: standalone check + timing of the prompt flash-attention kernels (fa_prompt_f16, fa_prompt_q8).
 add_executable(ggml-hrx-fa-prompt-bench "${CMAKE_CURRENT_LIST_DIR}/tools/fa-prompt-bench.cpp" hip/hip-code-objects.cpp)
 target_link_libraries(ggml-hrx-fa-prompt-bench PRIVATE hrx::hrx ggml-base)

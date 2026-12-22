@@ -211,11 +211,8 @@ bool match_hip_gemv_small_impl(const DispatchMatchContext & context, DispatchMat
             const Value * other    = context.graph.values().find(other_id);
             const Value * sum      = context.graph.values().find(cand->output);
             size_t        add_index = 0;
-            // one token, float weights: leave matmul + residual ADD to the Loom decode fusion (ZAYA1-8B
-            // tg128 measured 92.8 -> 91.0 with this kernel taking them)
-            if (!multi_token && a.format->type != GGML_TYPE_Q8_0) {
-                return false;
-            }
+            // T=1 and T=2..8 both take the same hrx_gemv_small_add_* kernel here (same per-token
+            // accumulation and fused residual ADD), so batch verification is bit-identical to decode.
             if (other != nullptr && sum != nullptr && other_id != a.out->id && packed_f32(*other) &&
                 packed_f32(*sum) && other->ne == a.out->ne && sum->ne == a.out->ne &&
                 context.graph.index().node_index(cand, add_index) && add_index < context.covered_nodes.size() &&
